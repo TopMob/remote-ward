@@ -1,4 +1,6 @@
-use client_app::{run_client, AppConfig};
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use client_app::{log_buffer::InAppLogLayer, run_client, AppConfig};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
@@ -18,6 +20,7 @@ async fn main() -> anyhow::Result<()> {
             std::env::var("RUST_LOG").unwrap_or_else(|_| "info,client_app=debug".into()),
         ))
         .with(tracing_subscriber::fmt::layer())
+        .with(InAppLogLayer)
         .init();
 
     let mut app_config = AppConfig::load();

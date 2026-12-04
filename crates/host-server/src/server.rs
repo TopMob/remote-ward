@@ -31,6 +31,7 @@ pub struct HostConfig {
     pub bitrate_kbps: u32,
     pub fps: u32,
     pub preferred_codec: VideoCodec,
+    pub monitor_index: u32,
 }
 
 impl Default for HostConfig {
@@ -41,6 +42,7 @@ impl Default for HostConfig {
             bitrate_kbps: 45_000, // 45 Мбит/с для кристальной четкости в динамике без "мыла"
             fps: 60,
             preferred_codec: VideoCodec::H264, // H.264 по умолчанию для гарантированной аппаратной совместимости
+            monitor_index: 0,
         }
     }
 }
@@ -91,7 +93,7 @@ impl RemoteWardHost {
             target_fps: Arc::new(AtomicU32::new(config.fps)),
             display_width: Arc::new(AtomicU32::new(0)),
             display_height: Arc::new(AtomicU32::new(0)),
-            target_monitor_index: Arc::new(AtomicU32::new(0)),
+            target_monitor_index: Arc::new(AtomicU32::new(config.monitor_index)),
             local_cursor_enabled: Arc::new(AtomicBool::new(false)),
             congestion,
         });

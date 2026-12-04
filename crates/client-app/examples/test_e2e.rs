@@ -24,6 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         bitrate_kbps: 15_000,
         fps: 60,
         preferred_codec: VideoCodec::H264, // Тестируем H.264 совместимый для всех клиентов
+        monitor_index: 0,
     };
 
     let host = Arc::new(RemoteWardHost::new(host_config));

@@ -482,16 +482,17 @@ impl RemoteWardClientApp {
 impl ApplicationHandler for RemoteWardClientApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
-            // Лаунчер открывается в аккуратном компактном окне 960x640
+            // Лаунчер открывается в современном окне 1080x700 с минимальным размером 880x580
             let window_attributes = Window::default_attributes()
                 .with_title("Remote-Ward")
-                .with_inner_size(winit::dpi::LogicalSize::new(960.0, 640.0))
+                .with_inner_size(winit::dpi::LogicalSize::new(1080.0, 700.0))
+                .with_min_inner_size(winit::dpi::LogicalSize::new(880.0, 580.0))
                 .with_resizable(true)
                 .with_drag_and_drop(false);
 
             match event_loop.create_window(window_attributes) {
                 Ok(window) => {
-                    tracing::info!("Окно лаунчера Remote-Ward успешно создано (960x640)");
+                    tracing::info!("Окно лаунчера Remote-Ward успешно создано (1080x700)");
                     window.set_cursor_visible(true);
                     let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
 
@@ -522,8 +523,11 @@ impl ApplicationHandler for RemoteWardClientApp {
                                 640
                             };
                             match crate::renderer::D3D11Renderer::new(hwnd, render_w, render_h) {
-                                Ok(d3d11) => {
+                                Ok(mut d3d11) => {
                                     tracing::info!("Аппаратный рендерер Direct3D 11 для лаунчера и стрима готов!");
+                                    self.launcher_ui.tearing_supported = d3d11.tearing_supported;
+                                    d3d11.set_cas_strength(self.app_config.cas_sharpening);
+                                    d3d11.set_fastsync_enabled(self.app_config.fastsync_tearing);
                                     self.renderer = Some(d3d11);
                                 }
                                 Err(e) => {
@@ -998,6 +1002,8 @@ impl ApplicationHandler for RemoteWardClientApp {
                 self.last_frame_size = (frame.width, frame.height);
 
                 if let Some(ref mut d3d11) = self.renderer {
+                    d3d11.set_cas_strength(self.app_config.cas_sharpening);
+                    d3d11.set_fastsync_enabled(self.app_config.fastsync_tearing);
                     let _ = d3d11.draw_nv12(&frame.data, frame.width, frame.height);
 
                     // Если оверлей открыт, рисуем его поверх видеокадра
@@ -1013,9 +1019,11 @@ impl ApplicationHandler for RemoteWardClientApp {
                             tracing::warn!("Обнаружен сброс GPU драйвера (DXGI_ERROR_DEVICE_REMOVED). Переинициализация D3D11Renderer...");
                             self.renderer = None; // Освобождаем старый Device и SwapChain
                             if let Some(hwnd) = window_hwnd {
-                                if let Ok(new_r) =
+                                if let Ok(mut new_r) =
                                     crate::renderer::D3D11Renderer::new(hwnd, screen_w, screen_h)
                                 {
+                                    new_r.set_cas_strength(self.app_config.cas_sharpening);
+                                    new_r.set_fastsync_enabled(self.app_config.fastsync_tearing);
                                     self.renderer = Some(new_r);
                                 }
                             }
@@ -1118,9 +1126,14 @@ impl ApplicationHandler for RemoteWardClientApp {
                 LauncherAction::ToggleHostServer => {
                     if self.host_handle.is_none() {
                         tracing::info!("Запуск встроенного хост-сервера Remote-Ward...");
-                        let host = Arc::new(host_server::RemoteWardHost::new(
-                            host_server::HostConfig::default(),
-                        ));
+                        let host_cfg = host_server::HostConfig {
+                            bitrate_kbps: (self.app_config.bitrate_mbps * 1000).max(5_000),
+                            fps: self.app_config.target_fps,
+                            preferred_codec: self.app_config.preferred_codec,
+                            monitor_index: self.app_config.selected_monitor,
+                            ..Default::default()
+                        };
+                        let host = Arc::new(host_server::RemoteWardHost::new(host_cfg));
                         let host_clone = Arc::clone(&host);
                         let task = tokio::spawn(async move {
                             if let Err(e) = host_clone.run().await {
@@ -1202,11 +1215,11 @@ async fn spawn_streaming_pipeline(
         screen_height: 1440,
         target_fps,
         display_refresh_rate: target_fps,
-        supports_tearing: true,
+        supports_tearing: config.fastsync_tearing,
         dpi_scale: 1.0,
         video_port: local_video_port,
         supports_nack: true,
-        supports_fec: true,
+        supports_fec: config.fec_enabled,
     });
     let hello_bytes = hello.to_packet().map_err(|e| format!("{:?}", e))?;
 
@@ -1524,7 +1537,11 @@ async fn spawn_streaming_pipeline(
     let video_socket_task = Arc::clone(&video_socket);
     let ctrl_socket_task = Arc::clone(&control_socket);
     let current_rtt_stats = Arc::clone(&current_rtt_us);
-    let audio_player = Arc::new(crate::audio_player::WasapiAudioPlayer::new().ok());
+    let audio_player = Arc::new(if config.audio_enabled {
+        crate::audio_player::WasapiAudioPlayer::new().ok()
+    } else {
+        None
+    });
     let audio_player_task = Arc::clone(&audio_player);
 
     std::thread::Builder::new()

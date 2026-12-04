@@ -8,6 +8,7 @@ pub mod egui_painter;
 pub mod input_mapper;
 pub mod keyboard_hook;
 pub mod launcher;
+pub mod log_buffer;
 pub mod renderer;
 
 pub use app::{run_client, ClientConfig, RemoteWardClientApp};

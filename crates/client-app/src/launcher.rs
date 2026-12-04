@@ -1,13 +1,13 @@
-//! # Remote-Ward Premium Launcher UI
+//! # Remote-Ward Launcher UI
 //!
-//! Графический интерфейс лаунчера на базе egui:
-//! - Режим «Клиент»: LAN Discovery карточки хостов, быстрый ручной ввод IP с валидацией,
-//!   пресеты качества, переключатель кодеков (H.264 / HEVC), взаимная калибровка связки устройств.
-//! - Режим «Хост-Сервер»: мониторинг статуса, локальный IP со значком копирования,
-//!   аппаратные характеристики (NVIDIA NVENC, WGC, WASAPI), управление трансляцией.
-//! - Внутриигровой HUD оверлей (Ctrl+Shift+O): статистика в реальном времени, кнопка отключения.
+//! Современный интерфейс лаунчера в стиле Parsec / Moonlight на базе egui:
+//! - Левая навигационная панель (Подключение, Хост-сервер, Настройки, Диагностика)
+//! - Управление качеством стрима до старта (FEC, резкость CAS, FastSync/VSync, монитор)
+//! - Встроенный просмотрщик логов и диагностики вместо консольного окна CMD
+//! - Внутриигровой HUD оверлей (Ctrl+Shift+O)
 
 use crate::config::AppConfig;
+use crate::decoder::MftVideoDecoder;
 use crate::discovery::{DiscoveredHost, LanDiscovery};
 use egui::{Color32, RichText, Rounding, Stroke};
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -15,8 +15,10 @@ use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LauncherTab {
-    Client,
+    Connect,
     Host,
+    Settings,
+    Diagnostics,
 }
 
 #[derive(Debug, Clone)]
@@ -49,15 +51,22 @@ pub struct LauncherUI {
     pub connecting_addr: Option<SocketAddr>,
     pub copied_ip_at: Option<Instant>,
     pub cached_local_ip: String,
+    pub cached_monitors: Vec<(usize, u32, u32)>,
+    pub cached_codecs: Vec<core_protocol::VideoCodec>,
+    pub log_filter: String,
+    pub tearing_supported: bool,
 }
 
 impl LauncherUI {
     pub fn new(config: &AppConfig) -> Self {
+        let cached_monitors = host_server::host_capture::ScreenCaptureSession::enumerate_monitors()
+            .unwrap_or_else(|_| vec![(0, 1920, 1080)]);
+        let cached_codecs = MftVideoDecoder::supported_codecs();
         Self {
             active_tab: if config.is_host_mode {
                 LauncherTab::Host
             } else {
-                LauncherTab::Client
+                LauncherTab::Connect
             },
             manual_ip_input: config.last_host_ip.clone(),
             discovery: LanDiscovery::new(),
@@ -70,6 +79,10 @@ impl LauncherUI {
             connecting_addr: None,
             copied_ip_at: None,
             cached_local_ip: get_local_ip_string(),
+            cached_monitors,
+            cached_codecs,
+            log_filter: String::new(),
+            tearing_supported: true,
         }
     }
 
@@ -104,68 +117,186 @@ impl LauncherUI {
         ctx.set_visuals(visuals);
     }
 
-    /// Отрисовка основного окна лаунчера
+    /// Отрисовка основного окна лаунчера с боковой панелью навигации (Parsec / Moonlight style)
     pub fn draw_launcher(&mut self, ctx: &egui::Context, config: &mut AppConfig) -> LauncherAction {
         let mut action = LauncherAction::None;
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(8.0);
+        let is_hosting = self.host_server_info.as_ref().is_some_and(|i| i.is_running);
+        let has_client = self
+            .host_server_info
+            .as_ref()
+            .is_some_and(|i| i.client_addr.is_some());
 
-            // 1. Верхняя панель (Header + Табы)
-            ui.horizontal(|ui| {
-                ui.add_space(12.0);
+        egui::SidePanel::left("rw_sidebar")
+            .resizable(false)
+            .exact_width(216.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(16, 13, 27))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 31, 58)))
+                    .inner_margin(egui::Margin::symmetric(14.0, 16.0)),
+            )
+            .show(ctx, |ui| {
                 ui.label(
                     RichText::new("REMOTE-WARD")
-                        .size(20.0)
+                        .size(18.0)
                         .strong()
-                        .color(Color32::from_rgb(255, 255, 255)),
+                        .color(Color32::WHITE),
+                );
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("v0.1.0")
+                            .size(10.5)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                    ui.label(
+                        RichText::new("ULTRA LOW LATENCY")
+                            .size(10.0)
+                            .strong()
+                            .color(Color32::from_rgb(167, 139, 250)),
+                    );
+                });
+
+                ui.add_space(12.0);
+
+                // Живой статус системы
+                let (status_text, status_color) = if self.connecting_addr.is_some() {
+                    ("ПОДКЛЮЧЕНИЕ...", Color32::from_rgb(250, 204, 21))
+                } else if has_client {
+                    ("СТРИМИНГ ХОСТА", Color32::from_rgb(96, 165, 250))
+                } else if is_hosting {
+                    ("ХОСТ АКТИВЕН", Color32::from_rgb(52, 211, 153))
+                } else {
+                    ("ГОТОВ К РАБОТЕ", Color32::from_rgb(52, 211, 153))
+                };
+
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(24, 20, 40))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(46, 41, 78)))
+                    .rounding(Rounding::same(6.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("●").size(10.0).color(status_color));
+                            ui.label(
+                                RichText::new(status_text)
+                                    .size(10.5)
+                                    .strong()
+                                    .color(status_color),
+                            );
+                        });
+                    });
+
+                ui.add_space(18.0);
+                ui.label(
+                    RichText::new("НАВИГАЦИЯ")
+                        .size(10.0)
+                        .strong()
+                        .color(Color32::from_rgb(100, 116, 139)),
                 );
                 ui.add_space(6.0);
-                ui.label(
-                    RichText::new("ULTRA LOW LATENCY")
-                        .size(11.0)
-                        .color(Color32::from_rgb(139, 92, 246)),
-                );
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(12.0);
-                    // Переключатель табов
-                    let host_tab = ui.selectable_label(
-                        self.active_tab == LauncherTab::Host,
-                        RichText::new("🖥️  ХОСТ-СЕРВЕР").size(13.0),
-                    );
-                    if host_tab.clicked() {
-                        self.active_tab = LauncherTab::Host;
-                        config.is_host_mode = true;
-                        config.save();
-                    }
+                let nav_items = [
+                    (LauncherTab::Connect, "Подключение", "Поиск ПК и вход"),
+                    (LauncherTab::Host, "Хост-сервер", "Раздача экрана"),
+                    (LauncherTab::Settings, "Настройки", "FEC, CAS, кодек, FPS"),
+                    (LauncherTab::Diagnostics, "Диагностика", "Железо и логи"),
+                ];
 
-                    let client_tab = ui.selectable_label(
-                        self.active_tab == LauncherTab::Client,
-                        RichText::new("💻  КЛИЕНТ").size(13.0),
-                    );
-                    if client_tab.clicked() {
-                        self.active_tab = LauncherTab::Client;
-                        config.is_host_mode = false;
-                        config.save();
+                for (tab, title, subtitle) in nav_items {
+                    let selected = self.active_tab == tab;
+                    let fill = if selected {
+                        Color32::from_rgb(44, 32, 82)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let stroke = if selected {
+                        Stroke::new(1.0_f32, Color32::from_rgb(124, 58, 237))
+                    } else {
+                        Stroke::NONE
+                    };
+                    let resp = egui::Frame::none()
+                        .fill(fill)
+                        .stroke(stroke)
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(title).size(13.5).strong().color(
+                                    if selected {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgb(203, 213, 225)
+                                    },
+                                ));
+                                ui.label(
+                                    RichText::new(subtitle)
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(148, 163, 184)),
+                                );
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+
+                    if resp.clicked() {
+                        self.active_tab = tab;
+                        if tab == LauncherTab::Host {
+                            config.is_host_mode = true;
+                            config.save();
+                        } else if tab == LauncherTab::Connect {
+                            config.is_host_mode = false;
+                            config.save();
+                        }
                     }
+                    ui.add_space(4.0);
+                }
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.label(
+                        RichText::new(format!("IP: {}", self.cached_local_ip))
+                            .size(10.5)
+                            .color(Color32::from_rgb(100, 116, 139)),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} • {} Mbps • {} FPS",
+                            match config.preferred_codec {
+                                core_protocol::VideoCodec::H264 => "H.264",
+                                core_protocol::VideoCodec::HEVC => "HEVC",
+                                core_protocol::VideoCodec::AV1 => "AV1",
+                            },
+                            config.bitrate_mbps,
+                            config.target_fps
+                        ))
+                        .size(10.5)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                    );
                 });
             });
 
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
-
-            // 2. Тело активной вкладки
-            match self.active_tab {
-                LauncherTab::Client => {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(12, 10, 20))
+                    .inner_margin(egui::Margin::symmetric(22.0, 18.0)),
+            )
+            .show(ctx, |ui| match self.active_tab {
+                LauncherTab::Connect => {
                     action = self.draw_client_tab(ui, config);
                 }
                 LauncherTab::Host => {
                     action = self.draw_host_tab(ui, config);
                 }
-            }
-        });
+                LauncherTab::Settings => {
+                    self.draw_settings_tab(ui, config);
+                }
+                LauncherTab::Diagnostics => {
+                    self.draw_diagnostics_tab(ui);
+                }
+            });
 
         action
     }
@@ -373,109 +504,77 @@ impl LauncherUI {
                     ui.set_width(right_width);
 
                     ui.label(
-                        RichText::new("⚙️  ПАРАМЕТРЫ ТРАНСЛЯЦИИ")
+                        RichText::new("⚡  АКТИВНЫЙ ПРОФИЛЬ")
                             .size(12.0)
                             .strong()
                             .color(Color32::from_rgb(148, 163, 184)),
                     );
                     ui.add_space(8.0);
 
-                    // Пресеты качества
-                    let previous_preset = config.quality_preset.clone();
-                    egui::ComboBox::from_label("Пресет качества")
-                        .selected_text(&config.quality_preset)
-                        .show_ui(ui, |ui| {
-                            let presets = [
-                                "Ultra (45 Mbps, 60 FPS)",
-                                "Competitive (30 Mbps, 120 FPS)",
-                                "Balanced (25 Mbps, 60 FPS)",
-                                "Efficiency (15 Mbps, 60 FPS, HEVC)",
-                                "Custom",
-                            ];
-                            for p in presets {
-                                if ui.selectable_value(&mut config.quality_preset, p.to_string(), p).clicked() {
-                                    match p {
-                                        "Ultra (45 Mbps, 60 FPS)" => {
-                                            config.bitrate_mbps = 45;
-                                            config.target_fps = 60;
-                                            config.preferred_codec = core_protocol::VideoCodec::H264;
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(20, 18, 32))
+                        .stroke(Stroke::new(1.0f32, Color32::from_rgb(46, 41, 78)))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&config.quality_preset)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(248, 250, 252)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .button(RichText::new("⚙ Настроить").size(11.5))
+                                            .clicked()
+                                        {
+                                            self.active_tab = LauncherTab::Settings;
                                         }
-                                        "Competitive (30 Mbps, 120 FPS)" => {
-                                            config.bitrate_mbps = 30;
-                                            config.target_fps = 120;
-                                            config.preferred_codec = core_protocol::VideoCodec::H264;
-                                        }
-                                        "Balanced (25 Mbps, 60 FPS)" => {
-                                            config.bitrate_mbps = 25;
-                                            config.target_fps = 60;
-                                            config.preferred_codec = core_protocol::VideoCodec::H264;
-                                        }
-                                        "Efficiency (15 Mbps, 60 FPS, HEVC)" => {
-                                            config.bitrate_mbps = 15;
-                                            config.target_fps = 60;
-                                            config.preferred_codec = core_protocol::VideoCodec::HEVC;
-                                        }
-                                        _ => {}
-                                    }
-                                    config.save();
-                                }
-                            }
+                                    },
+                                );
+                            });
+
+                            ui.add_space(6.0);
+                            let codec_label = match config.preferred_codec {
+                                core_protocol::VideoCodec::HEVC => "HEVC (H.265)",
+                                _ => "H.264 (NVENC)",
+                            };
+                            let fastsync_label = if config.fastsync_tearing && self.tearing_supported {
+                                "FastSync ON"
+                            } else {
+                                "VSync"
+                            };
+                            let fec_label = if config.fec_enabled {
+                                config.fec_profile.as_str()
+                            } else {
+                                "FEC OFF"
+                            };
+                            let cas_pct = (config.cas_sharpening * 100.0).round() as u32;
+                            let audio_label = if config.audio_enabled { "Звук ON" } else { "Звук OFF" };
+
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} • {} Мбит/с • {} FPS",
+                                    codec_label, config.bitrate_mbps, config.target_fps
+                                ))
+                                .size(12.0)
+                                .color(Color32::from_rgb(192, 132, 252)),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} • CAS {}% • {} • {}",
+                                    fastsync_label, cas_pct, fec_label, audio_label
+                                ))
+                                .size(11.0)
+                                .color(Color32::from_rgb(148, 163, 184)),
+                            );
                         });
 
-                    if config.quality_preset != previous_preset {
-                        config.save();
-                    }
-
-                    ui.add_space(8.0);
-
-                    // Выбор видеокодека
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Видеокодек:").color(Color32::from_rgb(203, 213, 225)));
-                        let is_h264 = config.preferred_codec == core_protocol::VideoCodec::H264;
-                        if ui.selectable_label(is_h264, "H.264 (NVENC)").clicked() {
-                            config.preferred_codec = core_protocol::VideoCodec::H264;
-                            if config.quality_preset == "Efficiency (15 Mbps, 60 FPS, HEVC)" {
-                                config.quality_preset = "Custom".to_string();
-                            }
-                            config.save();
-                        }
-                        let is_hevc = config.preferred_codec == core_protocol::VideoCodec::HEVC;
-                        if ui.selectable_label(is_hevc, "HEVC / H.265").clicked() {
-                            config.preferred_codec = core_protocol::VideoCodec::HEVC;
-                            config.quality_preset = "Custom".to_string();
-                            config.save();
-                        }
-                    });
-
-                    ui.add_space(8.0);
-
-                    // Ползунок битрейта
-                    ui.horizontal(|ui| {
-                        ui.label("Битрейт:");
-                        if ui.add(egui::Slider::new(&mut config.bitrate_mbps, 5..=100).suffix(" Мбит/с")).changed() {
-                            Self::mark_custom_if_needed(config);
-                            config.save();
-                        }
-                    });
-
-                    ui.add_space(6.0);
-
-                    // Селектор целевого FPS
-                    ui.horizontal(|ui| {
-                        ui.label("Частота кадров:");
-                        let fps_options = [60, 90, 120, 144];
-                        for fps in fps_options {
-                            let is_active = config.target_fps == fps;
-                            if ui.selectable_value(&mut config.target_fps, fps, format!("{} FPS", fps)).clicked()
-                                && !is_active
-                            {
-                                Self::mark_custom_if_needed(config);
-                                config.save();
-                            }
-                        }
-                    });
-
-                    ui.add_space(14.0);
+                    ui.add_space(12.0);
 
                     // Блок взаимной калибровки канала
                     egui::Frame::none()
@@ -668,7 +767,7 @@ impl LauncherUI {
         clicked_addr
     }
 
-    fn draw_host_tab(&mut self, ui: &mut egui::Ui, _config: &mut AppConfig) -> LauncherAction {
+    fn draw_host_tab(&mut self, ui: &mut egui::Ui, config: &mut AppConfig) -> LauncherAction {
         let mut action = LauncherAction::None;
 
         ui.vertical_centered(|ui| {
@@ -812,7 +911,66 @@ impl LauncherUI {
 
                     ui.add_space(14.0);
 
-                    // 4. Плашка оборудования и подсистем
+                    // 4. Выбор монитора и параметры захвата хоста
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Монитор для захвата:")
+                                .size(12.5)
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                        let selected_label = self
+                            .cached_monitors
+                            .iter()
+                            .find(|(idx, _, _)| *idx as u32 == config.selected_monitor)
+                            .map(|(idx, w, h)| format!("Монитор #{} ({}x{})", idx, w, h))
+                            .unwrap_or_else(|| format!("Монитор #{}", config.selected_monitor));
+
+                        egui::ComboBox::from_id_salt("host_monitor_combo")
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                if self.cached_monitors.is_empty() {
+                                    ui.selectable_value(
+                                        &mut config.selected_monitor,
+                                        0,
+                                        "Основной монитор (#0)",
+                                    );
+                                } else {
+                                    for (idx, w, h) in &self.cached_monitors {
+                                        let idx_u32 = *idx as u32;
+                                        let label = format!("Монитор #{} ({}x{})", idx, w, h);
+                                        if ui
+                                            .selectable_value(
+                                                &mut config.selected_monitor,
+                                                idx_u32,
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            config.save();
+                                        }
+                                    }
+                                }
+                            });
+                    });
+
+                    ui.add_space(8.0);
+
+                    let host_codec = match config.preferred_codec {
+                        core_protocol::VideoCodec::HEVC => "HEVC / H.265",
+                        _ => "H.264",
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "Профиль хоста: {} • {} Мбит/с • {} FPS  (меняется во вкладке «Настройки»)",
+                            host_codec, config.bitrate_mbps, config.target_fps
+                        ))
+                        .size(11.5)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                    );
+
+                    ui.add_space(12.0);
+
+                    // 5. Плашка оборудования и подсистем
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Кодирование:")
@@ -855,6 +1013,394 @@ impl LauncherUI {
         });
 
         action
+    }
+
+    fn draw_settings_tab(&mut self, ui: &mut egui::Ui, config: &mut AppConfig) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.columns(2, |cols| {
+                // Левая колонка: Видео и кодирование
+                cols[0].vertical(|ui| {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(20, 18, 32))
+                        .stroke(Stroke::new(1.0f32, Color32::from_rgb(46, 41, 78)))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(16.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("🎬  ВИДЕО И КОДИРОВАНИЕ")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(192, 132, 252)),
+                            );
+                            ui.add_space(10.0);
+
+                            let previous_preset = config.quality_preset.clone();
+                            egui::ComboBox::from_id_salt("settings_preset")
+                                .selected_text(&config.quality_preset)
+                                .show_ui(ui, |ui| {
+                                    let presets = [
+                                        "Ultra (45 Mbps, 60 FPS)",
+                                        "Competitive (30 Mbps, 120 FPS)",
+                                        "Balanced (25 Mbps, 60 FPS)",
+                                        "Efficiency (15 Mbps, 60 FPS, HEVC)",
+                                        "Custom",
+                                    ];
+                                    for p in presets {
+                                        if ui
+                                            .selectable_value(
+                                                &mut config.quality_preset,
+                                                p.to_string(),
+                                                p,
+                                            )
+                                            .clicked()
+                                        {
+                                            match p {
+                                                "Ultra (45 Mbps, 60 FPS)" => {
+                                                    config.bitrate_mbps = 45;
+                                                    config.target_fps = 60;
+                                                    config.preferred_codec =
+                                                        core_protocol::VideoCodec::H264;
+                                                }
+                                                "Competitive (30 Mbps, 120 FPS)" => {
+                                                    config.bitrate_mbps = 30;
+                                                    config.target_fps = 120;
+                                                    config.preferred_codec =
+                                                        core_protocol::VideoCodec::H264;
+                                                }
+                                                "Balanced (25 Mbps, 60 FPS)" => {
+                                                    config.bitrate_mbps = 25;
+                                                    config.target_fps = 60;
+                                                    config.preferred_codec =
+                                                        core_protocol::VideoCodec::H264;
+                                                }
+                                                "Efficiency (15 Mbps, 60 FPS, HEVC)" => {
+                                                    config.bitrate_mbps = 15;
+                                                    config.target_fps = 60;
+                                                    config.preferred_codec =
+                                                        core_protocol::VideoCodec::HEVC;
+                                                }
+                                                _ => {}
+                                            }
+                                            config.save();
+                                        }
+                                    }
+                                });
+                            if config.quality_preset != previous_preset {
+                                config.save();
+                            }
+
+                            ui.add_space(10.0);
+
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Кодек:").color(Color32::from_rgb(203, 213, 225)),
+                                );
+                                let is_h264 =
+                                    config.preferred_codec == core_protocol::VideoCodec::H264;
+                                if ui.selectable_label(is_h264, "H.264 (NVENC)").clicked() {
+                                    config.preferred_codec = core_protocol::VideoCodec::H264;
+                                    Self::mark_custom_if_needed(config);
+                                    config.save();
+                                }
+                                let is_hevc =
+                                    config.preferred_codec == core_protocol::VideoCodec::HEVC;
+                                if ui.selectable_label(is_hevc, "HEVC / H.265").clicked() {
+                                    config.preferred_codec = core_protocol::VideoCodec::HEVC;
+                                    Self::mark_custom_if_needed(config);
+                                    config.save();
+                                }
+                            });
+
+                            ui.add_space(10.0);
+
+                            ui.horizontal(|ui| {
+                                ui.label("Битрейт:");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut config.bitrate_mbps, 5..=100)
+                                            .suffix(" Мбит/с"),
+                                    )
+                                    .changed()
+                                {
+                                    Self::mark_custom_if_needed(config);
+                                    config.save();
+                                }
+                            });
+
+                            ui.add_space(8.0);
+
+                            ui.horizontal(|ui| {
+                                ui.label("FPS:");
+                                for fps in [60, 90, 120, 144] {
+                                    let is_active = config.target_fps == fps;
+                                    if ui
+                                        .selectable_value(
+                                            &mut config.target_fps,
+                                            fps,
+                                            format!("{}", fps),
+                                        )
+                                        .clicked()
+                                        && !is_active
+                                    {
+                                        Self::mark_custom_if_needed(config);
+                                        config.save();
+                                    }
+                                }
+                            });
+                        });
+                });
+
+                // Правая колонка: Рендеринг, сеть и звук
+                cols[1].vertical(|ui| {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(20, 18, 32))
+                        .stroke(Stroke::new(1.0f32, Color32::from_rgb(46, 41, 78)))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(16.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("✨  РЕНДЕРИНГ, СЕТЬ И ЗВУК")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(192, 132, 252)),
+                            );
+                            ui.add_space(10.0);
+
+                            let fs_label = if self.tearing_supported {
+                                "FastSync (минимальный инпут-лаг, AllowTearing)"
+                            } else {
+                                "FastSync (VSync fallback — tearing не поддержан)"
+                            };
+                            if ui
+                                .checkbox(&mut config.fastsync_tearing, fs_label)
+                                .changed()
+                            {
+                                config.save();
+                            }
+
+                            ui.add_space(8.0);
+
+                            ui.horizontal(|ui| {
+                                ui.label("CAS резкость:");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut config.cas_sharpening, 0.0..=1.0)
+                                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                                    )
+                                    .changed()
+                                {
+                                    config.save();
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+
+                            if ui
+                                .checkbox(
+                                    &mut config.fec_enabled,
+                                    "Reed-Solomon FEC (защита от потерь UDP)",
+                                )
+                                .changed()
+                            {
+                                config.save();
+                            }
+
+                            if config.fec_enabled {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Профиль FEC:");
+                                    let prev = config.fec_profile.clone();
+                                    egui::ComboBox::from_id_salt("settings_fec_profile")
+                                        .selected_text(&config.fec_profile)
+                                        .show_ui(ui, |ui| {
+                                            for prof in
+                                                ["LAN (10:1)", "Wi-Fi (10:2)", "Lossy (8:2)"]
+                                            {
+                                                ui.selectable_value(
+                                                    &mut config.fec_profile,
+                                                    prof.to_string(),
+                                                    prof,
+                                                );
+                                            }
+                                        });
+                                    if config.fec_profile != prev {
+                                        config.save();
+                                    }
+                                });
+                            }
+
+                            ui.add_space(8.0);
+
+                            if ui
+                                .checkbox(
+                                    &mut config.audio_enabled,
+                                    "Передача звука (WASAPI 48kHz Stereo)",
+                                )
+                                .changed()
+                            {
+                                config.save();
+                            }
+                        });
+                });
+            });
+        });
+    }
+
+    fn draw_diagnostics_tab(&mut self, ui: &mut egui::Ui) {
+        // Верхняя карточка: система, кодеки и мониторы
+        egui::Frame::none()
+            .fill(Color32::from_rgb(20, 18, 32))
+            .stroke(Stroke::new(1.0f32, Color32::from_rgb(46, 41, 78)))
+            .rounding(Rounding::same(10.0))
+            .inner_margin(14.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("🩺  СОСТОЯНИЕ СИСТЕМЫ И АППАРАТНОГО УСКОРЕНИЯ")
+                            .size(12.0)
+                            .strong()
+                            .color(Color32::from_rgb(192, 132, 252)),
+                    );
+                });
+                ui.add_space(8.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("Локальный IP: {}", self.cached_local_ip))
+                            .size(12.0)
+                            .color(Color32::from_rgb(226, 232, 240)),
+                    );
+                    ui.separator();
+                    let fs_text = if self.tearing_supported {
+                        "DXGI FastSync: Поддерживается"
+                    } else {
+                        "DXGI FastSync: Не поддерживается (VSync)"
+                    };
+                    let fs_color = if self.tearing_supported {
+                        Color32::from_rgb(52, 211, 153)
+                    } else {
+                        Color32::from_rgb(251, 191, 36)
+                    };
+                    ui.label(RichText::new(fs_text).size(12.0).color(fs_color));
+                    ui.separator();
+                    let codecs_str = if self.cached_codecs.is_empty() {
+                        "не найдены".to_string()
+                    } else {
+                        self.cached_codecs
+                            .iter()
+                            .map(|c| format!("{:?}", c))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    ui.label(
+                        RichText::new(format!("MFT Декодеры: {}", codecs_str))
+                            .size(12.0)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                });
+
+                if !self.cached_monitors.is_empty() {
+                    ui.add_space(6.0);
+                    let mons: Vec<String> = self
+                        .cached_monitors
+                        .iter()
+                        .map(|(idx, w, h)| format!("#{} ({}x{})", idx, w, h))
+                        .collect();
+                    ui.label(
+                        RichText::new(format!("Мониторы: {}", mons.join("  |  ")))
+                            .size(11.5)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                }
+            });
+
+        ui.add_space(10.0);
+
+        // Панель управления журналом событий
+        let logs = crate::log_buffer::snapshot_logs();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("📜  ЖУРНАЛ СОБЫТИЙ")
+                    .size(12.0)
+                    .strong()
+                    .color(Color32::from_rgb(148, 163, 184)),
+            );
+            ui.add_space(8.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.log_filter)
+                    .desired_width(220.0)
+                    .hint_text("Фильтр логов..."),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("🗑 Очистить").clicked() {
+                    crate::log_buffer::clear_logs();
+                }
+                if ui.button("📋 Копировать всё").clicked() {
+                    let dump = logs
+                        .iter()
+                        .map(|e| format!("[{}] {}: {}", e.level, e.target, e.message))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.output_mut(|o| o.copied_text = dump);
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+
+        // Область прокрутки логов
+        egui::Frame::none()
+            .fill(Color32::from_rgb(12, 11, 20))
+            .stroke(Stroke::new(1.0f32, Color32::from_rgb(40, 35, 68)))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .max_height(ui.available_height().max(180.0))
+                    .show(ui, |ui| {
+                        let needle = self.log_filter.trim().to_ascii_lowercase();
+                        let mut shown = 0usize;
+                        for entry in &logs {
+                            if !needle.is_empty()
+                                && !entry.message.to_ascii_lowercase().contains(&needle)
+                                && !entry.target.to_ascii_lowercase().contains(&needle)
+                            {
+                                continue;
+                            }
+                            shown += 1;
+                            let level_color = match entry.level {
+                                tracing::Level::ERROR => Color32::from_rgb(248, 113, 113),
+                                tracing::Level::WARN => Color32::from_rgb(251, 191, 36),
+                                tracing::Level::INFO => Color32::from_rgb(96, 165, 250),
+                                _ => Color32::from_rgb(148, 163, 184),
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!("[{}]", entry.level))
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(level_color),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{}: {}", entry.target, entry.message))
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(Color32::from_rgb(203, 213, 225)),
+                                );
+                            });
+                        }
+                        if shown == 0 {
+                            ui.label(
+                                RichText::new("Записей нет.")
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(100, 116, 139)),
+                            );
+                        }
+                    });
+            });
     }
 
     /// Отрисовка внутриигрового HUD оверлея поверх видеотрансляции

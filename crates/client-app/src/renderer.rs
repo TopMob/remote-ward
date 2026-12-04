@@ -13,12 +13,12 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
+    D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
     ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11VertexShader, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE,
-    D3D11_CREATE_DEVICE_FLAG, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_MAP_WRITE_DISCARD, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+    ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
+    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_FLAG, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
@@ -59,6 +59,11 @@ VSOutput main(uint id : SV_VertexID) {
 
 // Пиксельный шейдер для аппаратного преобразования NV12 -> RGB с адаптивной резкостью текста (CAS)
 const PS_NV12_HLSL: &str = r#"
+cbuffer CasConstants : register(b0) {
+    float u_cas_strength;
+    float3 u_padding;
+};
+
 Texture2D<float>  texY  : register(t0);
 Texture2D<float2> texUV : register(t1);
 SamplerState      samp  : register(s0);
@@ -69,20 +74,23 @@ struct VSOutput {
 };
 
 float4 main(VSOutput input) : SV_Target {
-    float2 texSize;
-    texY.GetDimensions(texSize.x, texSize.y);
-    float2 px = 1.0 / texSize;
-
     float yCenter = texY.Sample(samp, input.uv);
-    float yUp     = texY.Sample(samp, input.uv + float2(0.0, -px.y));
-    float yDown   = texY.Sample(samp, input.uv + float2(0.0,  px.y));
-    float yLeft   = texY.Sample(samp, input.uv + float2(-px.x, 0.0));
-    float yRight  = texY.Sample(samp, input.uv + float2( px.x, 0.0));
+    float y = yCenter;
+    if (u_cas_strength > 0.001) {
+        float2 texSize;
+        texY.GetDimensions(texSize.x, texSize.y);
+        float2 px = 1.0 / texSize;
 
-    // Адаптивная резкость (Contrast Adaptive Sharpening) для кристально четкого текста при даунскейле (1440p -> 1080p)
-    float yAvg = (yUp + yDown + yLeft + yRight) * 0.25;
-    float yDelta = yCenter - yAvg;
-    float y = clamp(yCenter + yDelta * 0.55, 0.0, 1.0);
+        float yUp     = texY.Sample(samp, input.uv + float2(0.0, -px.y));
+        float yDown   = texY.Sample(samp, input.uv + float2(0.0,  px.y));
+        float yLeft   = texY.Sample(samp, input.uv + float2(-px.x, 0.0));
+        float yRight  = texY.Sample(samp, input.uv + float2( px.x, 0.0));
+
+        // Адаптивная резкость (Contrast Adaptive Sharpening) для кристально четкого текста при даунскейле
+        float yAvg = (yUp + yDown + yLeft + yRight) * 0.25;
+        float yDelta = yCenter - yAvg;
+        y = clamp(yCenter + yDelta * u_cas_strength, 0.0, 1.0);
+    }
 
     float2 uv = texUV.Sample(samp, input.uv);
     float u = uv.x - 0.5;
@@ -122,6 +130,9 @@ pub struct D3D11Renderer {
     vs: ID3D11VertexShader,
     ps_nv12: ID3D11PixelShader,
     ps_bgra: ID3D11PixelShader,
+    cas_cb: ID3D11Buffer,
+    cas_strength: f32,
+    fastsync_enabled: bool,
     // NV12 текстуры на GPU
     tex_y: Option<ID3D11Texture2D>,
     tex_uv: Option<ID3D11Texture2D>,
@@ -238,6 +249,20 @@ impl D3D11Renderer {
         }
         let sampler = sampler.ok_or_else(windows::core::Error::from_win32)?;
 
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: 16,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
+        let mut cas_cb = None;
+        // SAFETY: cb_desc описывает 16-байтный динамический constant buffer для пиксельного шейдера.
+        unsafe {
+            device.CreateBuffer(&cb_desc, None, Some(&mut cas_cb))?;
+        }
+        let cas_cb = cas_cb.ok_or_else(windows::core::Error::from_win32)?;
+
         // 6. Инициализация D3D11 Egui Painter для лаунчера и внутриигрового оверлея
         let egui_painter = crate::egui_painter::D3D11EguiPainter::new(&device, &context)?;
 
@@ -256,6 +281,9 @@ impl D3D11Renderer {
             vs,
             ps_nv12,
             ps_bgra,
+            cas_cb,
+            cas_strength: 0.55,
+            fastsync_enabled: allow_tearing,
             tex_y: None,
             tex_uv: None,
             srv_y: None,
@@ -347,16 +375,25 @@ impl D3D11Renderer {
         unsafe { self.device.GetDeviceRemovedReason().is_err() }
     }
 
+    pub fn set_cas_strength(&mut self, strength: f32) {
+        self.cas_strength = strength.clamp(0.0, 1.0);
+    }
+
+    pub fn set_fastsync_enabled(&mut self, enabled: bool) {
+        self.fastsync_enabled = enabled;
+    }
+
     /// Аппаратный вывод содержимого буфера на экран (Flip Model, FastSync / VSync)
     pub fn present(&self) -> Result<(), windows::core::Error> {
-        let present_flags = if self.tearing_supported {
-            DXGI_PRESENT_ALLOW_TEARING
+        let use_tearing = self.tearing_supported && self.fastsync_enabled;
+        let (sync_interval, present_flags) = if use_tearing {
+            (0, DXGI_PRESENT_ALLOW_TEARING)
         } else {
-            DXGI_PRESENT(0)
+            (1, DXGI_PRESENT(0))
         };
         // SAFETY: self.swap_chain — валидный COM-указатель IDXGISwapChain1, созданный для окна HWND
         unsafe {
-            self.swap_chain.Present(0, present_flags).ok()?;
+            self.swap_chain.Present(sync_interval, present_flags).ok()?;
         }
         Ok(())
     }
@@ -561,7 +598,25 @@ impl D3D11Renderer {
                 .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
 
             if is_nv12 {
+                let mut mapped_cb = D3D11_MAPPED_SUBRESOURCE::default();
+                if self
+                    .context
+                    .Map(
+                        &self.cas_cb,
+                        0,
+                        D3D11_MAP_WRITE_DISCARD,
+                        0,
+                        Some(&mut mapped_cb),
+                    )
+                    .is_ok()
+                {
+                    let data = [self.cas_strength, 0.0f32, 0.0f32, 0.0f32];
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), mapped_cb.pData as *mut f32, 4);
+                    self.context.Unmap(&self.cas_cb, 0);
+                }
                 self.context.PSSetShader(&self.ps_nv12, None);
+                self.context
+                    .PSSetConstantBuffers(0, Some(&[Some(self.cas_cb.clone())]));
                 let srvs = [self.srv_y.clone(), self.srv_uv.clone()];
                 self.context.PSSetShaderResources(0, Some(&srvs));
             } else {

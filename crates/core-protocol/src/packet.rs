@@ -94,7 +94,7 @@ pub struct DatagramHeader {
     pub timestamp_us: [u8; 8],
     /// Длина полезной нагрузки, следующей сразу за заголовком
     pub payload_len: [u8; 2],
-    /// Выравнивание до 48 байт
+    /// Выравнивание до 40 байт
     pub reserved2: [u8; 6],
 }
 
@@ -230,6 +230,8 @@ impl DatagramHeader {
                 actual: header.get_version(),
             });
         }
+
+        let _ = ChannelId::try_from(header.channel)?;
 
         let declared_len = header.get_payload_len() as usize;
         if payload.len() < declared_len {

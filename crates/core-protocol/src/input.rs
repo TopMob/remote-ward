@@ -75,6 +75,21 @@ impl InputPacket {
         Ok(buf)
     }
 
+    /// Сериализация в предоставленный срез памяти без динамических аллокаций (Zero-Allocation)
+    pub fn write_to_slice(&self, out_buf: &mut [u8]) -> Result<usize, bincode::Error> {
+        if out_buf.is_empty() {
+            return Err(bincode::ErrorKind::SizeLimit.into());
+        }
+        out_buf[0] = crate::packet::MSG_TYPE_INPUT;
+        let mut cursor = std::io::Cursor::new(&mut out_buf[1..]);
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(MAX_INPUT_PACKET_SIZE)
+            .serialize_into(&mut cursor, self)?;
+        Ok(1 + cursor.position() as usize)
+    }
+
     /// Строгая десериализация из сетевой датаграммы с префиксом MSG_TYPE_INPUT с лимитом размера
     pub fn from_packet(packet: &[u8]) -> Result<Self, bincode::Error> {
         if packet.first() == Some(&crate::packet::MSG_TYPE_INPUT) {

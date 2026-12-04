@@ -9,6 +9,7 @@ description = "Low-level Win32 hardware scancode injection and input sanitizatio
 
 [dependencies]
 core-protocol = { path = "../core-protocol" }
+parking_lot = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

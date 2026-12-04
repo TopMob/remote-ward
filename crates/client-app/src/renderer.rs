@@ -9,7 +9,6 @@
 
 use windows::core::{s, Interface};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
 };
@@ -159,8 +158,8 @@ impl D3D11Renderer {
             )?;
         }
 
-        let device = device.unwrap();
-        let context = context.unwrap();
+        let device = device.ok_or_else(windows::core::Error::from_win32)?;
+        let context = context.ok_or_else(windows::core::Error::from_win32)?;
 
         // 2. Создаем DXGI Factory2 и проверяем поддержку FastSync / Tearing
         let dxgi_factory: IDXGIFactory2 =
@@ -237,7 +236,7 @@ impl D3D11Renderer {
         unsafe {
             device.CreateSamplerState(&sampler_desc, Some(&mut sampler))?;
         }
-        let sampler = sampler.unwrap();
+        let sampler = sampler.ok_or_else(windows::core::Error::from_win32)?;
 
         // 6. Инициализация D3D11 Egui Painter для лаунчера и внутриигрового оверлея
         let egui_painter = crate::egui_painter::D3D11EguiPainter::new(&device, &context)?;
@@ -550,6 +549,10 @@ impl D3D11Renderer {
             self.context.RSSetViewports(Some(&[viewport]));
             self.context
                 .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            // Сбрасываем состояние Blend/Rasterizer/InputLayout, которое могло остаться от D3D11EguiPainter
+            self.context.OMSetBlendState(None, None, 0xFFFFFFFF);
+            self.context.RSSetState(None);
+            self.context.IASetInputLayout(None);
 
             self.context
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -678,86 +681,32 @@ fn compile_vertex_shader(
     device: &ID3D11Device,
     source: &str,
 ) -> Result<ID3D11VertexShader, windows::core::Error> {
-    let mut code = None;
-    let mut error = None;
+    let code = crate::egui_painter::compile_hlsl_shader(source, s!("vs_5_0"), "Vertex shader")?;
+    let mut vs = None;
+    // SAFETY: code содержит валидный байткод скомпилированного вершинного шейдера.
     unsafe {
-        let hr = D3DCompile(
-            source.as_ptr() as *const _,
-            source.len(),
-            None,
-            None,
-            None,
-            s!("main"),
-            s!("vs_5_0"),
-            0,
-            0,
-            &mut code,
-            Some(&mut error),
-        );
-        if let Err(e) = hr {
-            if let Some(ref err_blob) = error {
-                let msg = std::slice::from_raw_parts(
-                    err_blob.GetBufferPointer() as *const u8,
-                    err_blob.GetBufferSize(),
-                );
-                tracing::error!(
-                    "Vertex shader compile error: {}",
-                    String::from_utf8_lossy(msg)
-                );
-            }
-            return Err(e);
-        }
-        let code = code.ok_or_else(windows::core::Error::from_win32)?;
-        let mut vs = None;
         device.CreateVertexShader(
             std::slice::from_raw_parts(code.GetBufferPointer() as *const u8, code.GetBufferSize()),
             None,
             Some(&mut vs),
         )?;
-        vs.ok_or_else(windows::core::Error::from_win32)
     }
+    vs.ok_or_else(windows::core::Error::from_win32)
 }
 
 fn compile_pixel_shader(
     device: &ID3D11Device,
     source: &str,
 ) -> Result<ID3D11PixelShader, windows::core::Error> {
-    let mut code = None;
-    let mut error = None;
+    let code = crate::egui_painter::compile_hlsl_shader(source, s!("ps_5_0"), "Pixel shader")?;
+    let mut ps = None;
+    // SAFETY: code содержит валидный байткод скомпилированного пиксельного шейдера.
     unsafe {
-        let hr = D3DCompile(
-            source.as_ptr() as *const _,
-            source.len(),
-            None,
-            None,
-            None,
-            s!("main"),
-            s!("ps_5_0"),
-            0,
-            0,
-            &mut code,
-            Some(&mut error),
-        );
-        if let Err(e) = hr {
-            if let Some(ref err_blob) = error {
-                let msg = std::slice::from_raw_parts(
-                    err_blob.GetBufferPointer() as *const u8,
-                    err_blob.GetBufferSize(),
-                );
-                tracing::error!(
-                    "Pixel shader compile error: {}",
-                    String::from_utf8_lossy(msg)
-                );
-            }
-            return Err(e);
-        }
-        let code = code.ok_or_else(windows::core::Error::from_win32)?;
-        let mut ps = None;
         device.CreatePixelShader(
             std::slice::from_raw_parts(code.GetBufferPointer() as *const u8, code.GetBufferSize()),
             None,
             Some(&mut ps),
         )?;
-        ps.ok_or_else(windows::core::Error::from_win32)
     }
+    ps.ok_or_else(windows::core::Error::from_win32)
 }

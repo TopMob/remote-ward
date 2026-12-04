@@ -48,6 +48,7 @@ pub struct LauncherUI {
     pub show_overlay: bool,
     pub connecting_addr: Option<SocketAddr>,
     pub copied_ip_at: Option<Instant>,
+    pub cached_local_ip: String,
 }
 
 impl LauncherUI {
@@ -68,6 +69,7 @@ impl LauncherUI {
             show_overlay: false,
             connecting_addr: None,
             copied_ip_at: None,
+            cached_local_ip: get_local_ip_string(),
         }
     }
 
@@ -324,10 +326,10 @@ impl LauncherUI {
                         }
                     });
 
-                    // Валидация в реальном времени
+                    // Валидация в реальном времени (строго без блокирующего DNS на UI-потоке)
                     let trimmed_input = self.manual_ip_input.trim();
                     if !trimmed_input.is_empty() {
-                        if let Some(resolved) = self.parse_manual_endpoint() {
+                        if let Some(resolved) = self.parse_manual_endpoint_fast() {
                             ui.add_space(2.0);
                             ui.label(
                                 RichText::new(format!("✓ Валидный адрес для подключения: {}", resolved))
@@ -760,8 +762,7 @@ impl LauncherUI {
                     ui.add_space(16.0);
 
                     // 3. Сетевой адрес хоста для ручного подключения
-                    let local_ip = get_local_ip_string();
-                    let formatted_endpoint = format!("{}:48001", local_ip);
+                    let formatted_endpoint = format!("{}:48001", self.cached_local_ip);
 
                     ui.horizontal(|ui| {
                         ui.label(
@@ -885,7 +886,7 @@ impl LauncherUI {
                             );
                             ui.add_space(8.0);
                             ui.label(
-                                RichText::new(format!("{:.1} FPS", fps))
+                                RichText::new(format!("{} FPS", fps))
                                     .size(12.0)
                                     .strong()
                                     .color(Color32::WHITE),
@@ -940,14 +941,13 @@ impl LauncherUI {
         action
     }
 
-    /// Парсинг введенного вручную адреса (поддержка IP, IP:порт, localhost)
-    pub fn parse_manual_endpoint(&self) -> Option<SocketAddr> {
+    /// Быстрый неблокирующий парсинг адреса без DNS-запросов (для валидации в UI-цикле)
+    pub fn parse_manual_endpoint_fast(&self) -> Option<SocketAddr> {
         let input = self.manual_ip_input.trim();
         if input.is_empty() {
             return None;
         }
 
-        // Поддержка localhost
         let normalized = if input.eq_ignore_ascii_case("localhost") {
             "127.0.0.1:48001".to_string()
         } else if input.to_ascii_lowercase().starts_with("localhost:") {
@@ -960,13 +960,29 @@ impl LauncherUI {
             return Some(addr);
         }
 
-        // Если порт не указан, подставляем стандартный порт управления 48001
         let with_port = format!("{}:48001", normalized);
         if let Ok(addr) = with_port.parse::<SocketAddr>() {
             return Some(addr);
         }
 
-        // Попытка DNS-резолвинга
+        None
+    }
+
+    /// Парсинг введенного вручную адреса (поддержка IP, IP:порт, localhost и DNS-имен)
+    pub fn parse_manual_endpoint(&self) -> Option<SocketAddr> {
+        if let Some(addr) = self.parse_manual_endpoint_fast() {
+            return Some(addr);
+        }
+
+        let input = self.manual_ip_input.trim();
+        if input.is_empty() {
+            return None;
+        }
+        let with_port = if input.contains(':') {
+            input.to_string()
+        } else {
+            format!("{}:48001", input)
+        };
         if let Ok(mut iter) = with_port.to_socket_addrs() {
             if let Some(addr) = iter.next() {
                 return Some(addr);

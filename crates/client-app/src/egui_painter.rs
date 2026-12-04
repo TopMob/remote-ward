@@ -584,6 +584,42 @@ fn create_dynamic_buffer(
     Ok(buffer.unwrap())
 }
 
+pub(crate) fn compile_hlsl_shader(
+    source: &str,
+    target: windows::core::PCSTR,
+    label: &str,
+) -> Result<windows::Win32::Graphics::Direct3D::ID3DBlob, windows::core::Error> {
+    let mut code = None;
+    let mut error = None;
+    // SAFETY: D3DCompile читает валидный срез `source` и возвращает скомпилированный байткод или буфер ошибки.
+    unsafe {
+        let hr = D3DCompile(
+            source.as_ptr() as *const _,
+            source.len(),
+            None,
+            None,
+            None,
+            s!("main"),
+            target,
+            0,
+            0,
+            &mut code,
+            Some(&mut error),
+        );
+        if let Err(e) = hr {
+            if let Some(ref err_blob) = error {
+                let msg = std::slice::from_raw_parts(
+                    err_blob.GetBufferPointer() as *const u8,
+                    err_blob.GetBufferSize(),
+                );
+                tracing::error!("{} compile error: {}", label, String::from_utf8_lossy(msg));
+            }
+            return Err(e);
+        }
+        code.ok_or_else(windows::core::Error::from_win32)
+    }
+}
+
 fn compile_vertex_shader_with_code(
     device: &ID3D11Device,
     source: &str,
@@ -594,87 +630,33 @@ fn compile_vertex_shader_with_code(
     ),
     windows::core::Error,
 > {
-    let mut code = None;
-    let mut error = None;
+    let code = compile_hlsl_shader(source, s!("vs_5_0"), "Egui vertex shader")?;
+    let mut vs = None;
+    // SAFETY: code содержит валидный байткод скомпилированного вершинного шейдера.
     unsafe {
-        let hr = D3DCompile(
-            source.as_ptr() as *const _,
-            source.len(),
-            None,
-            None,
-            None,
-            s!("main"),
-            s!("vs_5_0"),
-            0,
-            0,
-            &mut code,
-            Some(&mut error),
-        );
-        if let Err(e) = hr {
-            if let Some(ref err_blob) = error {
-                let msg = std::slice::from_raw_parts(
-                    err_blob.GetBufferPointer() as *const u8,
-                    err_blob.GetBufferSize(),
-                );
-                tracing::error!(
-                    "Egui vertex shader compile error: {}",
-                    String::from_utf8_lossy(msg)
-                );
-            }
-            return Err(e);
-        }
-        let code = code.ok_or_else(windows::core::Error::from_win32)?;
-        let mut vs = None;
         device.CreateVertexShader(
             std::slice::from_raw_parts(code.GetBufferPointer() as *const u8, code.GetBufferSize()),
             None,
             Some(&mut vs),
         )?;
-        let vs = vs.ok_or_else(windows::core::Error::from_win32)?;
-        Ok((vs, code))
     }
+    let vs = vs.ok_or_else(windows::core::Error::from_win32)?;
+    Ok((vs, code))
 }
 
 fn compile_pixel_shader(
     device: &ID3D11Device,
     source: &str,
 ) -> Result<ID3D11PixelShader, windows::core::Error> {
-    let mut code = None;
-    let mut error = None;
+    let code = compile_hlsl_shader(source, s!("ps_5_0"), "Egui pixel shader")?;
+    let mut ps = None;
+    // SAFETY: code содержит валидный байткод скомпилированного пиксельного шейдера.
     unsafe {
-        let hr = D3DCompile(
-            source.as_ptr() as *const _,
-            source.len(),
-            None,
-            None,
-            None,
-            s!("main"),
-            s!("ps_5_0"),
-            0,
-            0,
-            &mut code,
-            Some(&mut error),
-        );
-        if let Err(e) = hr {
-            if let Some(ref err_blob) = error {
-                let msg = std::slice::from_raw_parts(
-                    err_blob.GetBufferPointer() as *const u8,
-                    err_blob.GetBufferSize(),
-                );
-                tracing::error!(
-                    "Egui pixel shader compile error: {}",
-                    String::from_utf8_lossy(msg)
-                );
-            }
-            return Err(e);
-        }
-        let code = code.ok_or_else(windows::core::Error::from_win32)?;
-        let mut ps = None;
         device.CreatePixelShader(
             std::slice::from_raw_parts(code.GetBufferPointer() as *const u8, code.GetBufferSize()),
             None,
             Some(&mut ps),
         )?;
-        ps.ok_or_else(windows::core::Error::from_win32)
     }
+    ps.ok_or_else(windows::core::Error::from_win32)
 }

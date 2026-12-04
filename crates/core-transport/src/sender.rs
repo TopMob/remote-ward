@@ -125,16 +125,9 @@ impl PacedSender {
         missing_indices: &[u16],
         target_addr: SocketAddr,
     ) -> usize {
-        let packets = {
-            let nb = self.nack_buffer.lock();
-            nb.get_packets_for_nack(frame_id, missing_indices)
-        };
-
-        let count = packets.len();
-        for pkt in &packets {
+        let nb = self.nack_buffer.lock();
+        nb.for_each_packet_for_nack(frame_id, missing_indices, |pkt| {
             let _ = self.socket.send_to(pkt, target_addr);
-        }
-
-        count
+        })
     }
 }

@@ -802,6 +802,7 @@ name = "host-input"
 version = "0.1.0"
 dependencies = [
  "core-protocol",
+ "parking_lot 0.12.5",
  "thiserror 2.0.21",
  "tracing",
  "windows 0.58.0",

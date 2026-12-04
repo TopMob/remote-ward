@@ -4,9 +4,10 @@
 //! напрямую в стандартные динамики/наушники клиента с ультранизкой задержкой (<15 мс)
 //! и защитой от опустошения буфера (underflow concealment).
 
+use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Media::Audio::{
@@ -23,6 +24,7 @@ struct ActiveAudioEndpoint {
     buffer_frame_count: u32,
     device_id: String,
     is_float: bool,
+    channels: u16,
 }
 
 unsafe fn init_endpoint(
@@ -49,12 +51,14 @@ unsafe fn init_endpoint(
         audio_client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, buffer_duration, 0, &wfx, None);
 
     let mut is_float = false;
+    let mut channels = 2u16;
 
     if init_res.is_err() {
         let mix_ptr = audio_client.GetMixFormat()?;
         // SAFETY: mix_ptr валиден до вызова CoTaskMemFree
         let mix_fmt = unsafe { *mix_ptr };
         is_float = mix_fmt.wBitsPerSample == 32;
+        channels = mix_fmt.nChannels.max(1);
 
         let init_retry = audio_client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
@@ -81,6 +85,7 @@ unsafe fn init_endpoint(
         buffer_frame_count,
         device_id,
         is_float,
+        channels,
     })
 }
 
@@ -123,10 +128,7 @@ impl WasapiAudioPlayer {
 
     /// Добавить полученные от хоста PCM семплы (16 бит, 48 кГц, стерео) в очередь воспроизведения
     pub fn queue_pcm(&self, pcm_bytes: &[u8]) {
-        let mut queue = match self.audio_queue.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
+        let mut queue = self.audio_queue.lock();
         // Защита от переполнения: не держим более 100 мс звука в буфере, чтобы не создавать задержку
         const MAX_QUEUE_BYTES: usize = 48000 * 2 * 2 / 10; // 19200 байт = 100 мс
         if queue.len() > MAX_QUEUE_BYTES {
@@ -194,28 +196,39 @@ impl WasapiAudioPlayer {
                             let frames_needed = active.buffer_frame_count.saturating_sub(padding);
                             if frames_needed > 0 {
                                 if let Ok(p_data) = active.render_client.GetBuffer(frames_needed) {
-                                    let mut queue = match audio_queue.lock() {
-                                        Ok(g) => g,
-                                        Err(_) => break,
-                                    };
+                                    let mut queue = audio_queue.lock();
 
                                     if active.is_float {
-                                        // Приемник ожидает IEEE Float32 (4 байта на сэмпл, 8 байт на стерео фрейм)
-                                        // SAFETY: GetBuffer вернул p_data валидный для frames_needed стерео-фреймов Float32
+                                        let ch = active.channels.max(1) as usize;
+                                        // SAFETY: GetBuffer вернул p_data валидный для frames_needed * ch сэмплов Float32
                                         let dst_slice = std::slice::from_raw_parts_mut(
                                             p_data as *mut f32,
-                                            (frames_needed * 2) as usize,
+                                            frames_needed as usize * ch,
                                         );
-                                        let mut sample_idx = 0;
-                                        while sample_idx < dst_slice.len() && queue.len() >= 2 {
-                                            let b0 = queue.pop_front().unwrap_or(0);
-                                            let b1 = queue.pop_front().unwrap_or(0);
-                                            let sample_i16 = i16::from_le_bytes([b0, b1]);
-                                            dst_slice[sample_idx] = sample_i16 as f32 / 32768.0;
-                                            sample_idx += 1;
-                                        }
-                                        if sample_idx < dst_slice.len() {
-                                            dst_slice[sample_idx..].fill(0.0);
+                                        for frame_out in dst_slice.chunks_exact_mut(ch) {
+                                            if queue.len() >= 4 {
+                                                let l = i16::from_le_bytes([
+                                                    queue.pop_front().unwrap_or(0),
+                                                    queue.pop_front().unwrap_or(0),
+                                                ])
+                                                    as f32
+                                                    / 32768.0;
+                                                let r = i16::from_le_bytes([
+                                                    queue.pop_front().unwrap_or(0),
+                                                    queue.pop_front().unwrap_or(0),
+                                                ])
+                                                    as f32
+                                                    / 32768.0;
+                                                frame_out[0] = l;
+                                                if ch >= 2 {
+                                                    frame_out[1] = r;
+                                                }
+                                                for extra in &mut frame_out[2.min(ch)..] {
+                                                    *extra = 0.0;
+                                                }
+                                            } else {
+                                                frame_out.fill(0.0);
+                                            }
                                         }
                                     } else {
                                         // 16-bit PCM (4 байта на стерео фрейм)
@@ -223,7 +236,7 @@ impl WasapiAudioPlayer {
                                         // SAFETY: GetBuffer вернул p_data валидный для bytes_needed байт
                                         let dst_slice =
                                             std::slice::from_raw_parts_mut(p_data, bytes_needed);
-                                        let available = queue.len().min(bytes_needed);
+                                        let available = queue.len().min(bytes_needed) & !3;
 
                                         if available > 0 {
                                             for (i, byte) in queue.drain(..available).enumerate() {

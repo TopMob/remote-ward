@@ -96,11 +96,12 @@ impl FecEncoder {
         &self,
         data_shards: &[Vec<u8>],
     ) -> Result<Vec<Vec<u8>>, reed_solomon_erasure::Error> {
-        debug_assert_eq!(
-            data_shards.len(),
-            self.config.data_shards,
-            "FecEncoder: неверное количество data-шардов"
-        );
+        if data_shards.len() < self.config.data_shards {
+            return Err(reed_solomon_erasure::Error::TooFewShards);
+        }
+        if data_shards.len() > self.config.data_shards {
+            return Err(reed_solomon_erasure::Error::TooManyShards);
+        }
 
         let shard_size = data_shards.iter().map(|s| s.len()).max().unwrap_or(0);
         if shard_size == 0 {
@@ -217,6 +218,27 @@ impl FecDecoder {
         let data_shards = self.config.data_shards;
         let parity_shards = self.config.parity_shards;
 
+        if shard_index as usize >= self.config.total_shards()
+            || (total_shards != 0 && total_shards as usize > self.config.total_shards())
+        {
+            return None;
+        }
+
+        const MAX_FEC_GROUPS: usize = 64;
+        if self.groups.len() >= MAX_FEC_GROUPS && !self.groups.contains_key(&key) {
+            self.cleanup_expired();
+            if self.groups.len() >= MAX_FEC_GROUPS {
+                if let Some(oldest_key) = self
+                    .groups
+                    .iter()
+                    .min_by_key(|(_, st)| st.created_at)
+                    .map(|(k, _)| *k)
+                {
+                    self.groups.remove(&oldest_key);
+                }
+            }
+        }
+
         let state = self
             .groups
             .entry(key)
@@ -225,10 +247,6 @@ impl FecDecoder {
         if state.is_recovered {
             return None;
         }
-
-        // Корректируем ожидаемое количество шардов из заголовка пакета
-        // (может отличаться для последней группы)
-        let _ = total_shards; // используется только для диагностики
 
         state.add_shard(shard_index as usize, data);
 

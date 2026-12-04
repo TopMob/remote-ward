@@ -38,10 +38,12 @@ pub struct FrameReassembler {
     last_cleanup: Instant,
     max_pending_frames: usize,
     expected_session_id: Option<u64>,
+    chunk_pool: Vec<Vec<u8>>,
 }
 
 impl FrameReassembler {
     pub const MAX_PACKETS_PER_FRAME: u16 = 1024; // 1024 * 1380 байт = ~1.4 МБ на один кадр
+    const MAX_CHUNK_POOL_SIZE: usize = 256;
 
     pub fn new(max_frame_age: Duration) -> Self {
         Self {
@@ -52,6 +54,26 @@ impl FrameReassembler {
             last_cleanup: Instant::now(),
             max_pending_frames: 8, // Не более 8 неполных кадров одновременно
             expected_session_id: None,
+            chunk_pool: Vec::with_capacity(Self::MAX_CHUNK_POOL_SIZE),
+        }
+    }
+
+    fn alloc_chunk(&mut self, payload: &[u8]) -> Vec<u8> {
+        let mut buf = self
+            .chunk_pool
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(1400));
+        buf.clear();
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    fn recycle_frame_chunks(&mut self, mut frame: PartialFrame) {
+        for mut chunk in frame.chunks.drain(..).flatten() {
+            if self.chunk_pool.len() < Self::MAX_CHUNK_POOL_SIZE {
+                chunk.clear();
+                self.chunk_pool.push(chunk);
+            }
         }
     }
 
@@ -120,9 +142,23 @@ impl FrameReassembler {
                         std::cmp::Ordering::Greater
                     }
                 }) {
-                    self.pending_frames.remove(&oldest_id);
+                    if let Some(evicted) = self.pending_frames.remove(&oldest_id) {
+                        self.recycle_frame_chunks(evicted);
+                    }
                 }
             }
+        }
+
+        let mut new_chunk_opt = None;
+        if let Some(partial) = self.pending_frames.get(&frame_id) {
+            if partial.total_packets != total_packets {
+                return Ok(None);
+            }
+            if packet_idx < partial.chunks.len() && partial.chunks[packet_idx].is_none() {
+                new_chunk_opt = Some(self.alloc_chunk(payload));
+            }
+        } else {
+            new_chunk_opt = Some(self.alloc_chunk(payload));
         }
 
         let partial = self
@@ -142,48 +178,63 @@ impl FrameReassembler {
         partial.max_packet_idx_seen = partial.max_packet_idx_seen.max(packet_idx as u16);
 
         // Проверяем, не был ли этот фрагмент уже получен (дедупликация)
-        if packet_idx < partial.chunks.len() && partial.chunks[packet_idx].is_none() {
-            partial.chunks[packet_idx] = Some(payload.to_vec());
-            partial.received_packets += 1;
+        if let Some(chunk_buf) = new_chunk_opt {
+            if packet_idx < partial.chunks.len() && partial.chunks[packet_idx].is_none() {
+                partial.chunks[packet_idx] = Some(chunk_buf);
+                partial.received_packets += 1;
 
-            if partial.received_packets == partial.total_packets {
-                // Все фрагменты получены — собираем целый кадр
-                let total_size: usize = partial
-                    .chunks
-                    .iter()
-                    .map(|c| c.as_ref().map_or(0, |b| b.len()))
-                    .sum();
+                if partial.received_packets == partial.total_packets {
+                    // Все фрагменты получены — собираем целый кадр
+                    let total_size: usize = partial
+                        .chunks
+                        .iter()
+                        .map(|c| c.as_ref().map_or(0, |b| b.len()))
+                        .sum();
 
-                let mut full_data = Vec::with_capacity(total_size);
-                for chunk in partial.chunks.drain(..).flatten() {
-                    full_data.extend_from_slice(&chunk);
+                    let mut full_data = Vec::with_capacity(total_size);
+                    for mut chunk in partial.chunks.drain(..).flatten() {
+                        full_data.extend_from_slice(&chunk);
+                        if self.chunk_pool.len() < Self::MAX_CHUNK_POOL_SIZE {
+                            chunk.clear();
+                            self.chunk_pool.push(chunk);
+                        }
+                    }
+
+                    let completed = ReassembledFrame {
+                        session_id: partial.session_id,
+                        frame_id,
+                        timestamp_us: partial.timestamp_us,
+                        is_keyframe: partial.is_keyframe,
+                        data: full_data,
+                    };
+
+                    let is_keyframe = partial.is_keyframe;
+                    self.pending_frames.remove(&frame_id);
+
+                    if !self.has_completed_any
+                        || is_newer_frame(frame_id, self.latest_completed_frame_id)
+                    {
+                        self.latest_completed_frame_id = frame_id;
+                        self.has_completed_any = true;
+                    }
+
+                    // При получении ключевого кадра сбрасываем более старые неполные P-кадры
+                    if is_keyframe {
+                        let stale_ids: Vec<u32> = self
+                            .pending_frames
+                            .keys()
+                            .copied()
+                            .filter(|&id| !is_newer_frame(id, frame_id))
+                            .collect();
+                        for id in stale_ids {
+                            if let Some(evicted) = self.pending_frames.remove(&id) {
+                                self.recycle_frame_chunks(evicted);
+                            }
+                        }
+                    }
+
+                    return Ok(Some(completed));
                 }
-
-                let completed = ReassembledFrame {
-                    session_id: partial.session_id,
-                    frame_id,
-                    timestamp_us: partial.timestamp_us,
-                    is_keyframe: partial.is_keyframe,
-                    data: full_data,
-                };
-
-                let is_keyframe = partial.is_keyframe;
-                self.pending_frames.remove(&frame_id);
-
-                if !self.has_completed_any
-                    || is_newer_frame(frame_id, self.latest_completed_frame_id)
-                {
-                    self.latest_completed_frame_id = frame_id;
-                    self.has_completed_any = true;
-                }
-
-                // При получении ключевого кадра сбрасываем более старые неполные P-кадры
-                if is_keyframe {
-                    self.pending_frames
-                        .retain(|&id, _| is_newer_frame(id, frame_id));
-                }
-
-                return Ok(Some(completed));
             }
         }
 
@@ -241,8 +292,17 @@ impl FrameReassembler {
     fn cleanup_stale_frames(&mut self) {
         let now = Instant::now();
         let max_age = self.max_frame_age;
-        self.pending_frames
-            .retain(|_, frame| now.duration_since(frame.created_at) < max_age);
+        let stale_ids: Vec<u32> = self
+            .pending_frames
+            .iter()
+            .filter(|(_, frame)| now.duration_since(frame.created_at) >= max_age)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in stale_ids {
+            if let Some(evicted) = self.pending_frames.remove(&id) {
+                self.recycle_frame_chunks(evicted);
+            }
+        }
     }
 }
 

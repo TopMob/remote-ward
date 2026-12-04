@@ -1,6 +1,6 @@
+use parking_lot::Mutex;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
@@ -20,6 +20,8 @@ use core_protocol::{ButtonState, InputEvent, MouseButton};
 
 /// Высокоточный инжектор пользовательского ввода в Windows с отслеживанием зажатых клавиш
 pub struct WindowsInputInjector {
+    origin_x: AtomicI32,
+    origin_y: AtomicI32,
     screen_width: AtomicU32,
     screen_height: AtomicU32,
     pressed_keys: Mutex<HashSet<(u16, bool)>>,
@@ -29,10 +31,13 @@ pub struct WindowsInputInjector {
 impl WindowsInputInjector {
     /// Создает инжектор с автоматическим определением разрешения основного экрана
     pub fn new() -> Self {
+        // SAFETY: GetSystemMetrics с константами SM_CXSCREEN/SM_CYSCREEN безопасен.
         let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) } as u32;
         let screen_height = unsafe { GetSystemMetrics(SM_CYSCREEN) } as u32;
 
         Self {
+            origin_x: AtomicI32::new(0),
+            origin_y: AtomicI32::new(0),
             screen_width: AtomicU32::new(if screen_width > 0 { screen_width } else { 1920 }),
             screen_height: AtomicU32::new(if screen_height > 0 {
                 screen_height
@@ -47,6 +52,8 @@ impl WindowsInputInjector {
     /// Создает инжектор с явно заданным разрешением целевого захвата
     pub fn with_dimensions(width: u32, height: u32) -> Self {
         Self {
+            origin_x: AtomicI32::new(0),
+            origin_y: AtomicI32::new(0),
             screen_width: AtomicU32::new(if width > 0 { width } else { 1920 }),
             screen_height: AtomicU32::new(if height > 0 { height } else { 1080 }),
             pressed_keys: Mutex::new(HashSet::new()),
@@ -64,27 +71,31 @@ impl WindowsInputInjector {
         }
     }
 
+    /// Обновление виртуальных координат и размеров активного монитора (для multi-monitor)
+    pub fn update_region(&self, origin_x: i32, origin_y: i32, width: u32, height: u32) {
+        self.origin_x.store(origin_x, Ordering::Relaxed);
+        self.origin_y.store(origin_y, Ordering::Relaxed);
+        self.update_dimensions(width, height);
+    }
+
     /// Возвращает текущее множество зажатых скан-кодов клавиш (для тестирования и верификации)
     pub fn pressed_keys(&self) -> HashSet<(u16, bool)> {
-        self.pressed_keys.lock().unwrap().clone()
+        self.pressed_keys.lock().clone()
     }
 
     /// Возвращает текущее множество зажатых кнопок мыши (для тестирования и верификации)
     pub fn pressed_mouse_buttons(&self) -> HashSet<MouseButton> {
-        self.pressed_mouse_buttons.lock().unwrap().clone()
+        self.pressed_mouse_buttons.lock().clone()
     }
 
     /// Проверяет, зажата ли конкретная клавиша
     pub fn is_key_pressed(&self, scan_code: u16, is_extended: bool) -> bool {
-        self.pressed_keys
-            .lock()
-            .unwrap()
-            .contains(&(scan_code, is_extended))
+        self.pressed_keys.lock().contains(&(scan_code, is_extended))
     }
 
     /// Проверяет, зажата ли конкретная кнопка мыши
     pub fn is_mouse_button_pressed(&self, button: MouseButton) -> bool {
-        self.pressed_mouse_buttons.lock().unwrap().contains(&button)
+        self.pressed_mouse_buttons.lock().contains(&button)
     }
 
     /// Инжекция одного события ввода в ОС
@@ -110,9 +121,11 @@ impl WindowsInputInjector {
             InputEvent::MouseMoveAbsolute { x, y } => {
                 let max_w = self.screen_width.load(Ordering::Relaxed).saturating_sub(1) as i32;
                 let max_h = self.screen_height.load(Ordering::Relaxed).saturating_sub(1) as i32;
-                let clamped_x = (*x as i32).clamp(0, max_w);
-                let clamped_y = (*y as i32).clamp(0, max_h);
-                // SAFETY: Прямая субпиксельная установка курсора через SetCursorPos в границах экрана
+                let ox = self.origin_x.load(Ordering::Relaxed);
+                let oy = self.origin_y.load(Ordering::Relaxed);
+                let clamped_x = ox + (*x as i32).clamp(0, max_w);
+                let clamped_y = oy + (*y as i32).clamp(0, max_h);
+                // SAFETY: Прямая субпиксельная установка курсора через SetCursorPos в границах активного монитора
                 unsafe {
                     let _ = SetCursorPos(clamped_x, clamped_y);
                 }
@@ -121,7 +134,7 @@ impl WindowsInputInjector {
 
             InputEvent::MouseButton { button, state } => {
                 {
-                    let mut held = self.pressed_mouse_buttons.lock().unwrap();
+                    let mut held = self.pressed_mouse_buttons.lock();
                     if *state == ButtonState::Pressed {
                         held.insert(*button);
                     } else {
@@ -238,7 +251,7 @@ impl WindowsInputInjector {
                 state,
             } => {
                 let is_ctrl_alt_del = {
-                    let mut held = self.pressed_keys.lock().unwrap();
+                    let mut held = self.pressed_keys.lock();
                     if *state == ButtonState::Pressed {
                         held.insert((*scan_code, *is_extended));
                     } else {
@@ -313,6 +326,7 @@ impl WindowsInputInjector {
                     let proc = GetProcAddress(module, s!("SendSAS"));
                     if let Some(proc) = proc {
                         type SendSasFn = unsafe extern "system" fn(i32);
+                        // SAFETY: Сигнатура `SendSAS(BOOL AsUser)` из системной `sas.dll` принимает i32.
                         let send_sas_fn: SendSasFn = std::mem::transmute(proc);
                         send_sas_fn(0); // 0 = FALSE (system SAS)
                         tracing::info!("Успешно вызван SendSAS (Secure Attention Sequence)");
@@ -333,7 +347,7 @@ impl WindowsInputInjector {
 
         // 1. Отпускаем все зажатые кнопки мыши
         let held_buttons: Vec<MouseButton> = {
-            let mut guard = self.pressed_mouse_buttons.lock().unwrap();
+            let mut guard = self.pressed_mouse_buttons.lock();
             guard.drain().collect()
         };
 
@@ -383,7 +397,7 @@ impl WindowsInputInjector {
 
         // 2. Отпускаем все реально зажатые клавиши
         let held_keys: Vec<(u16, bool)> = {
-            let mut guard = self.pressed_keys.lock().unwrap();
+            let mut guard = self.pressed_keys.lock();
             guard.drain().collect()
         };
 

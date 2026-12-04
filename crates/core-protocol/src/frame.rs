@@ -42,10 +42,14 @@ impl FramePacketizer {
         frame_data: &[u8],
         max_payload_size: usize,
     ) -> impl Iterator<Item = (super::packet::DatagramHeader, &'_ [u8])> {
+        let effective_max = max_payload_size.clamp(1, u16::MAX as usize);
         let total_packets = if frame_data.is_empty() {
-            1
+            0
         } else {
-            frame_data.len().div_ceil(max_payload_size)
+            frame_data
+                .len()
+                .div_ceil(effective_max)
+                .min(u16::MAX as usize)
         } as u16;
 
         let mut flags_base = 0u8;
@@ -53,7 +57,7 @@ impl FramePacketizer {
             flags_base |= super::packet::flags::KEYFRAME;
         }
 
-        let chunks = frame_data.chunks(max_payload_size);
+        let chunks = frame_data.chunks(effective_max).take(u16::MAX as usize);
         let total = total_packets;
 
         chunks.enumerate().map(move |(idx, chunk)| {
@@ -93,6 +97,39 @@ impl FramePacketizer {
         out_buf[..header_bytes.len()].copy_from_slice(header_bytes);
         out_buf[header_bytes.len()..total_len].copy_from_slice(payload);
         total_len
+    }
+
+    /// Запись всех датаграмм кадра в переиспользуемый пул буферов (Zero-Allocation на горячем пути)
+    pub fn packetize_into_pool(
+        session_id: u64,
+        frame_id: u32,
+        timestamp_us: u64,
+        is_keyframe: bool,
+        frame_data: &[u8],
+        max_payload_size: usize,
+        out_packets: &mut Vec<Vec<u8>>,
+    ) {
+        let mut count = 0usize;
+        for (header, chunk) in Self::packetize(
+            session_id,
+            frame_id,
+            timestamp_us,
+            is_keyframe,
+            frame_data,
+            max_payload_size,
+        ) {
+            if count == out_packets.len() {
+                out_packets.push(Vec::with_capacity(
+                    super::packet::DatagramHeader::SIZE + max_payload_size.max(1),
+                ));
+            }
+            let buf = &mut out_packets[count];
+            buf.clear();
+            buf.extend_from_slice(bytemuck::bytes_of(&header));
+            buf.extend_from_slice(chunk);
+            count += 1;
+        }
+        out_packets.truncate(count);
     }
 
     /// Разбиение кадра на готовые к отправке датаграммы (для тестов или фолбэка)

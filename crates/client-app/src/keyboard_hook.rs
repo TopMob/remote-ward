@@ -200,8 +200,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         // 3. Alt + Tab, Alt + Shift + Tab, Alt + Esc, Alt + Space, Alt + F4
                         if alt_pressed {
                             if vk == VK_TAB {
-                                // Гарантируем, что на хосте Alt гарантированно зажат перед нажатием Tab
-                                if is_down {
+                                // Гарантируем, что на хосте Alt зажат, не дублируя уже отправленное нажатие
+                                if is_down && !ALT_DOWN.swap(true, Ordering::Relaxed) {
                                     let _ = ctx.input_tx.send(InputEvent::Keyboard {
                                         scan_code: 0x38, // Alt
                                         is_extended: false,
@@ -256,6 +256,10 @@ unsafe extern "system" fn low_level_keyboard_proc(
                             return LRESULT(1);
                         }
                     }
+                } else {
+                    WIN_DOWN.store(false, Ordering::Relaxed);
+                    ALT_DOWN.store(false, Ordering::Relaxed);
+                    CTRL_DOWN.store(false, Ordering::Relaxed);
                 }
             } else {
                 // Если окно не активно, сбрасываем состояние зажатых модификаторов
@@ -381,9 +385,13 @@ impl Drop for SystemKeyboardHook {
     fn drop(&mut self) {
         let tid = self.thread_id.load(Ordering::SeqCst);
         if tid != 0 {
-            // SAFETY: Отправка WM_QUIT в поток хука для корректного выхода из цикла сообщений
-            unsafe {
-                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            // SAFETY: Повторяем PostThreadMessageW кратко, если очередь сообщений потока ещё инициализируется.
+            for _ in 0..10 {
+                let posted = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+                if posted.is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
         if let Some(handle) = self.thread_handle.take() {

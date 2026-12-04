@@ -10,20 +10,6 @@ echo ===================================================
 echo           Remote-Ward Launcher
 echo ===================================================
 
-:: Check for git updates if git is available and repo exists
-where git >nul 2>&1
-if %ERRORLEVEL% equ 0 (
-    if exist ".git" (
-        echo [Remote-Ward] Checking for repository updates...
-        git pull --ff-only 2>nul
-        if !ERRORLEVEL! equ 0 (
-            echo [Remote-Ward] Repository is up to date.
-        ) else (
-            echo [Remote-Ward] Notice: Offline mode or working tree has local changes; skipping auto-update.
-        )
-    )
-)
-
 :: Locate release binary
 set "BIN_PATH="
 if exist "client-app.exe" (

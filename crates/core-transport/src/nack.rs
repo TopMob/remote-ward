@@ -67,9 +67,25 @@ impl NackTracker {
 
     /// Зарегистрировать пропущенный пакет кадра
     pub fn register_missing(&mut self, frame_id: u32, packet_index: u16) {
+        const MAX_TRACKED_FRAMES: usize = 32;
+        if self.missing.len() >= MAX_TRACKED_FRAMES && !self.missing.contains_key(&frame_id) {
+            self.cleanup_old(Duration::from_millis(100));
+            if self.missing.len() >= MAX_TRACKED_FRAMES {
+                if let Some(&oldest_fid) = self
+                    .missing
+                    .iter()
+                    .min_by_key(|(_, v)| v.first().map(|m| m.detected_at))
+                    .map(|(k, _)| k)
+                {
+                    self.missing.remove(&oldest_fid);
+                }
+            }
+        }
         let entry = self.missing.entry(frame_id).or_default();
         // Не добавлять дубликаты
-        if !entry.iter().any(|m| m.packet_index == packet_index) {
+        if entry.len() < MAX_PACKETS_PER_FRAME
+            && !entry.iter().any(|m| m.packet_index == packet_index)
+        {
             entry.push(MissingPacket {
                 packet_index,
                 detected_at: Instant::now(),
@@ -112,7 +128,9 @@ impl NackTracker {
                 .collect();
 
             if !pending.is_empty() {
-                result.push((*frame_id, pending));
+                for chunk in pending.chunks(32) {
+                    result.push((*frame_id, chunk.to_vec()));
+                }
             }
         }
 
@@ -174,8 +192,8 @@ pub struct BufferedPacket {
 /// Хранит последние `MAX_FRAMES_BUFFERED` кадров.
 /// При получении NACK ищет нужный пакет и возвращает его для повторной отправки.
 pub struct NackBuffer {
-    /// Кольцевая очередь: (frame_id, packets)
-    frames: VecDeque<(u32, Vec<BufferedPacket>)>,
+    /// Кольцевая очередь: (frame_id, created_at, packets)
+    frames: VecDeque<(u32, Instant, Vec<BufferedPacket>)>,
     max_frames: usize,
 }
 
@@ -200,17 +218,18 @@ impl NackBuffer {
         if self.frames.len() >= self.max_frames {
             self.frames.pop_front();
         }
-        self.frames.push_back((frame_id, Vec::with_capacity(32)));
+        self.frames
+            .push_back((frame_id, Instant::now(), Vec::with_capacity(32)));
     }
 
     /// Добавить отправленный пакет в буфер текущего кадра
     pub fn buffer_packet(&mut self, frame_id: u32, packet_index: u16, datagram: Vec<u8>) {
         // Находим запись для этого frame_id
-        if let Some((_, packets)) = self
+        if let Some((_, _, packets)) = self
             .frames
             .iter_mut()
             .rev()
-            .find(|(fid, _)| *fid == frame_id)
+            .find(|(fid, _, _)| *fid == frame_id)
         {
             if packets.len() < MAX_PACKETS_PER_FRAME {
                 packets.push(BufferedPacket {
@@ -229,9 +248,18 @@ impl NackBuffer {
     pub fn get_packets_for_nack(&self, frame_id: u32, missing_indices: &[u16]) -> Vec<Vec<u8>> {
         let mut result = Vec::with_capacity(missing_indices.len());
 
-        if let Some((_, packets)) = self.frames.iter().rev().find(|(fid, _)| *fid == frame_id) {
+        if let Some((_, _, packets)) = self
+            .frames
+            .iter()
+            .rev()
+            .find(|(fid, _, _)| *fid == frame_id)
+        {
             for &idx in missing_indices {
-                if let Some(pkt) = packets.iter().find(|p| p.packet_index == idx) {
+                if let Some(pkt) = packets
+                    .get(idx as usize)
+                    .filter(|p| p.packet_index == idx)
+                    .or_else(|| packets.iter().find(|p| p.packet_index == idx))
+                {
                     result.push(pkt.datagram.clone());
                 }
             }
@@ -240,13 +268,41 @@ impl NackBuffer {
         result
     }
 
+    /// Вызвать замыкание для каждого найденного по NACK пакета без промежуточных аллокаций
+    pub fn for_each_packet_for_nack<F>(
+        &self,
+        frame_id: u32,
+        missing_indices: &[u16],
+        mut f: F,
+    ) -> usize
+    where
+        F: FnMut(&[u8]),
+    {
+        let mut sent = 0usize;
+        if let Some((_, _, packets)) = self
+            .frames
+            .iter()
+            .rev()
+            .find(|(fid, _, _)| *fid == frame_id)
+        {
+            for &idx in missing_indices {
+                if let Some(pkt) = packets
+                    .get(idx as usize)
+                    .filter(|p| p.packet_index == idx)
+                    .or_else(|| packets.iter().find(|p| p.packet_index == idx))
+                {
+                    f(&pkt.datagram);
+                    sent += 1;
+                }
+            }
+        }
+        sent
+    }
+
     /// Удалить кадры старше указанного порога
     pub fn cleanup_old(&mut self, max_age: Duration) {
-        self.frames.retain(|(_, packets)| {
-            packets
-                .first()
-                .is_none_or(|p| p.sent_at.elapsed() < max_age)
-        });
+        self.frames
+            .retain(|(_, created_at, _)| created_at.elapsed() < max_age);
     }
 
     /// Количество кадров в буфере

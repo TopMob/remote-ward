@@ -60,9 +60,10 @@ pub async fn resolve_public_address(
     stun_server: &str,
     timeout: Duration,
 ) -> Result<StunResult, StunError> {
+    let local_is_ipv4 = socket.local_addr().map(|a| a.is_ipv4()).unwrap_or(true);
     let server_addr: SocketAddr = tokio::net::lookup_host(stun_server)
         .await?
-        .next()
+        .find(|addr| addr.is_ipv4() == local_is_ipv4)
         .ok_or(StunError::NoAddressesFound)?;
 
     // 1. Формируем заголовок STUN Binding Request (20 байт)
@@ -71,37 +72,44 @@ pub async fn resolve_public_address(
     request[2..4].copy_from_slice(&0u16.to_be_bytes()); // Message Length = 0
     request[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
 
-    // 12 случайных байт Transaction ID
+    // 12 псевдослучайных байт Transaction ID (время + PID + монотонный счётчик)
+    static STUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = STUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let mut seed =
+        nanos ^ ((std::process::id() as u64) << 32) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let mut tx_id = [0u8; 12];
-    for (i, b) in tx_id.iter_mut().enumerate() {
-        *b = (std::process::id() as u8)
-            .wrapping_add(i as u8)
-            .wrapping_mul(31);
+    for chunk in tx_id.chunks_mut(4) {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let bytes = ((seed >> 32) as u32).to_be_bytes();
+        chunk.copy_from_slice(&bytes);
     }
     request[8..20].copy_from_slice(&tx_id);
 
     let t0 = std::time::Instant::now();
     socket.send_to(&request, server_addr).await?;
 
-    // 2. Ожидаем ответ STUN Binding Response
+    // 2. Ожидаем ответ STUN Binding Response (игнорируя посторонние UDP-пакеты на сокете)
     let mut buf = [0u8; 512];
-    let (len, _src) = tokio::time::timeout(timeout, socket.recv_from(&mut buf)).await??;
-
-    if len < 20 {
-        return Err(StunError::ResponseTooShort(len));
-    }
-
-    let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
-    let magic = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
-
-    if msg_type != BINDING_RESPONSE || magic != STUN_MAGIC_COOKIE {
-        return Err(StunError::InvalidResponse);
-    }
-
-    // Проверяем совпадение Transaction ID
-    if buf[8..20] != tx_id {
-        return Err(StunError::TransactionIdMismatch);
-    }
+    let len = tokio::time::timeout(timeout, async {
+        loop {
+            let (len, _src) = socket.recv_from(&mut buf).await?;
+            if len >= 20 {
+                let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
+                let magic = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                if msg_type == BINDING_RESPONSE && magic == STUN_MAGIC_COOKIE && buf[8..20] == tx_id
+                {
+                    return Ok::<usize, StunError>(len);
+                }
+            }
+        }
+    })
+    .await??;
 
     let rtt_ms = t0.elapsed().as_millis() as u32;
 

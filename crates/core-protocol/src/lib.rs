@@ -37,6 +37,13 @@ mod tests {
         assert_eq!(decoded.session_id, 0xDEAD_BEEF_CAFE_BABE);
         assert_eq!(decoded.sequence, 1);
         assert_eq!(decoded.event, event);
+
+        let mut slice_buf = [0u8; 64];
+        let len = packet
+            .write_to_slice(&mut slice_buf)
+            .expect("write_to_slice");
+        let decoded_slice = InputPacket::from_packet(&slice_buf[..len]).expect("deserialize slice");
+        assert_eq!(decoded_slice, decoded);
     }
 
     #[test]

@@ -3,14 +3,14 @@ use std::time::Instant;
 use thiserror::Error;
 use windows::core::{Interface, GUID, VARIANT};
 use windows::Win32::Media::MediaFoundation::{
-    ICodecAPI, IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_H264,
-    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFT_MESSAGE_COMMAND_FLUSH, MFT_OUTPUT_DATA_BUFFER,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION,
+    ICodecAPI, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_OUTPUT_DATA_BUFFER, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 
 const CLSID_CMSH264DECODER_MFT: GUID = GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
@@ -40,9 +40,15 @@ pub struct MftVideoDecoder {
     decoder: Option<IMFTransform>,
     width: u32,
     height: u32,
+    fps: u32,
     codec: VideoCodec,
     output_stream_id: u32,
     frame_count: u64,
+    reusable_in_sample: Option<IMFSample>,
+    reusable_in_buffer: Option<IMFMediaBuffer>,
+    reusable_in_cap: u32,
+    reusable_out_sample: Option<IMFSample>,
+    reusable_out_cap: u32,
 }
 
 impl MftVideoDecoder {
@@ -61,10 +67,22 @@ impl MftVideoDecoder {
         };
 
         std::thread::spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let _ = MFStartup(MF_VERSION, 0);
-            let res: Result<IMFTransform, _> = CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER);
-            res.is_ok()
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let mf_ok = MFStartup(MF_VERSION, 0).is_ok();
+            let supported = if mf_ok {
+                let res: Result<IMFTransform, _> =
+                    CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER);
+                res.is_ok()
+            } else {
+                false
+            };
+            if mf_ok {
+                let _ = MFShutdown();
+            }
+            if com_ok {
+                CoUninitialize();
+            }
+            supported
         })
         .join()
         .unwrap_or(false)
@@ -154,10 +172,22 @@ impl MftVideoDecoder {
             decoder: Some(decoder),
             width,
             height,
+            fps: 60,
             codec,
             output_stream_id: 0,
             frame_count: 0,
+            reusable_in_sample: None,
+            reusable_in_buffer: None,
+            reusable_in_cap: 0,
+            reusable_out_sample: None,
+            reusable_out_cap: 0,
         })
+    }
+
+    pub fn set_fps(&mut self, fps: u32) {
+        if fps > 0 {
+            self.fps = fps;
+        }
     }
 
     /// Текущий активный видеокодек
@@ -198,11 +228,16 @@ impl MftVideoDecoder {
             / 2;
         let buffer_size = (stream_info.cbSize as usize).max(min_nv12_size) as u32;
 
-        let output_sample: IMFSample = unsafe { MFCreateSample()? };
-        let output_buffer = unsafe { MFCreateMemoryBuffer(buffer_size)? };
-        unsafe {
-            output_sample.AddBuffer(&output_buffer)?;
+        if self.reusable_out_sample.is_none() || self.reusable_out_cap < buffer_size {
+            let output_sample: IMFSample = unsafe { MFCreateSample()? };
+            let output_buffer = unsafe { MFCreateMemoryBuffer(buffer_size)? };
+            unsafe {
+                output_sample.AddBuffer(&output_buffer)?;
+            }
+            self.reusable_out_sample = Some(output_sample);
+            self.reusable_out_cap = buffer_size;
         }
+        let output_sample = self.reusable_out_sample.clone().unwrap();
 
         let mut output_data = MFT_OUTPUT_DATA_BUFFER {
             dwStreamID: self.output_stream_id,
@@ -287,9 +322,20 @@ impl MftVideoDecoder {
     ) -> Result<Option<(u32, u32, u64)>, DecodeError> {
         let t0 = Instant::now();
 
-        // 1. Создаем IMFSample с полезной нагрузкой NAL
-        let sample: IMFSample = unsafe { MFCreateSample()? };
-        let buffer = unsafe { MFCreateMemoryBuffer(compressed_nal.len() as u32)? };
+        let needed_len = compressed_nal.len() as u32;
+        if self.reusable_in_sample.is_none() || self.reusable_in_cap < needed_len {
+            let cap = needed_len.max(64 * 1024);
+            let sample: IMFSample = unsafe { MFCreateSample()? };
+            let buffer = unsafe { MFCreateMemoryBuffer(cap)? };
+            unsafe {
+                sample.AddBuffer(&buffer)?;
+            }
+            self.reusable_in_sample = Some(sample);
+            self.reusable_in_buffer = Some(buffer);
+            self.reusable_in_cap = cap;
+        }
+        let sample = self.reusable_in_sample.clone().unwrap();
+        let buffer = self.reusable_in_buffer.clone().unwrap();
 
         unsafe {
             let mut ptr = std::ptr::null_mut();
@@ -298,13 +344,13 @@ impl MftVideoDecoder {
             buffer.Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len))?;
             std::ptr::copy_nonoverlapping(compressed_nal.as_ptr(), ptr, compressed_nal.len());
             buffer.Unlock()?;
-            buffer.SetCurrentLength(compressed_nal.len() as u32)?;
-            sample.AddBuffer(&buffer)?;
+            buffer.SetCurrentLength(needed_len)?;
 
             // Устанавливаем метку времени (в 100-нс интервалах)
-            let time_100ns = self.frame_count as i64 * (10_000_000 / 60);
+            let frame_dur = 10_000_000i64 / self.fps.max(1) as i64;
+            let time_100ns = self.frame_count as i64 * frame_dur;
             let _ = sample.SetSampleTime(time_100ns);
-            let _ = sample.SetSampleDuration(10_000_000 / 60);
+            let _ = sample.SetSampleDuration(frame_dur);
         }
         self.frame_count += 1;
 
@@ -348,6 +394,9 @@ impl MftVideoDecoder {
 impl Drop for MftVideoDecoder {
     fn drop(&mut self) {
         // SAFETY: Все COM-интерфейсы Media Foundation обязаны быть освобождены ДО вызова MFShutdown()
+        drop(self.reusable_in_buffer.take());
+        drop(self.reusable_in_sample.take());
+        drop(self.reusable_out_sample.take());
         drop(self.decoder.take());
         unsafe {
             let _ = MFShutdown();

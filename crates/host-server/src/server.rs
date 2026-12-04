@@ -1,7 +1,8 @@
+use parking_lot::{Mutex, RwLock};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
 use core_protocol::{
@@ -80,7 +81,7 @@ impl RemoteWardHost {
         let state = Arc::new(ServerState {
             client_endpoint: Arc::new(RwLock::new(None)),
             client_control_endpoint: Arc::new(RwLock::new(None)),
-            last_client_activity: Arc::new(parking_lot::Mutex::new(Instant::now())),
+            last_client_activity: Arc::new(Mutex::new(Instant::now())),
             session_id: Arc::new(AtomicU64::new(0)),
             force_keyframe: Arc::new(AtomicBool::new(true)),
             selected_codec: Arc::new(RwLock::new(config.preferred_codec)),
@@ -126,8 +127,16 @@ impl RemoteWardHost {
 
     /// Запуск управляющего и потокового сервера
     pub async fn run(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let gpu_name = host_capture::DxgiCapturer::enumerate_adapters()
+            .ok()
+            .and_then(|mut list| list.drain(..).next().map(|a| a.description))
+            .unwrap_or_else(|| "NVIDIA GPU (NVENC)".to_string());
+
         tracing::info!("============================================================");
-        tracing::info!("       ЗАПУСК СЕРВЕРА REMOTE-WARD НА ХОСТЕ (RTX 2060)       ");
+        tracing::info!(
+            "       ЗАПУСК СЕРВЕРА REMOTE-WARD НА ХОСТЕ ({})       ",
+            gpu_name
+        );
         tracing::info!("============================================================");
 
         // 1. Создаем сокет для управления и ввода с оптимизацией буферов и QoS DSCP
@@ -166,6 +175,7 @@ impl RemoteWardHost {
             let fps = self.config.fps;
             let display_w_atomic = Arc::clone(&self.state.display_width);
             let display_h_atomic = Arc::clone(&self.state.display_height);
+            let gpu_name_beacon = gpu_name.clone();
 
             tokio::spawn(async move {
                 let broadcast_sock = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
@@ -205,7 +215,7 @@ impl RemoteWardHost {
                         display_width: if w > 0 { w } else { 2560 },
                         display_height: if h > 0 { h } else { 1440 },
                         max_fps: fps,
-                        gpu_name: "NVIDIA GeForce RTX 2060 SUPER".to_string(),
+                        gpu_name: gpu_name_beacon.clone(),
                     };
 
                     if let Ok(bytes) = beacon.to_bytes() {
@@ -222,6 +232,7 @@ impl RemoteWardHost {
         // 2. Создаем сокет для видеопотока с буфером 4 МБ для защиты от сброса пакетов ОС и QoS
         let video_socket_raw =
             std::net::UdpSocket::bind(format!("0.0.0.0:{}", self.config.video_port))?;
+        let _ = video_socket_raw.set_read_timeout(Some(Duration::from_millis(200)));
         let sock_ref = socket2::SockRef::from(&video_socket_raw);
         let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
         let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
@@ -245,14 +256,16 @@ impl RemoteWardHost {
                                 core_protocol::DatagramHeader::parse(&punch_buf[..len])
                             {
                                 if hdr.flags & core_protocol::flags::HOLE_PUNCH != 0 {
+                                    let expected_sid =
+                                        state_punch.session_id.load(Ordering::Relaxed);
+                                    let is_matching_session =
+                                        expected_sid == 0 || hdr.get_session_id() == expected_sid;
                                     let is_matching_ip = {
-                                        let ctrl =
-                                            state_punch.client_control_endpoint.read().unwrap();
+                                        let ctrl = state_punch.client_control_endpoint.read();
                                         ctrl.as_ref().is_none_or(|c| c.ip() == src.ip())
                                     };
-                                    if is_matching_ip {
-                                        let mut endpoint =
-                                            state_punch.client_endpoint.write().unwrap();
+                                    if is_matching_ip && is_matching_session {
+                                        let mut endpoint = state_punch.client_endpoint.write();
                                         if endpoint.as_ref() != Some(&src) {
                                             tracing::info!(
                                                 "Видеосокет хоста успешно сопряжен с клиентом: {} (получен HOLE_PUNCH session: {})!",
@@ -285,7 +298,11 @@ impl RemoteWardHost {
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 while state.is_running.load(Ordering::Relaxed) {
-                    match socket.recv_from(&mut buf).await {
+                    let recv_res = tokio::select! {
+                        res = socket.recv_from(&mut buf) => res,
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
+                    };
+                    match recv_res {
                         Ok((len, src)) => {
                             let data = &buf[..len];
                             if data.is_empty() {
@@ -295,18 +312,17 @@ impl RemoteWardHost {
                             // 1. Проверяем пакеты ввода (MSG_TYPE_INPUT)
                             if data[0] == core_protocol::MSG_TYPE_INPUT {
                                 let is_authorized = {
-                                    let ctrl = state.client_control_endpoint.read().unwrap();
-                                    let video = state.client_endpoint.read().unwrap();
+                                    let ctrl = state.client_control_endpoint.read();
+                                    let video = state.client_endpoint.read();
                                     ctrl.as_ref().is_some_and(|c| c.ip() == src.ip())
                                         || video.as_ref().is_some_and(|v| v.ip() == src.ip())
                                 };
 
                                 if is_authorized {
                                     *state.last_client_activity.lock() = Instant::now();
+                                    let active_sid = state.session_id.load(Ordering::Relaxed);
                                     if let Ok(input_pkt) = InputPacket::from_packet(data) {
-                                        if input_pkt.session_id
-                                            == state.session_id.load(Ordering::Relaxed)
-                                        {
+                                        if active_sid != 0 && input_pkt.session_id == active_sid {
                                             if let Err(e) = injector.inject(&input_pkt.event) {
                                                 tracing::trace!("Ошибка инжекции ввода: {:?}", e);
                                             }
@@ -322,35 +338,80 @@ impl RemoteWardHost {
 
                             // 2. Проверяем управляющие сообщения (MSG_TYPE_CONTROL)
                             if let Ok(ctrl_msg) = ControlMessage::from_packet(data) {
-                                *state.last_client_activity.lock() = Instant::now();
+                                let active_sid = state.session_id.load(Ordering::Relaxed);
+                                let is_known_client = {
+                                    let ctrl = state.client_control_endpoint.read();
+                                    ctrl.as_ref().is_some_and(|c| c.ip() == src.ip())
+                                };
+                                let is_authorized_session = is_known_client
+                                    && active_sid != 0
+                                    && ctrl_msg.session_id() == Some(active_sid);
+
+                                if is_known_client {
+                                    *state.last_client_activity.lock() = Instant::now();
+                                }
+
                                 match ctrl_msg {
                                     ControlMessage::ClientHello(hello) => {
-                                        *state.client_control_endpoint.write().unwrap() = Some(src);
+                                        let can_accept = {
+                                            let ctrl = state.client_control_endpoint.read();
+                                            match *ctrl {
+                                                None => true,
+                                                Some(existing) if existing.ip() == src.ip() => true,
+                                                Some(_) => {
+                                                    state.last_client_activity.lock().elapsed()
+                                                        > Duration::from_millis(2000)
+                                                }
+                                            }
+                                        };
+                                        if !can_accept {
+                                            tracing::warn!(
+                                                "Отклонён ClientHello от {}: уже есть активная сессия",
+                                                src
+                                            );
+                                            continue;
+                                        }
+
+                                        *state.last_client_activity.lock() = Instant::now();
+                                        *state.client_control_endpoint.write() = Some(src);
+
+                                        let mut rand_bytes = [0u8; 8];
+                                        let _ = getrandom::getrandom(&mut rand_bytes);
+                                        let new_sid = u64::from_le_bytes(rand_bytes).max(1);
+                                        state.session_id.store(new_sid, Ordering::SeqCst);
+
                                         tracing::info!(
-                                            "Клиент подключился: {} (v{}) с адреса {}",
+                                            "Клиент подключился: {} (v{}) с адреса {} [session_id={}]",
                                             hello.client_name,
                                             hello.client_version,
-                                            src
+                                            src,
+                                            new_sid
                                         );
 
-                                        // Выбираем лучший кодек из поддерживаемых клиентом
-                                        let selected =
-                                            if hello.supported_codecs.contains(&VideoCodec::HEVC) {
+                                        // Выбираем лучший кодек из поддерживаемых клиентом (учитывая preferred_codec)
+                                        let selected = match hello.preferred_codec {
+                                            Some(pref)
+                                                if hello.supported_codecs.contains(&pref) =>
+                                            {
+                                                pref
+                                            }
+                                            _ if hello
+                                                .supported_codecs
+                                                .contains(&VideoCodec::HEVC) =>
+                                            {
                                                 VideoCodec::HEVC
-                                            } else {
-                                                VideoCodec::H264
-                                            };
+                                            }
+                                            _ => VideoCodec::H264,
+                                        };
 
                                         {
-                                            let mut current_codec =
-                                                state.selected_codec.write().unwrap();
+                                            let mut current_codec = state.selected_codec.write();
                                             *current_codec = selected;
                                         }
 
                                         // Сохраняем адрес видеопотока клиента
                                         {
-                                            let mut endpoint =
-                                                state.client_endpoint.write().unwrap();
+                                            let mut endpoint = state.client_endpoint.write();
                                             let client_video_addr = if hello.video_port > 0 {
                                                 SocketAddr::new(src.ip(), hello.video_port)
                                             } else {
@@ -416,7 +477,7 @@ impl RemoteWardHost {
                                             server_name: "remote-ward-host".into(),
                                             server_version: "0.1.0".into(),
                                             protocol_version: PROTOCOL_VERSION as u32,
-                                            session_id: 1,
+                                            session_id: new_sid,
                                             selected_codec: selected,
                                             strategy,
                                             width: if real_w > 0 {
@@ -445,7 +506,9 @@ impl RemoteWardHost {
                                         }
                                     }
 
-                                    ControlMessage::RequestKeyframe { reason, .. } => {
+                                    ControlMessage::RequestKeyframe { reason, .. }
+                                        if is_authorized_session =>
+                                    {
                                         tracing::debug!(
                                             "Клиент запросил ключевой кадр: {}",
                                             reason
@@ -457,9 +520,8 @@ impl RemoteWardHost {
                                         frame_id,
                                         missing_packet_indices,
                                         ..
-                                    } => {
-                                        if let Some(target) = *state.client_endpoint.read().unwrap()
-                                        {
+                                    } if is_authorized_session => {
+                                        if let Some(target) = *state.client_endpoint.read() {
                                             let mut sanitized = missing_packet_indices;
                                             sanitized.sort_unstable();
                                             sanitized.dedup();
@@ -477,12 +539,12 @@ impl RemoteWardHost {
                                     }
 
                                     ControlMessage::Ping {
+                                        session_id: ping_sid,
                                         sequence,
                                         send_timestamp_us,
-                                        ..
                                     } => {
                                         let pong = ControlMessage::Pong {
-                                            session_id: 1,
+                                            session_id: ping_sid,
                                             sequence,
                                             send_timestamp_us,
                                         };
@@ -492,12 +554,12 @@ impl RemoteWardHost {
                                     }
 
                                     ControlMessage::SpeedProbe {
+                                        session_id: probe_sid,
                                         sequence,
                                         payload_size,
-                                        ..
                                     } => {
                                         let ack = ControlMessage::SpeedProbeAck {
-                                            session_id: 1,
+                                            session_id: probe_sid,
                                             sequence,
                                             payload_size,
                                         };
@@ -509,7 +571,7 @@ impl RemoteWardHost {
                                     ControlMessage::ChangeStreamSettings {
                                         target_bitrate_kbps,
                                         ..
-                                    } => {
+                                    } if is_authorized_session => {
                                         let clamped = target_bitrate_kbps.clamp(4_000, 60_000);
                                         let old = state
                                             .target_bitrate_kbps
@@ -527,7 +589,7 @@ impl RemoteWardHost {
                                         loss_rate,
                                         selected_bitrate_kbps,
                                         ..
-                                    } => {
+                                    } if is_authorized_session => {
                                         let clamped = selected_bitrate_kbps.clamp(4_000, 60_000);
                                         state.target_bitrate_kbps.store(clamped, Ordering::SeqCst);
                                         tracing::info!(
@@ -544,22 +606,23 @@ impl RemoteWardHost {
                                         rtt_us,
                                         packet_loss_rate,
                                         ..
-                                    } => {
+                                    } if is_authorized_session => {
                                         // Полноценная динамическая ABR-адаптация через CongestionController (EWMA RTT + AIMD)
-                                        if let Ok(mut cc) = state.congestion.write() {
-                                            let new_bitrate =
-                                                cc.update_feedback(rtt_us, packet_loss_rate);
-                                            state
-                                                .target_bitrate_kbps
-                                                .store(new_bitrate, Ordering::SeqCst);
-                                        }
+                                        let mut cc = state.congestion.write();
+                                        let new_bitrate =
+                                            cc.update_feedback(rtt_us, packet_loss_rate);
+                                        state
+                                            .target_bitrate_kbps
+                                            .store(new_bitrate, Ordering::SeqCst);
 
                                         if packet_loss_rate > 0.08 {
                                             state.force_keyframe.store(true, Ordering::SeqCst);
                                         }
                                     }
 
-                                    ControlMessage::SwitchMonitor { monitor_index, .. } => {
+                                    ControlMessage::SwitchMonitor { monitor_index, .. }
+                                        if is_authorized_session =>
+                                    {
                                         let monitors = ScreenCaptureSession::enumerate_monitors()
                                             .unwrap_or_default();
                                         let count = if monitors.is_empty() {
@@ -578,15 +641,20 @@ impl RemoteWardHost {
                                         state.force_keyframe.store(true, Ordering::SeqCst);
                                     }
 
-                                    ControlMessage::SetLocalCursor { enabled, .. } => {
+                                    ControlMessage::SetLocalCursor { enabled, .. }
+                                        if is_authorized_session =>
+                                    {
                                         tracing::info!("Клиент установил локальный аппаратный курсор (0 мс задержки): {}", enabled);
                                         state.local_cursor_enabled.store(enabled, Ordering::SeqCst);
                                     }
 
-                                    ControlMessage::Disconnect { reason, .. } => {
+                                    ControlMessage::Disconnect { reason, .. }
+                                        if is_authorized_session =>
+                                    {
                                         tracing::info!("Клиент отключился: {}", reason);
-                                        *state.client_endpoint.write().unwrap() = None;
-                                        *state.client_control_endpoint.write().unwrap() = None;
+                                        state.session_id.store(0, Ordering::SeqCst);
+                                        *state.client_endpoint.write() = None;
+                                        *state.client_control_endpoint.write() = None;
                                         injector.release_all();
                                     }
 
@@ -611,8 +679,8 @@ impl RemoteWardHost {
                 while state_wd.is_running.load(Ordering::Relaxed) {
                     interval.tick().await;
                     let has_client = {
-                        let ctrl = state_wd.client_control_endpoint.read().unwrap();
-                        let video = state_wd.client_endpoint.read().unwrap();
+                        let ctrl = state_wd.client_control_endpoint.read();
+                        let video = state_wd.client_endpoint.read();
                         ctrl.is_some() || video.is_some()
                     };
                     if has_client {
@@ -620,8 +688,9 @@ impl RemoteWardHost {
                         if last_active.elapsed() > Duration::from_millis(2000) {
                             tracing::warn!("Таймаут сессии клиента (>2000 мс без активности). Сброс состояния клавиш.");
                             injector_wd.release_all();
-                            *state_wd.client_endpoint.write().unwrap() = None;
-                            *state_wd.client_control_endpoint.write().unwrap() = None;
+                            state_wd.session_id.store(0, Ordering::SeqCst);
+                            *state_wd.client_endpoint.write() = None;
+                            *state_wd.client_control_endpoint.write() = None;
                         }
                     }
                 }
@@ -644,6 +713,7 @@ impl RemoteWardHost {
 
         // Выделенный асинхронный поток отправки видеопакетов (WGC больше не блокируется пейсингом!)
         let (sender_tx, mut sender_rx) = tokio::sync::mpsc::channel::<OutgoingVideoFrame>(4);
+        let (packet_pool_tx, packet_pool_rx) = std::sync::mpsc::sync_channel::<Vec<Vec<u8>>>(4);
         let is_running_sender = Arc::clone(&self.state.is_running);
         let paced_sender_worker = Arc::clone(&paced_sender);
 
@@ -653,7 +723,7 @@ impl RemoteWardHost {
                 let _timer = core_transport::ScopedTimerPeriod::set(1);
                 while is_running_sender.load(Ordering::Relaxed) {
                     match sender_rx.blocking_recv() {
-                        Some(frame) => {
+                        Some(mut frame) => {
                             if let Err(e) = paced_sender_worker.send_frame_packets(
                                 frame.frame_id,
                                 &frame.packets,
@@ -661,6 +731,8 @@ impl RemoteWardHost {
                             ) {
                                 tracing::warn!("Ошибка отправки видеопакетов: {:?}", e);
                             }
+                            frame.packets.clear();
+                            let _ = packet_pool_tx.try_send(frame.packets);
                         }
                         None => break,
                     }
@@ -668,18 +740,22 @@ impl RemoteWardHost {
             })
             .unwrap();
 
-        let encoder_lock: Arc<std::sync::Mutex<Option<NvencEncoder>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let last_codec_lock = Arc::new(std::sync::Mutex::new(VideoCodec::H264));
-        let last_bitrate_lock = Arc::new(std::sync::Mutex::new(bitrate_kbps));
-        let last_fps_lock = Arc::new(std::sync::Mutex::new(self.config.fps));
+        let encoder_lock: Arc<Mutex<Option<NvencEncoder>>> = Arc::new(Mutex::new(None));
+        let last_codec_lock = Arc::new(Mutex::new(VideoCodec::H264));
+        let last_bitrate_lock = Arc::new(Mutex::new(bitrate_kbps));
+        let last_fps_lock = Arc::new(Mutex::new(self.config.fps));
+        let encode_buf_lock = Arc::new(Mutex::new(Vec::<u8>::with_capacity(256 * 1024)));
+        let packet_pool_rx_lock = Arc::new(Mutex::new(packet_pool_rx));
 
         let encoder_clone = Arc::clone(&encoder_lock);
         let supervisor_encoder = Arc::clone(&encoder_lock);
         let last_codec_clone = Arc::clone(&last_codec_lock);
         let last_bitrate_clone = Arc::clone(&last_bitrate_lock);
         let last_fps_clone = Arc::clone(&last_fps_lock);
+        let encode_buf_clone = Arc::clone(&encode_buf_lock);
+        let packet_pool_rx_clone = Arc::clone(&packet_pool_rx_lock);
         let sender_tx_capture = sender_tx.clone();
+        let stream_start_instant = Instant::now();
 
         // 4. Запуск фонового захвата системного звука Windows (WASAPI Loopback)
         let state_audio = Arc::clone(&self.state);
@@ -688,8 +764,9 @@ impl RemoteWardHost {
 
         let _audio_capture =
             crate::audio_capture::WasapiAudioCapture::start(move |pcm_data, timestamp_us| {
-                if let Some(target_addr) = *state_audio.client_endpoint.read().unwrap() {
-                    if pcm_data.is_empty() {
+                if let Some(target_addr) = *state_audio.client_endpoint.read() {
+                    let active_sid = state_audio.session_id.load(Ordering::Relaxed);
+                    if active_sid == 0 || pcm_data.is_empty() {
                         return;
                     }
                     audio_seq = audio_seq.wrapping_add(1);
@@ -702,7 +779,7 @@ impl RemoteWardHost {
                     }
 
                     let header = core_protocol::DatagramHeader::new(
-                        1,
+                        active_sid,
                         core_protocol::ChannelId::AudioHostToClient,
                         0,
                         audio_seq,
@@ -722,10 +799,10 @@ impl RemoteWardHost {
         let state_capture = Arc::clone(&self.state);
         let injector_frame = Arc::clone(&self.input_injector);
         let on_frame: FrameCallback = Arc::new(move |texture_raw, device_raw, width, height| {
-            let mut enc_guard = encoder_clone.lock().unwrap();
-            let mut last_codec_guard = last_codec_clone.lock().unwrap();
-            let mut last_bitrate_guard = last_bitrate_clone.lock().unwrap();
-            let mut last_fps_guard = last_fps_clone.lock().unwrap();
+            let mut enc_guard = encoder_clone.lock();
+            let mut last_codec_guard = last_codec_clone.lock();
+            let mut last_bitrate_guard = last_bitrate_clone.lock();
+            let mut last_fps_guard = last_fps_clone.lock();
             let current_target_bitrate = state_capture.target_bitrate_kbps.load(Ordering::Relaxed);
             let current_target_fps = state_capture.target_fps.load(Ordering::Relaxed);
 
@@ -742,7 +819,7 @@ impl RemoteWardHost {
                     height
                 );
                 injector_frame.update_dimensions(width, height);
-                let codec = *state_capture.selected_codec.read().unwrap();
+                let codec = *state_capture.selected_codec.read();
                 *last_codec_guard = codec;
                 match NvencEncoder::new_from_raw_device(
                     device_raw,
@@ -777,7 +854,7 @@ impl RemoteWardHost {
             }
 
             // Проверяем, есть ли подключенный клиент
-            let client_addr = *state_capture.client_endpoint.read().unwrap();
+            let client_addr = *state_capture.client_endpoint.read();
             let target_addr = match client_addr {
                 Some(addr) => addr,
                 None => return Ok(()), // Холостой режим при отсутствии клиентов
@@ -789,7 +866,7 @@ impl RemoteWardHost {
             };
 
             // Проверяем смену кодека на лету
-            let current_codec = *state_capture.selected_codec.read().unwrap();
+            let current_codec = *state_capture.selected_codec.read();
             if current_codec != *last_codec_guard {
                 tracing::info!(
                     "Смена кодека на лету: {:?} -> {:?}",
@@ -828,33 +905,37 @@ impl RemoteWardHost {
 
             let force_idr = state_capture.force_keyframe.swap(false, Ordering::SeqCst);
             let frame_id = state_capture.frame_counter.fetch_add(1, Ordering::SeqCst);
+            let active_sid = state_capture.session_id.load(Ordering::Relaxed).max(1);
 
-            // Метка времени в микросекундах
-            let timestamp_us = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_micros() as u64;
+            // Монотонная метка времени в микросекундах
+            let timestamp_us = stream_start_instant.elapsed().as_micros() as u64;
 
-            // Кодирование кадра на GPU в NVENC
-            match encoder.encode_frame_raw(texture_raw, force_idr) {
-                Ok(encoded) => {
-                    // Фрагментация на UDP-датаграммы MTU 1380
-                    let packets = FramePacketizer::packetize_to_datagrams(
-                        1,
+            let mut encode_buf = encode_buf_clone.lock();
+            // Кодирование кадра на GPU в NVENC без аллокаций в переиспользуемый буфер
+            match encoder.encode_frame_raw_into(texture_raw, force_idr, &mut encode_buf) {
+                Ok((is_kf, _lat_us)) => {
+                    let mut packets = packet_pool_rx_clone
+                        .lock()
+                        .try_recv()
+                        .unwrap_or_else(|_| Vec::with_capacity(64));
+
+                    // Фрагментация на UDP-датаграммы MTU 1380 с переиспользованием пула буферов
+                    FramePacketizer::packetize_into_pool(
+                        active_sid,
                         frame_id as u32,
                         timestamp_us,
-                        encoded.is_keyframe,
-                        &encoded.data,
+                        is_kf,
+                        &encode_buf,
                         core_protocol::DEFAULT_MAX_PAYLOAD_SIZE,
+                        &mut packets,
                     );
 
-                    let is_kf = encoded.is_keyframe;
                     if frame_id == 0 || is_kf {
                         tracing::info!(
                             "Отправлен {} #{}: {} байт ({} пакетов) клиенту {}",
                             if is_kf { "KEYFRAME" } else { "кадр" },
                             frame_id,
-                            encoded.data.len(),
+                            encode_buf.len(),
                             packets.len(),
                             target_addr
                         );
@@ -944,7 +1025,7 @@ impl RemoteWardHost {
                         capture_session.stop();
                         // Сбрасываем старый энкодер NVENC, так как новая сессия захвата монитора
                         // может использовать другой контекст или ID3D11Device
-                        *supervisor_encoder.lock().unwrap() = None;
+                        *supervisor_encoder.lock() = None;
 
                         // Даем 50 мс для полного завершения потока WGC и освобождения ресурсов GPU
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -971,11 +1052,12 @@ impl RemoteWardHost {
                                     target_monitor, new_session.backend, new_session.width, new_session.height
                                 );
 
-                                // Отправляем подтверждение клиенту о новом мониторе и его разрешении
-                                let client_target = *supervisor_state.client_endpoint.read().unwrap();
+                                // Отправляем подтверждение клиенту о новом мониторе и его разрешении на control endpoint
+                                let client_target = *supervisor_state.client_control_endpoint.read();
                                 if let Some(target_addr) = client_target {
+                                    let active_sid = supervisor_state.session_id.load(Ordering::Relaxed);
                                     let ack = ControlMessage::SwitchMonitorAck {
-                                        session_id: 1,
+                                        session_id: active_sid,
                                         monitor_index: target_monitor,
                                         width: new_session.width,
                                         height: new_session.height,

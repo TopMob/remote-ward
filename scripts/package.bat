@@ -32,7 +32,6 @@ copy /y "%SRC_BIN_DIR%\client-app.exe" "%DIST_DIR%\" >nul
 copy /y "%SRC_BIN_DIR%\host-server.exe" "%DIST_DIR%\" >nul
 copy /y "%ROOT_DIR%\launcher.bat" "%DIST_DIR%\" >nul
 copy /y "%ROOT_DIR%\host.bat" "%DIST_DIR%\" >nul
-copy /y "%ROOT_DIR%\remote_ward_config.json" "%DIST_DIR%\" >nul
 copy /y "%ROOT_DIR%\readme.md" "%DIST_DIR%\" >nul
 
 echo [4/5] Verifying packaged binaries...

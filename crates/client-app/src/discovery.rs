@@ -3,9 +3,10 @@
 //! Фоновый прием маяков (UDP Beacons) от хост-серверов в локальной сети.
 
 use core_protocol::{HostBeacon, DISCOVERY_PORT};
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -64,7 +65,7 @@ impl LanDiscovery {
                     Ok((len, src)) => {
                         if let Ok(beacon) = HostBeacon::from_bytes(&buf[..len]) {
                             let key = format!("{}:{}", beacon.host_ip, beacon.control_port);
-                            let mut map = hosts_clone.lock().unwrap();
+                            let mut map = hosts_clone.lock();
                             map.insert(
                                 key,
                                 DiscoveredHost {
@@ -87,7 +88,7 @@ impl LanDiscovery {
 
     /// Получить список всех активных хостов (активны за последние 5 секунд)
     pub fn get_active_hosts(&self) -> Vec<DiscoveredHost> {
-        let mut map = self.hosts.lock().unwrap();
+        let mut map = self.hosts.lock();
         let now = Instant::now();
         map.retain(|_, host| now.duration_since(host.last_seen) < Duration::from_secs(5));
         let mut list: Vec<_> = map.values().cloned().collect();

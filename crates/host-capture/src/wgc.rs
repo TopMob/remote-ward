@@ -48,6 +48,9 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
     ) -> Result<(), Self::Error> {
         let width = frame.width();
         let height = frame.height();
+        // SAFETY: `frame.as_raw_texture()` и `frame.device()` возвращают ссылки на COM-обёрнутые
+        // указатели ID3D11Texture2D/ID3D11Device (представленные одним указателем *mut c_void).
+        // Указатели валидны на время синхронного вызова callback в on_frame_arrived.
         let texture_raw: *mut std::ffi::c_void =
             unsafe { std::mem::transmute_copy(frame.as_raw_texture()) };
         let device_raw: *mut std::ffi::c_void = unsafe { std::mem::transmute_copy(frame.device()) };
@@ -124,10 +127,12 @@ impl WgcCaptureSession {
         let monitor = if let Some(ref list) = all_monitors {
             if monitor_index < list.len() {
                 list[monitor_index]
-            } else {
+            } else if list.is_empty() {
                 Monitor::primary().map_err(|e| {
                     CaptureError::InitializationFailed(format!("Монитор не найден: {:?}", e))
                 })?
+            } else {
+                return Err(CaptureError::OutputNotFound(monitor_index as u32));
             }
         } else {
             Monitor::primary().map_err(|e| {

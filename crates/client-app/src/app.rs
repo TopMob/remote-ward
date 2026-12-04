@@ -31,7 +31,7 @@ use crate::decoder::{DecodedFrame, MftVideoDecoder};
 use crate::input_mapper::keycode_to_scancode;
 use crate::launcher::{LauncherAction, LauncherUI};
 use core_protocol::{
-    ButtonState, ClientHello, ControlMessage, InputEvent, MouseButton, VideoCodec,
+    ButtonState, ClientHello, ControlMessage, InputEvent, InputPacket, MouseButton, VideoCodec,
 };
 use core_transport::FrameReassembler;
 
@@ -56,6 +56,7 @@ impl Default for ClientConfig {
 }
 
 pub struct StreamingSession {
+    pub session_id: u64,
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
     pub control_tx: mpsc::UnboundedSender<ControlMessage>,
     pub frame_rx: mpsc::Receiver<DecodedFrame>,
@@ -95,7 +96,6 @@ pub struct RemoteWardClientApp {
     pub last_stats_instant: Instant,
     pub last_fps: u32,
     pub last_decode_ms: f64,
-    pub bgra_buffer: Vec<u8>,
     pub last_frame_size: (u32, u32),
 }
 
@@ -265,7 +265,6 @@ impl RemoteWardClientApp {
             last_stats_instant: Instant::now(),
             last_fps: 60,
             last_decode_ms: 0.0,
-            bgra_buffer: Vec::new(),
             last_frame_size: (0, 0),
         }
     }
@@ -437,7 +436,7 @@ impl RemoteWardClientApp {
     fn disconnect_to_launcher(&mut self) {
         if let Some(ref session) = self.session {
             let _ = session.control_tx.send(ControlMessage::Disconnect {
-                session_id: 1,
+                session_id: session.session_id,
                 reason: "Сеанс завершен пользователем на клиенте".into(),
             });
             session.is_running.store(false, Ordering::Relaxed);
@@ -600,16 +599,25 @@ impl ApplicationHandler for RemoteWardClientApp {
                     };
                     hook.set_active(active);
                 }
-                if !is_focused && is_streaming {
-                    if let Some(ref session) = self.session {
-                        let _ = session.input_tx.send(InputEvent::MouseButton {
-                            button: MouseButton::Left,
-                            state: ButtonState::Released,
-                        });
-                        let _ = session.input_tx.send(InputEvent::MouseButton {
-                            button: MouseButton::Right,
-                            state: ButtonState::Released,
-                        });
+                if !is_focused {
+                    self.ctrl_down = false;
+                    self.shift_down = false;
+                    self.rctrl_down = false;
+                    if is_streaming {
+                        if let Some(ref session) = self.session {
+                            for button in [
+                                MouseButton::Left,
+                                MouseButton::Right,
+                                MouseButton::Middle,
+                                MouseButton::X1,
+                                MouseButton::X2,
+                            ] {
+                                let _ = session.input_tx.send(InputEvent::MouseButton {
+                                    button,
+                                    state: ButtonState::Released,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -678,7 +686,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                                         .store(next_idx, Ordering::Relaxed);
                                     let _ =
                                         session.control_tx.send(ControlMessage::SwitchMonitor {
-                                            session_id: 1,
+                                            session_id: session.session_id,
                                             monitor_index: next_idx,
                                         });
                                 }
@@ -692,7 +700,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                                     window.set_cursor_visible(self.local_cursor_enabled);
                                 }
                                 let _ = session.control_tx.send(ControlMessage::SetLocalCursor {
-                                    session_id: 1,
+                                    session_id: session.session_id,
                                     enabled: self.local_cursor_enabled,
                                 });
                                 return;
@@ -977,7 +985,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                         .current_monitor_shared
                         .store(next_idx, Ordering::Relaxed);
                     let _ = session.control_tx.send(ControlMessage::SwitchMonitor {
-                        session_id: 1,
+                        session_id: session.session_id,
                         monitor_index: next_idx,
                     });
                 }
@@ -1017,6 +1025,13 @@ impl ApplicationHandler for RemoteWardClientApp {
 
                 // Возвращаем буфер в пул для следующего кадра (Zero-Allocation)
                 let _ = session.buf_pool_tx.try_send(frame.data);
+            } else if let Some((shapes, delta, ppp)) = overlay_draw_data {
+                if let Some(ref mut d3d11) = self.renderer {
+                    let _ = d3d11.update_egui_textures(&delta);
+                    let clipped = self.egui_ctx.tessellate(shapes, ppp);
+                    let _ = d3d11.paint_egui(screen_w, screen_h, ppp, &clipped);
+                    let _ = d3d11.present();
+                }
             }
 
             // Статистика FPS
@@ -1031,12 +1046,20 @@ impl ApplicationHandler for RemoteWardClientApp {
                 ));
             }
         } else {
-            // Режим ЛАУНЧЕРА
+            // Режим ЛАУНЧЕРА: ограничиваем частоту опроса, чтобы не крутить UI на 1000 FPS в простое
+            let idle_wait =
+                if self.connecting_target.is_some() || self.launcher_ui.calibration_in_progress {
+                    Duration::from_millis(16)
+                } else {
+                    Duration::from_millis(33)
+                };
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + idle_wait));
+
             // Обновляем статус встроенного хост-сервера для отображения в UI
             if let Some(ref h) = self.host_handle {
                 let state = h.host.state();
                 let is_running = state.is_running.load(Ordering::Relaxed);
-                let client = *state.client_endpoint.read().unwrap();
+                let client = *state.client_endpoint.read();
                 let frames = state.frame_counter.load(Ordering::Relaxed);
                 self.launcher_ui.host_server_info = Some(crate::launcher::HostLiveInfo {
                     is_running,
@@ -1164,48 +1187,10 @@ async fn spawn_streaming_pipeline(
     let video_socket = Arc::new(video_socket);
     core_transport::optimize_udp_socket(&video_socket);
 
-    // 3. Фоновая отправка PUNCH пакетов для пробивки NAT на видеопорт хоста (48000)
-    let host_video_addr = SocketAddr::new(host_ctrl_addr.ip(), host_video_port);
-    let is_running_punch = Arc::clone(&is_running);
-    let video_socket_punch = Arc::clone(&video_socket);
-    tokio::spawn(async move {
-        let punch_header = core_protocol::DatagramHeader::new_hole_punch(1);
-        let punch_bytes = punch_header.as_bytes();
-        while is_running_punch.load(Ordering::Relaxed) {
-            let _ = video_socket_punch
-                .send_to(punch_bytes, host_video_addr)
-                .await;
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    });
-
-    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
-    let (frame_tx, frame_rx) = mpsc::channel::<DecodedFrame>(4);
-    let (raw_frame_tx, mut raw_frame_rx) = mpsc::channel::<core_transport::ReassembledFrame>(4);
-    let current_monitor_shared = Arc::new(AtomicU32::new(0));
-    let current_monitor_shared_ctrl = Arc::clone(&current_monitor_shared);
-
-    // 4. Сетевая калибровка
-    let session_id = 1u64;
-    let _calibration =
-        crate::calibration::run_network_calibration(&control_socket, host_ctrl_addr, session_id)
-            .await;
-
+    // 4. Отправляем ClientHello с динамическим портом local_video_port и ожидаем ServerHello
     let target_bitrate = (config.bitrate_mbps * 1000).max(10_000);
     let target_fps = config.target_fps;
 
-    let settings_msg = ControlMessage::ChangeStreamSettings {
-        session_id,
-        target_bitrate_kbps: target_bitrate,
-        target_fps,
-    };
-    if let Ok(settings_bytes) = settings_msg.to_packet() {
-        let _ = control_socket
-            .send_to(&settings_bytes, host_ctrl_addr)
-            .await;
-    }
-
-    // 5. Отправляем ClientHello с динамическим портом local_video_port
     let hello = ControlMessage::ClientHello(ClientHello {
         client_name: "remote-ward-client".into(),
         client_version: "0.1.0".into(),
@@ -1224,31 +1209,115 @@ async fn spawn_streaming_pipeline(
         supports_fec: true,
     });
     let hello_bytes = hello.to_packet().map_err(|e| format!("{:?}", e))?;
-    control_socket
-        .send_to(&hello_bytes, host_ctrl_addr)
-        .await
-        .map_err(|e| format!("{:?}", e))?;
 
-    // 6. Фоновый прием ServerHello, Pong
+    let mut server_hello_opt = None;
+    let mut handshake_buf = [0u8; 2048];
+    for attempt in 0..4 {
+        control_socket
+            .send_to(&hello_bytes, host_ctrl_addr)
+            .await
+            .map_err(|e| format!("{:?}", e))?;
+
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(rem, control_socket.recv_from(&mut handshake_buf)).await {
+                Ok(Ok((len, _src))) => {
+                    if let Ok(ControlMessage::ServerHello(h)) =
+                        ControlMessage::from_packet(&handshake_buf[..len])
+                    {
+                        server_hello_opt = Some(h);
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if server_hello_opt.is_some() {
+            break;
+        }
+        tracing::debug!(
+            "Повторная отправка ClientHello (попытка {}/4)...",
+            attempt + 2
+        );
+    }
+
+    let server_hello = match server_hello_opt {
+        Some(h) => h,
+        None => {
+            is_running.store(false, Ordering::Relaxed);
+            return Err("Хост не ответил на рукопожатие (таймаут ServerHello)".to_string());
+        }
+    };
+
+    let session_id = server_hello.session_id.max(1);
+    let negotiated_codec = server_hello.selected_codec;
+    let negotiated_width = server_hello.width.max(640);
+    let negotiated_height = server_hello.height.max(480);
+    let negotiated_fps = server_hello.target_fps.max(30);
+
+    tracing::info!(
+        "Хост подтвердил сеанс [session_id={}]: {} [{}x{} @ {} FPS, кодек={:?}]",
+        session_id,
+        server_hello.server_name,
+        negotiated_width,
+        negotiated_height,
+        negotiated_fps,
+        negotiated_codec
+    );
+
+    // 4b. Фоновая отправка PUNCH пакетов для пробивки NAT на видеопорт хоста (48000)
+    let host_video_addr = SocketAddr::new(host_ctrl_addr.ip(), host_video_port);
+    let is_running_punch = Arc::clone(&is_running);
+    let video_socket_punch = Arc::clone(&video_socket);
+    tokio::spawn(async move {
+        let punch_header = core_protocol::DatagramHeader::new_hole_punch(session_id);
+        let punch_bytes = punch_header.as_bytes();
+        while is_running_punch.load(Ordering::Relaxed) {
+            let _ = video_socket_punch
+                .send_to(punch_bytes, host_video_addr)
+                .await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
+    let (frame_tx, frame_rx) = mpsc::channel::<DecodedFrame>(4);
+    let (raw_frame_tx, mut raw_frame_rx) = mpsc::channel::<core_transport::ReassembledFrame>(4);
+    let current_monitor_shared = Arc::new(AtomicU32::new(0));
+    let current_monitor_shared_ctrl = Arc::clone(&current_monitor_shared);
+
+    // 5. Сетевая калибровка и применение выбранного битрейта
+    let _calibration =
+        crate::calibration::run_network_calibration(&control_socket, host_ctrl_addr, session_id)
+            .await;
+
+    let settings_msg = ControlMessage::ChangeStreamSettings {
+        session_id,
+        target_bitrate_kbps: target_bitrate,
+        target_fps: negotiated_fps,
+    };
+    if let Ok(settings_bytes) = settings_msg.to_packet() {
+        let _ = control_socket
+            .send_to(&settings_bytes, host_ctrl_addr)
+            .await;
+    }
+
+    // 6. Фоновый прием ServerHello, Pong, SwitchMonitorAck
     let is_running_ctrl_rx = Arc::clone(&is_running);
     let ctrl_socket_rx = Arc::clone(&control_socket);
     let current_rtt_rx = Arc::clone(&current_rtt_us);
     tokio::spawn(async move {
         let mut buf = [0u8; 2048];
         while is_running_ctrl_rx.load(Ordering::Relaxed) {
-            match ctrl_socket_rx.recv_from(&mut buf).await {
+            let recv_res = tokio::select! {
+                res = ctrl_socket_rx.recv_from(&mut buf) => res,
+                _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+            };
+            match recv_res {
                 Ok((len, _src)) => {
                     if let Ok(msg) = ControlMessage::from_packet(&buf[..len]) {
                         match msg {
-                            ControlMessage::ServerHello(h) => {
-                                tracing::info!(
-                                    "Хост подтвердил сеанс: {} [{}x{} @ {} FPS]",
-                                    h.server_name,
-                                    h.width,
-                                    h.height,
-                                    h.target_fps
-                                );
-                            }
                             ControlMessage::SwitchMonitorAck { monitor_index, .. } => {
                                 current_monitor_shared_ctrl.store(monitor_index, Ordering::Relaxed);
                             }
@@ -1297,16 +1366,19 @@ async fn spawn_streaming_pipeline(
         }
     });
 
-    // 8. Передача пользовательского ввода (Zero-Allocation 1000 Hz)
+    // 8. Передача пользовательского ввода с session_id и sequence (Zero-Allocation 1000 Hz)
     let is_running_input = Arc::clone(&is_running);
     let ctrl_socket_input = Arc::clone(&control_socket);
     tokio::spawn(async move {
-        let mut input_buf = [0u8; 64];
+        let mut input_buf = [0u8; 96];
+        let mut input_seq = 0u32;
         while let Some(event) = input_rx.recv().await {
             if !is_running_input.load(Ordering::Relaxed) {
                 break;
             }
-            if let Ok(len) = event.write_to_slice(&mut input_buf) {
+            input_seq = input_seq.wrapping_add(1);
+            let pkt = InputPacket::new(session_id, input_seq, event);
+            if let Ok(len) = pkt.write_to_slice(&mut input_buf) {
                 let _ = ctrl_socket_input
                     .send_to(&input_buf[..len], host_ctrl_addr)
                     .await;
@@ -1316,13 +1388,16 @@ async fn spawn_streaming_pipeline(
 
     // 9. Поток декодера MFT
     let is_running_dec = Arc::clone(&is_running);
-    let preferred_codec = config.preferred_codec;
     let frame_tx_decoder = frame_tx.clone();
-    let initial_width = 2560u32;
-    let initial_height = 1440u32;
+    let initial_width = negotiated_width;
+    let initial_height = negotiated_height;
 
-    // Пул буферов кадров (Zero-Allocation Buffer Pool)
+    // Пул буферов кадров (Zero-Allocation Buffer Pool) с предварительным выделением
     let (buf_pool_tx, buf_pool_rx) = crossbeam_channel::bounded::<Vec<u8>>(8);
+    let prealloc_size = (initial_width * initial_height * 3 / 2) as usize;
+    for _ in 0..4 {
+        let _ = buf_pool_tx.try_send(Vec::with_capacity(prealloc_size));
+    }
     let buf_pool_tx_session = buf_pool_tx.clone();
 
     std::thread::Builder::new()
@@ -1336,29 +1411,34 @@ async fn spawn_streaming_pipeline(
                 );
             }
 
-            let effective_codec = if MftVideoDecoder::is_codec_supported(preferred_codec) {
-                preferred_codec
+            let effective_codec = if MftVideoDecoder::is_codec_supported(negotiated_codec) {
+                negotiated_codec
             } else {
                 VideoCodec::H264
             };
             let mut decoder_opt =
                 MftVideoDecoder::new(initial_width, initial_height, effective_codec).ok();
+            if let Some(ref mut dec) = decoder_opt {
+                dec.set_fps(negotiated_fps);
+            }
 
             while is_running_dec.load(Ordering::Relaxed) {
                 match raw_frame_rx.blocking_recv() {
                     Some(assembled_frame) => {
-                        let mut buffer = buf_pool_rx.try_recv().unwrap_or_else(|_| {
-                            Vec::with_capacity((initial_width * initial_height * 3 / 2) as usize)
-                        });
+                        let mut buffer = buf_pool_rx
+                            .try_recv()
+                            .unwrap_or_else(|_| Vec::with_capacity(prealloc_size));
                         if let Some(ref mut decoder) = decoder_opt {
                             match decoder.decode_into(&assembled_frame.data, &mut buffer) {
                                 Ok(Some((w, h, lat))) => {
-                                    let _ = frame_tx_decoder.try_send(DecodedFrame {
+                                    if let Err(err) = frame_tx_decoder.try_send(DecodedFrame {
                                         width: w,
                                         height: h,
                                         data: buffer,
                                         latency_us: lat,
-                                    });
+                                    }) {
+                                        let _ = buf_pool_tx.try_send(err.into_inner().data);
+                                    }
                                 }
                                 Ok(None) => {
                                     let _ = buf_pool_tx.try_send(buffer);
@@ -1371,15 +1451,21 @@ async fn spawn_streaming_pipeline(
                                             initial_height,
                                             effective_codec,
                                         ) {
+                                            new_dec.set_fps(negotiated_fps);
                                             if let Ok(Some((w, h, lat))) = new_dec
                                                 .decode_into(&assembled_frame.data, &mut buffer)
                                             {
-                                                let _ = frame_tx_decoder.try_send(DecodedFrame {
-                                                    width: w,
-                                                    height: h,
-                                                    data: buffer,
-                                                    latency_us: lat,
-                                                });
+                                                if let Err(err) =
+                                                    frame_tx_decoder.try_send(DecodedFrame {
+                                                        width: w,
+                                                        height: h,
+                                                        data: buffer,
+                                                        latency_us: lat,
+                                                    })
+                                                {
+                                                    let _ =
+                                                        buf_pool_tx.try_send(err.into_inner().data);
+                                                }
                                             } else {
                                                 let _ = buf_pool_tx.try_send(buffer);
                                             }
@@ -1396,15 +1482,18 @@ async fn spawn_streaming_pipeline(
                             if let Ok(mut new_dec) =
                                 MftVideoDecoder::new(initial_width, initial_height, effective_codec)
                             {
+                                new_dec.set_fps(negotiated_fps);
                                 if let Ok(Some((w, h, lat))) =
                                     new_dec.decode_into(&assembled_frame.data, &mut buffer)
                                 {
-                                    let _ = frame_tx_decoder.try_send(DecodedFrame {
+                                    if let Err(err) = frame_tx_decoder.try_send(DecodedFrame {
                                         width: w,
                                         height: h,
                                         data: buffer,
                                         latency_us: lat,
-                                    });
+                                    }) {
+                                        let _ = buf_pool_tx.try_send(err.into_inner().data);
+                                    }
                                 } else {
                                     let _ = buf_pool_tx.try_send(buffer);
                                 }
@@ -1486,7 +1575,12 @@ async fn spawn_streaming_pipeline(
                         last_stats_sent = Instant::now();
                     }
 
-                    match video_socket_task.recv_from(&mut buf).await {
+                    let recv_res = tokio::select! {
+                        res = video_socket_task.recv_from(&mut buf) => res,
+                        _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+                    };
+
+                    match recv_res {
                         Ok((len, _src)) => {
                             if len < 4 || buf[0] == core_protocol::MSG_TYPE_CONTROL {
                                 continue;
@@ -1570,8 +1664,27 @@ async fn spawn_streaming_pipeline(
                                             continue;
                                         }
 
-                                        last_frame_id_opt = Some(assembled_frame.frame_id);
-                                        let _ = raw_frame_tx.try_send(assembled_frame);
+                                        let fid = assembled_frame.frame_id;
+                                        if raw_frame_tx.try_send(assembled_frame).is_ok() {
+                                            last_frame_id_opt = Some(fid);
+                                        } else {
+                                            waiting_for_clean_keyframe = true;
+                                            if last_idr_request.elapsed()
+                                                >= Duration::from_millis(50)
+                                            {
+                                                let req = ControlMessage::RequestKeyframe {
+                                                    session_id,
+                                                    reason:
+                                                        core_protocol::KeyframeReason::DecoderReset,
+                                                };
+                                                if let Ok(req_bytes) = req.to_packet() {
+                                                    let _ = ctrl_socket_task
+                                                        .send_to(&req_bytes, host_ctrl_addr)
+                                                        .await;
+                                                }
+                                                last_idr_request = Instant::now();
+                                            }
+                                        }
                                     }
                                 }
 
@@ -1633,6 +1746,7 @@ async fn spawn_streaming_pipeline(
     });
 
     Ok(StreamingSession {
+        session_id,
         input_tx,
         control_tx: control_cmd_tx,
         frame_rx,

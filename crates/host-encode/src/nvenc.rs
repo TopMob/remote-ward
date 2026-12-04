@@ -65,16 +65,19 @@ pub struct NvencEncoder {
     fps: u32,
     encode_guid: GUID,
     preset_guid: GUID,
+    selected_tuning: NV_ENC_TUNING_INFO,
     output_bitstream: NV_ENC_OUTPUT_PTR,
     frame_count: u64,
     encode_config: NV_ENC_CONFIG,
     registered_resources: std::collections::HashMap<usize, NV_ENC_REGISTERED_PTR>,
 }
 
+// SAFETY: NvencEncoder владеет эксклюзивным доступом к сессии NVENC и требует &mut self для кодирования/перенастройки.
 unsafe impl Send for NvencEncoder {}
 
 impl Drop for NvencEncoder {
     fn drop(&mut self) {
+        // SAFETY: Все зарегистрированные ресурсы, буфер потока и сессия энкодера уничтожаются в обратном порядке.
         unsafe {
             if let Some(unreg_fn) = self.fn_list.nvEncUnregisterResource {
                 for (_, handle) in self.registered_resources.drain() {
@@ -94,8 +97,6 @@ impl Drop for NvencEncoder {
         }
     }
 }
-
-unsafe impl Sync for NvencEncoder {}
 
 impl NvencEncoder {
     pub fn dimensions(&self) -> (u32, u32) {
@@ -293,9 +294,9 @@ impl NvencEncoder {
         encode_config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR;
         let avg_bitrate = bitrate_kbps * 1000;
         encode_config.rcParams.averageBitRate = avg_bitrate;
-        encode_config.rcParams.maxBitRate = (avg_bitrate as f64 * 1.5) as u32; // +50% запас для динамики
+        encode_config.rcParams.maxBitRate = (avg_bitrate as f64 * 1.2) as u32; // +20% запас без взрывных всплесков в Wi-Fi
         let frame_bits = avg_bitrate / fps.max(1);
-        let vbv_size = frame_bits * 3;
+        let vbv_size = frame_bits * 2;
         encode_config.rcParams.vbvBufferSize = vbv_size;
         encode_config.rcParams.vbvInitialDelay = vbv_size;
         encode_config.rcParams.set_zeroReorderDelay(1); // Нулевая задержка переупорядочивания
@@ -392,12 +393,29 @@ impl NvencEncoder {
             ..Default::default()
         };
 
-        let init_fn = fn_list.nvEncInitializeEncoder.ok_or_else(|| {
-            EncodeError::MediaTypeConfigFailed("nvEncInitializeEncoder отсутствует".into())
-        })?;
+        let init_fn = match fn_list.nvEncInitializeEncoder {
+            Some(f) => f,
+            None => {
+                if let Some(destroy_fn) = fn_list.nvEncDestroyEncoder {
+                    // SAFETY: Освобождаем открытую сессию NVENC при ошибке инициализации.
+                    unsafe {
+                        let _ = destroy_fn(encoder_ptr);
+                    }
+                }
+                return Err(EncodeError::MediaTypeConfigFailed(
+                    "nvEncInitializeEncoder отсутствует".into(),
+                ));
+            }
+        };
 
         let status = unsafe { init_fn(encoder_ptr, &mut init_params) };
         if status != NVENCSTATUS::NV_ENC_SUCCESS {
+            if let Some(destroy_fn) = fn_list.nvEncDestroyEncoder {
+                // SAFETY: Освобождаем открытую сессию NVENC при ошибке nvEncInitializeEncoder.
+                unsafe {
+                    let _ = destroy_fn(encoder_ptr);
+                }
+            }
             return Err(EncodeError::MediaTypeConfigFailed(format!(
                 "Ошибка инициализации энкодера: {:?}",
                 status
@@ -410,12 +428,28 @@ impl NvencEncoder {
             ..Default::default()
         };
 
-        let create_bs_fn = fn_list.nvEncCreateBitstreamBuffer.ok_or_else(|| {
-            EncodeError::MediaTypeConfigFailed("nvEncCreateBitstreamBuffer отсутствует".into())
-        })?;
+        let create_bs_fn = match fn_list.nvEncCreateBitstreamBuffer {
+            Some(f) => f,
+            None => {
+                if let Some(destroy_fn) = fn_list.nvEncDestroyEncoder {
+                    unsafe {
+                        let _ = destroy_fn(encoder_ptr);
+                    }
+                }
+                return Err(EncodeError::MediaTypeConfigFailed(
+                    "nvEncCreateBitstreamBuffer отсутствует".into(),
+                ));
+            }
+        };
 
         let status = unsafe { create_bs_fn(encoder_ptr, &mut create_bitstream) };
         if status != NVENCSTATUS::NV_ENC_SUCCESS {
+            if let Some(destroy_fn) = fn_list.nvEncDestroyEncoder {
+                // SAFETY: Освобождаем сессию NVENC при ошибке создания битового буфера.
+                unsafe {
+                    let _ = destroy_fn(encoder_ptr);
+                }
+            }
             return Err(EncodeError::MediaTypeConfigFailed(format!(
                 "Ошибка создания битового буфера: {:?}",
                 status
@@ -437,6 +471,7 @@ impl NvencEncoder {
             fps,
             encode_guid,
             preset_guid: selected_preset,
+            selected_tuning,
             output_bitstream: create_bitstream.bitstreamBuffer,
             frame_count: 0,
             encode_config,
@@ -464,10 +499,10 @@ impl NvencEncoder {
         self.fps = if new_fps > 0 { new_fps } else { 60 };
         let avg_bitrate = new_bitrate_kbps * 1000;
         self.encode_config.rcParams.averageBitRate = avg_bitrate;
-        self.encode_config.rcParams.maxBitRate = (avg_bitrate as f64 * 1.5) as u32;
+        self.encode_config.rcParams.maxBitRate = (avg_bitrate as f64 * 1.2) as u32;
         let effective_fps = self.fps;
         let frame_bits = avg_bitrate / effective_fps.max(1);
-        let vbv_size = frame_bits * 3;
+        let vbv_size = frame_bits * 2;
         self.encode_config.rcParams.vbvBufferSize = vbv_size;
         self.encode_config.rcParams.vbvInitialDelay = vbv_size;
         self.encode_config.rcParams.lowDelayKeyFrameScale = 1;
@@ -486,7 +521,7 @@ impl NvencEncoder {
                 frameRateDen: 1,
                 enablePTD: 1,
                 encodeConfig: &mut self.encode_config,
-                tuningInfo: NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                tuningInfo: self.selected_tuning,
                 ..Default::default()
             },
             ..Default::default()
@@ -517,12 +552,29 @@ impl NvencEncoder {
         self.encode_frame_raw(texture.as_raw(), force_keyframe)
     }
 
-    /// Кодирование кадра через сырой указатель на ID3D11Texture2D
+    /// Кодирование кадра через сырой указатель на ID3D11Texture2D с аллокацией выходного вектора
     pub fn encode_frame_raw(
         &mut self,
         texture_ptr: *mut c_void,
         force_keyframe: bool,
     ) -> Result<EncodedFrame, EncodeError> {
+        let mut data = Vec::new();
+        let (is_keyframe, latency_us) =
+            self.encode_frame_raw_into(texture_ptr, force_keyframe, &mut data)?;
+        Ok(EncodedFrame {
+            data,
+            is_keyframe,
+            latency_us,
+        })
+    }
+
+    /// Кодирование кадра через сырой указатель на ID3D11Texture2D в переиспользуемый буфер (Zero-Allocation)
+    pub fn encode_frame_raw_into(
+        &mut self,
+        texture_ptr: *mut c_void,
+        force_keyframe: bool,
+        out_buf: &mut Vec<u8>,
+    ) -> Result<(bool, u64), EncodeError> {
         let t0 = Instant::now();
 
         // 1. Проверяем кэш зарегистрированных ресурсов или регистрируем текстуру Direct3D 11 в NVENC
@@ -595,11 +647,13 @@ impl NvencEncoder {
 
         let status = unsafe { map_fn(self.encoder_ptr, &mut map_resource) };
         if status != NVENCSTATUS::NV_ENC_SUCCESS {
+            // SAFETY: Обязательно удаляем ptr_key из кэша после nvEncUnregisterResource во избежание Use-After-Free
             unsafe {
                 if let Some(unreg_fn) = self.fn_list.nvEncUnregisterResource {
                     let _ = unreg_fn(self.encoder_ptr, registered_handle);
                 }
             }
+            self.registered_resources.remove(&ptr_key);
             return Err(EncodeError::ProcessInputFailed(format!(
                 "Ошибка маппинга ресурса: {:?}",
                 status
@@ -676,18 +730,21 @@ impl NvencEncoder {
             )));
         }
 
-        let data = unsafe {
+        // SAFETY: lock_bitstream.bitstreamBufferPtr валиден до вызова nvEncUnlockBitstream.
+        let slice = unsafe {
             std::slice::from_raw_parts(
                 lock_bitstream.bitstreamBufferPtr as *const u8,
                 lock_bitstream.bitstreamSizeInBytes as usize,
             )
-        }
-        .to_vec();
+        };
+        out_buf.clear();
+        out_buf.extend_from_slice(slice);
 
         let is_keyframe = (lock_bitstream.pictureType == NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR)
             || (lock_bitstream.pictureType == NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_I);
 
         // 5. Разблокировка и очистка входных ресурсов (текстура остается в кэше зарегистрированных)
+        // SAFETY: Парные вызовы UnlockBitstream и UnmapInputResource после завершения чтения битового потока.
         unsafe {
             if let Some(unlock_fn) = self.fn_list.nvEncUnlockBitstream {
                 let _ = unlock_fn(self.encoder_ptr, self.output_bitstream);
@@ -700,10 +757,6 @@ impl NvencEncoder {
         self.frame_count += 1;
         let latency_us = t0.elapsed().as_micros() as u64;
 
-        Ok(EncodedFrame {
-            data,
-            is_keyframe,
-            latency_us,
-        })
+        Ok((is_keyframe, latency_us))
     }
 }

@@ -40,6 +40,7 @@ impl ScreenCaptureSession {
             unsafe { windows::Win32::Graphics::Dxgi::CreateDXGIFactory1()? };
         let mut result = Vec::new();
         let mut adapter_idx = 0;
+        let mut global_idx = 0usize;
 
         while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
             let mut out_idx = 0;
@@ -49,7 +50,8 @@ impl ScreenCaptureSession {
                         .unsigned_abs();
                     let h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top)
                         .unsigned_abs();
-                    result.push((out_idx as usize, w, h));
+                    result.push((global_idx, w, h));
+                    global_idx += 1;
                 }
                 out_idx += 1;
             }
@@ -152,7 +154,8 @@ impl ScreenCaptureSession {
         monitor_index: usize,
         callback: OnFrameCallback,
     ) -> Result<Self, CaptureError> {
-        let mut capturer = DxgiCapturer::new(0, monitor_index as u32)?;
+        let (adapter_idx, output_idx) = Self::resolve_dxgi_adapter_output(monitor_index);
+        let mut capturer = DxgiCapturer::new(adapter_idx, output_idx)?;
         let width = capturer.width;
         let height = capturer.height;
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -230,6 +233,30 @@ impl ScreenCaptureSession {
             width,
             height,
         })
+    }
+
+    fn resolve_dxgi_adapter_output(monitor_index: usize) -> (u32, u32) {
+        // SAFETY: CreateDXGIFactory1 и EnumAdapters1/EnumOutputs безопасны при валидных COM-вызовах.
+        if let Ok(factory) = unsafe {
+            windows::Win32::Graphics::Dxgi::CreateDXGIFactory1::<
+                windows::Win32::Graphics::Dxgi::IDXGIFactory1,
+            >()
+        } {
+            let mut adapter_idx = 0u32;
+            let mut global_idx = 0usize;
+            while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+                let mut out_idx = 0u32;
+                while let Ok(_output) = unsafe { adapter.EnumOutputs(out_idx) } {
+                    if global_idx == monitor_index {
+                        return (adapter_idx, out_idx);
+                    }
+                    global_idx += 1;
+                    out_idx += 1;
+                }
+                adapter_idx += 1;
+            }
+        }
+        (0, monitor_index as u32)
     }
 
     /// Остановка сессии захвата и освобождение всех системных ресурсов

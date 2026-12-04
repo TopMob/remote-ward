@@ -36,6 +36,7 @@ pub struct AcquiredFrame<'a> {
 
 impl<'a> Drop for AcquiredFrame<'a> {
     fn drop(&mut self) {
+        // SAFETY: `self.duplication` валиден в течение `'a` и владеет захваченным кадром до ReleaseFrame.
         unsafe {
             let _ = self.duplication.ReleaseFrame();
         }
@@ -166,9 +167,21 @@ impl DxgiCapturer {
                 .EnumOutputs(self.output_index)
                 .map_err(|_| CaptureError::OutputNotFound(self.output_index))?
         };
+        if let Ok(output_desc) = unsafe { output.GetDesc() } {
+            self.width = (output_desc.DesktopCoordinates.right
+                - output_desc.DesktopCoordinates.left)
+                .unsigned_abs();
+            self.height = (output_desc.DesktopCoordinates.bottom
+                - output_desc.DesktopCoordinates.top)
+                .unsigned_abs();
+        }
         let output1: IDXGIOutput1 = output.cast()?;
         self.duplication = unsafe { output1.DuplicateOutput(&self.device)? };
-        tracing::info!("DXGI Desktop Duplication успешно пересоздан");
+        tracing::info!(
+            "DXGI Desktop Duplication успешно пересоздан ({}x{})",
+            self.width,
+            self.height
+        );
         Ok(())
     }
 

@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
@@ -122,6 +122,8 @@ impl WasapiAudioCapture {
             tracing::info!("WASAPI Loopback захват звука успешно запущен!");
 
             let mut pcm_i16_buf: Vec<i16> = Vec::with_capacity(4096);
+            let start_instant = Instant::now();
+            let ch_count = channels.max(1) as usize;
 
             while is_running.load(Ordering::Relaxed) {
                 // Опрашиваем аудио каждые 5 мс для минимальной задержки
@@ -146,32 +148,72 @@ impl WasapiAudioCapture {
                     }
 
                     if frames_available > 0 && !data_ptr.is_null() {
-                        let total_samples = (frames_available * channels as u32) as usize;
+                        let frames = frames_available as usize;
                         pcm_i16_buf.clear();
 
                         if flags & 1 != 0 {
-                            // AUDCLNT_BUFFERFLAGS_SILENT — тишина
-                            pcm_i16_buf.resize(total_samples, 0);
+                            // AUDCLNT_BUFFERFLAGS_SILENT — тишина (стерео)
+                            pcm_i16_buf.resize(frames * 2, 0);
                         } else if is_float {
-                            // Конвертация IEEE Float32 -> Int16
-                            let float_slice =
-                                std::slice::from_raw_parts(data_ptr as *const f32, total_samples);
-                            for &s in float_slice {
-                                let clamped = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
-                                pcm_i16_buf.push(clamped);
+                            let float_slice = std::slice::from_raw_parts(
+                                data_ptr as *const f32,
+                                frames * ch_count,
+                            );
+                            for frame in float_slice.chunks_exact(ch_count) {
+                                let l = (frame[0].clamp(-1.0, 1.0) * 32767.0) as i16;
+                                let r = if ch_count >= 2 {
+                                    (frame[1].clamp(-1.0, 1.0) * 32767.0) as i16
+                                } else {
+                                    l
+                                };
+                                pcm_i16_buf.push(l);
+                                pcm_i16_buf.push(r);
                             }
                         } else if bits_per_sample == 16 {
-                            // Исходный Int16
-                            let i16_slice =
-                                std::slice::from_raw_parts(data_ptr as *const i16, total_samples);
-                            pcm_i16_buf.extend_from_slice(i16_slice);
+                            let i16_slice = std::slice::from_raw_parts(
+                                data_ptr as *const i16,
+                                frames * ch_count,
+                            );
+                            for frame in i16_slice.chunks_exact(ch_count) {
+                                let l = frame[0];
+                                let r = if ch_count >= 2 { frame[1] } else { l };
+                                pcm_i16_buf.push(l);
+                                pcm_i16_buf.push(r);
+                            }
+                        } else if bits_per_sample == 32 {
+                            let i32_slice = std::slice::from_raw_parts(
+                                data_ptr as *const i32,
+                                frames * ch_count,
+                            );
+                            for frame in i32_slice.chunks_exact(ch_count) {
+                                let l = (frame[0] >> 16) as i16;
+                                let r = if ch_count >= 2 {
+                                    (frame[1] >> 16) as i16
+                                } else {
+                                    l
+                                };
+                                pcm_i16_buf.push(l);
+                                pcm_i16_buf.push(r);
+                            }
+                        } else if bits_per_sample == 24 {
+                            let byte_slice = std::slice::from_raw_parts(
+                                data_ptr as *const u8,
+                                frames * ch_count * 3,
+                            );
+                            for frame in byte_slice.chunks_exact(ch_count * 3) {
+                                let l = i16::from_le_bytes([frame[1], frame[2]]);
+                                let r = if ch_count >= 2 {
+                                    i16::from_le_bytes([frame[4], frame[5]])
+                                } else {
+                                    l
+                                };
+                                pcm_i16_buf.push(l);
+                                pcm_i16_buf.push(r);
+                            }
                         }
 
                         if !pcm_i16_buf.is_empty() {
-                            let timestamp_us = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_micros() as u64;
+                            let timestamp_us = start_instant.elapsed().as_micros() as u64;
 
                             // SAFETY: pcm_i16_buf — непрерывный вектор i16. Приведение к &[u8] валидно на x86_64 Little-Endian
                             let byte_slice = std::slice::from_raw_parts(

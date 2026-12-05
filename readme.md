@@ -7,7 +7,7 @@
 
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x86__64)-0078D6.svg)](https://microsoft.com/windows)
-[![Rust](https://img.shields.io/badge/Rust-1.80%2B%20(2021%20Edition)-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/Rust-1.87%2B%20(2021%20Edition)-orange.svg)](https://www.rust-lang.org)
 [![Tests](https://img.shields.io/badge/Tests-38%20Passed%20(100%25)-brightgreen.svg)]()
 
 </div>
@@ -101,7 +101,7 @@ crates/
 ## 🛠️ Системные требования
 
 * **Операционная система:** Windows 10 или Windows 11 (64-bit).
-* **Компилятор:** Rust 2021 Edition (целевая платформа `x86_64-pc-windows-msvc`).
+* **Компилятор:** Rust 1.87+ (2021 Edition, целевая платформа `x86_64-pc-windows-msvc`).
 * **Для хост-сервера:**
   * Видеокарта NVIDIA (GeForce GTX 900+ / RTX 20/30/40/50 серии) с поддержкой NVENC;
   * Актуальный видеодрайвер NVIDIA;
@@ -184,7 +184,9 @@ scripts\package.bat
 | :--- | :--- |
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>O</kbd> | Открыть / скрыть внутриигровой HUD оверлей телеметрии (FPS, RTT, декод, битрейт) |
 | <kbd>F8</kbd> | Переключить захватываемый монитор на хосте |
-| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Shift</kbd> | Захватить / освободить курсор мыши (переключение относительного режима) |
+| <kbd>F10</kbd> | Переключить локальный аппаратный курсор |
+| <kbd>F11</kbd> / <kbd>Right Ctrl</kbd> + <kbd>H</kbd> | Захватить / освободить курсор мыши (переключение относительного режима для 3D-камеры) |
+| <kbd>Right Ctrl</kbd> + <kbd>Esc</kbd> | Отключиться / экстренно закрыть клиент |
 | <kbd>Esc</kbd> | Закрыть оверлей HUD |
 
 ---

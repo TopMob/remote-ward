@@ -8,12 +8,12 @@ pub enum EncodeError {
     #[error("Аппаратный энкодер для кодека {0:?} не найден")]
     EncoderNotFound(core_protocol::VideoCodec),
 
-    #[error("Не удалось настроить медиа-тип энкодера: {0}")]
+    #[error("Не удалось настроить конфигурацию энкодера NVENC: {0}")]
     MediaTypeConfigFailed(String),
 
-    #[error("Ошибка при обработке входного кадра (ProcessInput): {0}")]
+    #[error("Ошибка при передаче входного кадра в NVENC: {0}")]
     ProcessInputFailed(String),
 
-    #[error("Ошибка при получении сжатого кадра (ProcessOutput): {0}")]
+    #[error("Ошибка при получении сжатого битового потока NVENC: {0}")]
     ProcessOutputFailed(String),
 }

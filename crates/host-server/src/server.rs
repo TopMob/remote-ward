@@ -700,7 +700,6 @@ impl RemoteWardHost {
         };
 
         // 3. Запуск конвейера захвата и кодирования кадров
-        let _fps = self.config.fps;
         let bitrate_kbps = self.config.bitrate_kbps;
 
         // Канал синхронизации первого кадра
@@ -797,7 +796,7 @@ impl RemoteWardHost {
                 }
             });
 
-        // 4. Пайплайн захвата экрана (WGC) и кодирования (NVENC)
+        // 5. Пайплайн захвата экрана (WGC) и кодирования (NVENC)
         let state_capture = Arc::clone(&self.state);
         let injector_frame = Arc::clone(&self.input_injector);
         let on_frame: FrameCallback = Arc::new(move |texture_raw, device_raw, width, height| {

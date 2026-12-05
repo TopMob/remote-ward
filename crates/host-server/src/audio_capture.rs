@@ -17,8 +17,6 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED,
 };
 
-pub type AudioCallback = Box<dyn FnMut(&[u8], u64) + Send>;
-
 pub struct WasapiAudioCapture {
     is_running: Arc<AtomicBool>,
     thread_handle: Option<std::thread::JoinHandle<()>>,

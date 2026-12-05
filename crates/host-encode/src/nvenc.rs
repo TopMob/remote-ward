@@ -479,17 +479,6 @@ impl NvencEncoder {
         })
     }
 
-    /// Динамическое изменение битрейта на лету без перезапуска сессии кодировщика
-    pub fn reconfigure_bitrate(&mut self, new_bitrate_kbps: u32) -> Result<(), EncodeError> {
-        self.reconfigure(new_bitrate_kbps, self.fps)
-    }
-
-    /// Динамическое изменение целевой частоты кадров (FPS) на лету без перезапуска сессии
-    pub fn reconfigure_fps(&mut self, new_fps: u32) -> Result<(), EncodeError> {
-        let current_bitrate = self.encode_config.rcParams.averageBitRate / 1000;
-        self.reconfigure(current_bitrate, new_fps)
-    }
-
     /// Динамическое одновременное изменение битрейта и частоты кадров (FPS) на лету без перезапуска сессии кодировщика
     pub fn reconfigure(&mut self, new_bitrate_kbps: u32, new_fps: u32) -> Result<(), EncodeError> {
         let reconfig_fn = self.fn_list.nvEncReconfigureEncoder.ok_or_else(|| {

@@ -106,21 +106,6 @@ float4 main(VSOutput input) : SV_Target {
 }
 "#;
 
-// Пиксельный шейдер для отображения готового BGRA буфера
-const PS_BGRA_HLSL: &str = r#"
-Texture2D<float4> texBgra : register(t0);
-SamplerState      samp    : register(s0);
-
-struct VSOutput {
-    float4 pos : SV_Position;
-    float2 uv  : TEXCOORD0;
-};
-
-float4 main(VSOutput input) : SV_Target {
-    return texBgra.Sample(samp, input.uv);
-}
-"#;
-
 pub struct D3D11Renderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -129,7 +114,6 @@ pub struct D3D11Renderer {
     sampler: ID3D11SamplerState,
     vs: ID3D11VertexShader,
     ps_nv12: ID3D11PixelShader,
-    ps_bgra: ID3D11PixelShader,
     cas_cb: ID3D11Buffer,
     cas_strength: f32,
     fastsync_enabled: bool,
@@ -138,9 +122,6 @@ pub struct D3D11Renderer {
     tex_uv: Option<ID3D11Texture2D>,
     srv_y: Option<ID3D11ShaderResourceView>,
     srv_uv: Option<ID3D11ShaderResourceView>,
-    // BGRA текстура на GPU
-    tex_bgra: Option<ID3D11Texture2D>,
-    srv_bgra: Option<ID3D11ShaderResourceView>,
     egui_painter: crate::egui_painter::D3D11EguiPainter,
     pub tearing_supported: bool,
     width: u32,
@@ -230,7 +211,6 @@ impl D3D11Renderer {
         // 4. Компилируем шейдеры
         let vs = compile_vertex_shader(&device, VS_HLSL)?;
         let ps_nv12 = compile_pixel_shader(&device, PS_NV12_HLSL)?;
-        let ps_bgra = compile_pixel_shader(&device, PS_BGRA_HLSL)?;
 
         // 5. Создаем Linear Sampler
         let sampler_desc = D3D11_SAMPLER_DESC {
@@ -280,7 +260,6 @@ impl D3D11Renderer {
             sampler,
             vs,
             ps_nv12,
-            ps_bgra,
             cas_cb,
             cas_strength: 0.55,
             fastsync_enabled: allow_tearing,
@@ -288,8 +267,6 @@ impl D3D11Renderer {
             tex_uv: None,
             srv_y: None,
             srv_uv: None,
-            tex_bgra: None,
-            srv_bgra: None,
             egui_painter,
             tearing_supported: allow_tearing,
             width: initial_w,
@@ -482,75 +459,11 @@ impl D3D11Renderer {
         }
 
         // Рендерим через NV12 пиксельный шейдер
-        self.draw_quad(true)?;
+        self.draw_quad()?;
         Ok(())
     }
 
-    /// Аппаратный рендер видеокадра в формате NV12 (YUV 4:2:0) напрямую через HLSL шейдер с выводом
-    pub fn render_nv12(
-        &mut self,
-        nv12_data: &[u8],
-        frame_w: u32,
-        frame_h: u32,
-    ) -> Result<(), windows::core::Error> {
-        self.draw_nv12(nv12_data, frame_w, frame_h)?;
-        self.present()
-    }
-
-    /// Подготовка и отрисовка готового BGRA буфера (без вызова Present)
-    pub fn draw_bgra(
-        &mut self,
-        bgra_data: &[u8],
-        frame_w: u32,
-        frame_h: u32,
-    ) -> Result<(), windows::core::Error> {
-        let expected_size = (frame_w * frame_h * 4) as usize;
-        if bgra_data.len() < expected_size {
-            return Ok(());
-        }
-
-        if self.tex_bgra.is_none() || self.tex_w != frame_w || self.tex_h != frame_h {
-            self.create_bgra_texture(frame_w, frame_h)?;
-        }
-
-        if let Some(ref tex_bgra) = self.tex_bgra {
-            unsafe {
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                self.context
-                    .Map(tex_bgra, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
-                let dst_pitch = mapped.RowPitch as usize;
-                let src_pitch = (frame_w * 4) as usize;
-                let dst_slice = std::slice::from_raw_parts_mut(
-                    mapped.pData as *mut u8,
-                    dst_pitch * frame_h as usize,
-                );
-
-                for row in 0..frame_h as usize {
-                    let src_start = row * src_pitch;
-                    let dst_start = row * dst_pitch;
-                    dst_slice[dst_start..dst_start + src_pitch]
-                        .copy_from_slice(&bgra_data[src_start..src_start + src_pitch]);
-                }
-                self.context.Unmap(tex_bgra, 0);
-            }
-        }
-
-        self.draw_quad(false)?;
-        Ok(())
-    }
-
-    /// Рендер готового BGRA буфера через D3D11 с выводом
-    pub fn render_bgra(
-        &mut self,
-        bgra_data: &[u8],
-        frame_w: u32,
-        frame_h: u32,
-    ) -> Result<(), windows::core::Error> {
-        self.draw_bgra(bgra_data, frame_w, frame_h)?;
-        self.present()
-    }
-
-    fn draw_quad(&self, is_nv12: bool) -> Result<(), windows::core::Error> {
+    fn draw_quad(&self) -> Result<(), windows::core::Error> {
         let rtv = match self.render_target.as_ref() {
             Some(r) => r,
             None => return Ok(()),
@@ -597,33 +510,27 @@ impl D3D11Renderer {
             self.context
                 .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
 
-            if is_nv12 {
-                let mut mapped_cb = D3D11_MAPPED_SUBRESOURCE::default();
-                if self
-                    .context
-                    .Map(
-                        &self.cas_cb,
-                        0,
-                        D3D11_MAP_WRITE_DISCARD,
-                        0,
-                        Some(&mut mapped_cb),
-                    )
-                    .is_ok()
-                {
-                    let data = [self.cas_strength, 0.0f32, 0.0f32, 0.0f32];
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), mapped_cb.pData as *mut f32, 4);
-                    self.context.Unmap(&self.cas_cb, 0);
-                }
-                self.context.PSSetShader(&self.ps_nv12, None);
-                self.context
-                    .PSSetConstantBuffers(0, Some(&[Some(self.cas_cb.clone())]));
-                let srvs = [self.srv_y.clone(), self.srv_uv.clone()];
-                self.context.PSSetShaderResources(0, Some(&srvs));
-            } else {
-                self.context.PSSetShader(&self.ps_bgra, None);
-                let srvs = [self.srv_bgra.clone()];
-                self.context.PSSetShaderResources(0, Some(&srvs));
+            let mut mapped_cb = D3D11_MAPPED_SUBRESOURCE::default();
+            if self
+                .context
+                .Map(
+                    &self.cas_cb,
+                    0,
+                    D3D11_MAP_WRITE_DISCARD,
+                    0,
+                    Some(&mut mapped_cb),
+                )
+                .is_ok()
+            {
+                let data = [self.cas_strength, 0.0f32, 0.0f32, 0.0f32];
+                std::ptr::copy_nonoverlapping(data.as_ptr(), mapped_cb.pData as *mut f32, 4);
+                self.context.Unmap(&self.cas_cb, 0);
             }
+            self.context.PSSetShader(&self.ps_nv12, None);
+            self.context
+                .PSSetConstantBuffers(0, Some(&[Some(self.cas_cb.clone())]));
+            let srvs = [self.srv_y.clone(), self.srv_uv.clone()];
+            self.context.PSSetShaderResources(0, Some(&srvs));
 
             // Отрисовываем 4 вершины (Triangle Strip = 2 треугольника на весь экран)
             self.context.Draw(4, 0);
@@ -692,39 +599,6 @@ impl D3D11Renderer {
             self.srv_y = srv_y;
             self.tex_uv = Some(tex_uv);
             self.srv_uv = srv_uv;
-            self.tex_w = w;
-            self.tex_h = h;
-        }
-        Ok(())
-    }
-
-    fn create_bgra_texture(&mut self, w: u32, h: u32) -> Result<(), windows::core::Error> {
-        unsafe {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DYNAMIC,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-                ..Default::default()
-            };
-            let mut tex = None;
-            self.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
-            let tex = tex.unwrap();
-
-            let mut srv = None;
-            self.device
-                .CreateShaderResourceView(&tex, None, Some(&mut srv))?;
-
-            self.tex_bgra = Some(tex);
-            self.srv_bgra = srv;
             self.tex_w = w;
             self.tex_h = h;
         }

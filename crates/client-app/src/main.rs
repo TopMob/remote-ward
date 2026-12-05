@@ -25,7 +25,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut app_config = AppConfig::load();
 
-    // Если передан адрес хоста в аргументах (например, из client.bat 192.168.1.4), сохраняем в конфиг
+    // Если передан адрес хоста в аргументах (например, из launcher.bat 192.168.1.4), сохраняем в конфиг
     if let Some(host_arg) = std::env::args().nth(1) {
         let host_arg = host_arg.trim();
         if !host_arg.is_empty() {

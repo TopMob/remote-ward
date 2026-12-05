@@ -16,9 +16,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetDC, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SetStretchBltMode, StretchDIBits,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, HWND_NOTOPMOST,
@@ -34,26 +32,6 @@ use core_protocol::{
     ButtonState, ClientHello, ControlMessage, InputEvent, InputPacket, MouseButton, VideoCodec,
 };
 use core_transport::FrameReassembler;
-
-pub struct ClientConfig {
-    pub host_control_addr: SocketAddr,
-    pub video_port: u16,
-    pub width: u32,
-    pub height: u32,
-    pub preferred_codec: VideoCodec,
-}
-
-impl Default for ClientConfig {
-    fn default() -> Self {
-        Self {
-            host_control_addr: SocketAddr::from(([127, 0, 0, 1], 48001)),
-            video_port: 48000,
-            width: 2560,
-            height: 1440,
-            preferred_codec: VideoCodec::H264,
-        }
-    }
-}
 
 pub struct StreamingSession {
     pub session_id: u64,
@@ -99,143 +77,6 @@ pub struct RemoteWardClientApp {
     pub last_frame_size: (u32, u32),
 }
 
-#[inline(always)]
-fn clamp_u8(val: i32) -> u8 {
-    val.clamp(0, 255) as u8
-}
-
-pub fn nv12_to_bgra(nv12: &[u8], width: usize, height: usize, bgra: &mut [u8]) {
-    use rayon::prelude::*;
-
-    let frame_y_size = width * height;
-    if nv12.len() < frame_y_size + frame_y_size / 2 {
-        return;
-    }
-
-    let (y_plane, uv_plane) = nv12.split_at(frame_y_size);
-
-    bgra.par_chunks_exact_mut(width * 4 * 2)
-        .enumerate()
-        .for_each(|(pair_idx, two_rows_bgra)| {
-            let y_row0 = pair_idx * 2;
-            let y_row1 = y_row0 + 1;
-
-            let uv_row_start = pair_idx * width;
-            if uv_row_start + width > uv_plane.len() {
-                return;
-            }
-            let uv_row = &uv_plane[uv_row_start..uv_row_start + width];
-
-            let y_start0 = y_row0 * width;
-            let y_start1 = y_row1 * width;
-
-            if y_start1 + width > y_plane.len() {
-                return;
-            }
-
-            let y_line0 = &y_plane[y_start0..y_start0 + width];
-            let y_line1 = &y_plane[y_start1..y_start1 + width];
-
-            let (row0_bgra, row1_bgra) = two_rows_bgra.split_at_mut(width * 4);
-
-            for x in 0..width {
-                let uv_idx = (x / 2) * 2;
-                let u_raw = uv_row[uv_idx] as i32;
-                let v_raw = uv_row[uv_idx + 1] as i32;
-
-                let u = u_raw - 128;
-                let v = v_raw - 128;
-
-                let r_uv = 1436 * v;
-                let g_uv = -352 * u - 731 * v;
-                let b_uv = 1814 * u;
-
-                let y0 = (y_line0[x] as i32 - 16).max(0);
-                let c0 = 1192 * y0;
-                let idx0 = x * 4;
-                row0_bgra[idx0] = clamp_u8((c0 + b_uv + 512) >> 10);
-                row0_bgra[idx0 + 1] = clamp_u8((c0 + g_uv + 512) >> 10);
-                row0_bgra[idx0 + 2] = clamp_u8((c0 + r_uv + 512) >> 10);
-                row0_bgra[idx0 + 3] = 255;
-
-                let y1 = (y_line1[x] as i32 - 16).max(0);
-                let c1 = 1192 * y1;
-                let idx1 = x * 4;
-                row1_bgra[idx1] = clamp_u8((c1 + b_uv + 512) >> 10);
-                row1_bgra[idx1 + 1] = clamp_u8((c1 + g_uv + 512) >> 10);
-                row1_bgra[idx1 + 2] = clamp_u8((c1 + r_uv + 512) >> 10);
-                row1_bgra[idx1 + 3] = 255;
-            }
-        });
-}
-
-pub fn render_bgra_to_hwnd(hwnd: HWND, bgra: &[u8], width: u32, height: u32) {
-    unsafe {
-        let hdc = GetDC(hwnd);
-        if hdc.is_invalid() {
-            return;
-        }
-
-        let mut rect = RECT::default();
-        let (offset_x, offset_y, target_w, target_h) = if GetClientRect(hwnd, &mut rect).is_ok() {
-            let dest_w = rect.right - rect.left;
-            let dest_h = rect.bottom - rect.top;
-            if dest_w > 0 && dest_h > 0 && width > 0 && height > 0 {
-                let scale_x = dest_w as f64 / width as f64;
-                let scale_y = dest_h as f64 / height as f64;
-                let scale = scale_x.min(scale_y);
-
-                let tw = (width as f64 * scale).round() as i32;
-                let th = (height as f64 * scale).round() as i32;
-                let ox = (dest_w - tw) / 2;
-                let oy = (dest_h - th) / 2;
-                (ox, oy, tw, th)
-            } else {
-                (0, 0, dest_w, dest_h)
-            }
-        } else {
-            (0, 0, width as i32, height as i32)
-        };
-
-        let _ = SetStretchBltMode(hdc, COLORONCOLOR);
-
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width as i32,
-                biHeight: -(height as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                biSizeImage: 0,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
-            },
-            bmiColors: [windows::Win32::Graphics::Gdi::RGBQUAD::default()],
-        };
-
-        let _ = StretchDIBits(
-            hdc,
-            offset_x,
-            offset_y,
-            target_w,
-            target_h,
-            0,
-            0,
-            width as i32,
-            height as i32,
-            Some(bgra.as_ptr() as *const _),
-            &bmi,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        );
-
-        let _ = ReleaseDC(hwnd, hdc);
-    }
-}
-
 impl RemoteWardClientApp {
     pub fn new(app_config: AppConfig) -> Self {
         let egui_ctx = egui::Context::default();
@@ -269,7 +110,6 @@ impl RemoteWardClientApp {
         }
     }
 
-    #[allow(dead_code)]
     fn get_hwnd(&self) -> Option<HWND> {
         let window = self.window.as_ref()?;
         if let Ok(handle) = window.window_handle() {
@@ -359,7 +199,7 @@ impl RemoteWardClientApp {
                 }
             }
         } else {
-            tracing::info!("Возврат окна в режим компактного лаунчера (960x640)...");
+            tracing::info!("Возврат окна в режим компактного лаунчера (1080x700)...");
             window.set_fullscreen(None);
 
             if let Some(hwnd) = self.get_hwnd() {
@@ -369,7 +209,9 @@ impl RemoteWardClientApp {
                         | (WS_OVERLAPPED.0 as i32
                             | WS_CAPTION.0 as i32
                             | WS_SYSMENU.0 as i32
-                            | WS_MINIMIZEBOX.0 as i32);
+                            | WS_MINIMIZEBOX.0 as i32
+                            | WS_THICKFRAME.0 as i32
+                            | WS_MAXIMIZEBOX.0 as i32);
                     SetWindowLongW(hwnd, GWL_STYLE, windowed_style);
 
                     let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -381,8 +223,8 @@ impl RemoteWardClientApp {
                         let mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
                         let mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
                         (
-                            mi.rcMonitor.left + (mon_w - 960) / 2,
-                            mi.rcMonitor.top + (mon_h - 640) / 2,
+                            mi.rcMonitor.left + (mon_w - 1080) / 2,
+                            mi.rcMonitor.top + (mon_h - 700) / 2,
                         )
                     } else {
                         (100, 100)
@@ -393,13 +235,13 @@ impl RemoteWardClientApp {
                         HWND_NOTOPMOST,
                         x,
                         y,
-                        960,
-                        640,
+                        1080,
+                        700,
                         SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                     );
 
                     if let Some(ref mut renderer) = self.renderer {
-                        renderer.resize(960, 640);
+                        renderer.resize(1080, 700);
                     }
                 }
             }
@@ -515,12 +357,12 @@ impl ApplicationHandler for RemoteWardClientApp {
                             let render_w = if inner_size.width > 0 {
                                 inner_size.width
                             } else {
-                                960
+                                1080
                             };
                             let render_h = if inner_size.height > 0 {
                                 inner_size.height
                             } else {
-                                640
+                                700
                             };
                             match crate::renderer::D3D11Renderer::new(hwnd, render_w, render_h) {
                                 Ok(mut d3d11) => {
@@ -1200,7 +1042,7 @@ async fn spawn_streaming_pipeline(
     let video_socket = Arc::new(video_socket);
     core_transport::optimize_udp_socket(&video_socket);
 
-    // 4. Отправляем ClientHello с динамическим портом local_video_port и ожидаем ServerHello
+    // 3. Отправляем ClientHello с динамическим портом local_video_port и ожидаем ServerHello
     let target_bitrate = (config.bitrate_mbps * 1000).max(10_000);
     let target_fps = config.target_fps;
 
@@ -1279,7 +1121,7 @@ async fn spawn_streaming_pipeline(
         negotiated_codec
     );
 
-    // 4b. Фоновая отправка PUNCH пакетов для пробивки NAT на видеопорт хоста (48000)
+    // 4. Фоновая отправка PUNCH пакетов для пробивки NAT на видеопорт хоста (48000)
     let host_video_addr = SocketAddr::new(host_ctrl_addr.ip(), host_video_port);
     let is_running_punch = Arc::clone(&is_running);
     let video_socket_punch = Arc::clone(&video_socket);

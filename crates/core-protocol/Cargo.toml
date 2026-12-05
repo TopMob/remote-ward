@@ -5,11 +5,11 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+rust-version.workspace = true
 description = "Binary protocol definitions, datagram headers, and control messages for Remote-Ward"
 
 [dependencies]
 serde = { workspace = true }
-serde_json = { workspace = true }
 bincode = { workspace = true }
 thiserror = { workspace = true }
 bytemuck = { workspace = true }

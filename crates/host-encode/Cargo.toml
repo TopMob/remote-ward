@@ -5,6 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+rust-version.workspace = true
 description = "Hardware-accelerated NVIDIA NVENC low-latency video encoder subsystem for Remote-Ward"
 
 [dependencies]
@@ -22,6 +23,4 @@ features = [
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
-    "Win32_Media_MediaFoundation",
-    "Win32_System_Com",
 ]

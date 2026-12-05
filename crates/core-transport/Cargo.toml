@@ -5,6 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+rust-version.workspace = true
 description = "Microsecond-paced UDP transport, Reed-Solomon FEC, NACK retransmission, and congestion control for Remote-Ward"
 
 [dependencies]
@@ -14,7 +15,6 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 bytemuck = { workspace = true }
 parking_lot = { workspace = true }
-smallvec = { workspace = true }
 socket2 = { workspace = true }
 
 # FEC: Reed-Solomon erasure coding для UDP видеопотока

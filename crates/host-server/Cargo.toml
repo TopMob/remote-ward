@@ -5,6 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+rust-version.workspace = true
 description = "Host streaming server combining zero-copy screen capture, NVENC, WASAPI audio, and transport"
 
 [dependencies]
@@ -18,7 +19,6 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
-thiserror = { workspace = true }
 parking_lot = { workspace = true }
 socket2 = { workspace = true }
 getrandom = "0.2"

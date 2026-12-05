@@ -5,13 +5,12 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+rust-version.workspace = true
 description = "Zero-copy Windows Graphics Capture (WGC) and DXGI Desktop Duplication capture subsystem for Remote-Ward"
 
 [dependencies]
-core-protocol = { path = "../core-protocol" }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-win_desktop_duplication = "0.10"
 windows-capture = "2.0"
 
 [dependencies.windows]

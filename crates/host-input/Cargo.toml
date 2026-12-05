@@ -5,6 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+rust-version.workspace = true
 description = "Low-level Win32 hardware scancode injection and input sanitization for Remote-Ward"
 
 [dependencies]

@@ -43,8 +43,6 @@ logs/
 *.crash
 *.tmp
 *.bak
-.pytest_cache/
-__pycache__/
 
 # === Secrets, Certificates & Keys ===
 *.pem
@@ -70,16 +68,3 @@ credentials.json
 *.cab
 dist/
 build/
-
-# === Node / Web / Tauri ===
-node_modules/
-.svelte-kit/
-.next/
-dist-isolated/
-
-# === Android ===
-.gradle/
-*.apk
-*.aab
-local.properties
-.cxx/

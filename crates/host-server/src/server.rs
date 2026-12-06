@@ -151,23 +151,34 @@ impl RemoteWardHost {
             self.config.control_port
         );
 
-        // Определение публичного адреса хоста через STUN для удаленного подключения извне дома (WAN)
+        // Определение публичного адреса хоста через STUN без конкуренции на recv_from(control_socket):
+        // задача только отправляет STUN Binding Request, а ответ читает единый цикл _control_task
+        let (stun_request, stun_tx_id) = core_transport::build_binding_request();
         {
             let stun_socket = Arc::clone(&control_socket);
             let public_endpoint_state = Arc::clone(&self.state.public_endpoint);
+            let is_running_stun = Arc::clone(&self.state.is_running);
             tokio::spawn(async move {
-                if let Some(res) = core_transport::discover_public_endpoint(&stun_socket).await {
-                    *public_endpoint_state.write() = Some(res.public_addr);
-                    tracing::info!("============================================================");
+                for &server in core_transport::DEFAULT_STUN_SERVERS {
+                    if !is_running_stun.load(Ordering::Relaxed)
+                        || public_endpoint_state.read().is_some()
+                    {
+                        return;
+                    }
+                    if let Ok(mut addrs) = tokio::net::lookup_host(server).await {
+                        if let Some(server_addr) = addrs.find(|a| a.is_ipv4()) {
+                            let _ = stun_socket.send_to(&stun_request, server_addr).await;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    if public_endpoint_state.read().is_some() {
+                        return;
+                    }
+                }
+                if public_endpoint_state.read().is_none() {
                     tracing::info!(
-                        "   ПУБЛИЧНЫЙ АДРЕС ХОСТА ДЛЯ ПОДКЛЮЧЕНИЯ ИЗ ИНТЕРНЕТА (WAN):  "
+                        "[WAN NAT] Публичный STUN-адрес не определен (активен режим локальной сети LAN)"
                     );
-                    tracing::info!(
-                        "   -> {} (RTT: {} мс)                           ",
-                        res.public_addr,
-                        res.rtt_ms
-                    );
-                    tracing::info!("============================================================");
                 }
             });
         }
@@ -201,6 +212,21 @@ impl RemoteWardHost {
                     .unwrap_or_else(|| "127.0.0.1".to_string());
                 let broadcast_targets = get_broadcast_targets(&local_ip);
 
+                // Отдельный сокет, привязанный к физическому LAN IP, чтобы broadcast-пакеты
+                // не перехватывались маршрутами VPN-адаптеров (например, 255.255.255.255/32 через TUN)
+                let lan_bcast_sock = local_ip
+                    .parse::<std::net::Ipv4Addr>()
+                    .ok()
+                    .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+                    .and_then(|v4| {
+                        let bind_addr = SocketAddr::new(std::net::IpAddr::V4(v4), 0);
+                        std::net::UdpSocket::bind(bind_addr).ok().and_then(|s| {
+                            let _ = s.set_broadcast(true);
+                            let _ = s.set_nonblocking(true);
+                            tokio::net::UdpSocket::from_std(s).ok()
+                        })
+                    });
+
                 tracing::info!(
                     "LAN Discovery маяк активен: имя '{}', IP {}, порт {}",
                     computer_name,
@@ -226,6 +252,13 @@ impl RemoteWardHost {
                     if let Ok(bytes) = beacon.to_bytes() {
                         for target in &broadcast_targets {
                             let _ = broadcast_sock.send_to(&bytes, target).await;
+                        }
+                        if let Some(ref lan_sock) = lan_bcast_sock {
+                            for target in &broadcast_targets {
+                                if !target.ip().is_loopback() {
+                                    let _ = lan_sock.send_to(&bytes, target).await;
+                                }
+                            }
                         }
                     }
 
@@ -312,6 +345,29 @@ impl RemoteWardHost {
                             let data = &buf[..len];
                             if data.is_empty() {
                                 continue;
+                            }
+
+                            // 0. Если STUN-ответ ещё не получен, проверяем STUN Binding Response
+                            if state.public_endpoint.read().is_none() {
+                                if let Ok(public_addr) =
+                                    core_transport::parse_binding_response(data, &stun_tx_id)
+                                {
+                                    *state.public_endpoint.write() = Some(public_addr);
+                                    tracing::info!(
+                                        "============================================================"
+                                    );
+                                    tracing::info!(
+                                        "   ПУБЛИЧНЫЙ АДРЕС ХОСТА ДЛЯ ПОДКЛЮЧЕНИЯ ИЗ ИНТЕРНЕТА (WAN):  "
+                                    );
+                                    tracing::info!(
+                                        "   -> {}                                          ",
+                                        public_addr
+                                    );
+                                    tracing::info!(
+                                        "============================================================"
+                                    );
+                                    continue;
+                                }
                             }
 
                             // 1. Проверяем пакеты ввода (MSG_TYPE_INPUT)
@@ -544,21 +600,6 @@ impl RemoteWardHost {
                                         };
                                         if let Ok(pong_bytes) = pong.to_packet() {
                                             let _ = socket.send_to(&pong_bytes, src).await;
-                                        }
-                                    }
-
-                                    ControlMessage::SpeedProbe {
-                                        session_id: probe_sid,
-                                        sequence,
-                                        payload_size,
-                                    } => {
-                                        let ack = ControlMessage::SpeedProbeAck {
-                                            session_id: probe_sid,
-                                            sequence,
-                                            payload_size,
-                                        };
-                                        if let Ok(ack_bytes) = ack.to_packet() {
-                                            let _ = socket.send_to(&ack_bytes, src).await;
                                         }
                                     }
 

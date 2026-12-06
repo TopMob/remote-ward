@@ -28,7 +28,6 @@ pub enum LauncherAction {
     Disconnect,
     SwitchMonitor,
     ToggleHostServer,
-    Calibrate(SocketAddr),
 }
 
 #[derive(Debug, Clone)]
@@ -43,8 +42,6 @@ pub struct LauncherUI {
     pub active_tab: LauncherTab,
     pub manual_ip_input: String,
     pub discovery: LanDiscovery,
-    pub calibration_status: Option<String>,
-    pub calibration_in_progress: bool,
     pub error_message: Option<String>,
     pub host_server_info: Option<HostLiveInfo>,
     pub show_overlay: bool,
@@ -71,8 +68,6 @@ impl LauncherUI {
             },
             manual_ip_input: config.last_host_ip.clone(),
             discovery: LanDiscovery::new(),
-            calibration_status: None,
-            calibration_in_progress: false,
             error_message: None,
             host_server_info: None,
             show_overlay: false,
@@ -567,66 +562,6 @@ impl LauncherUI {
                                 .size(11.0)
                                 .color(Color32::from_rgb(148, 163, 184)),
                             );
-                        });
-
-                    ui.add_space(12.0);
-
-                    // Блок взаимной калибровки канала
-                    egui::Frame::none()
-                        .fill(Color32::from_rgb(22, 18, 36))
-                        .stroke(Stroke::new(1.0f32, Color32::from_rgb(60, 42, 98)))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(12.0)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("⚡ ВЗАИМНАЯ КАЛИБРОВКА СЕТИ")
-                                        .size(11.0)
-                                        .strong()
-                                        .color(Color32::from_rgb(192, 132, 252)),
-                                );
-                            });
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("Замер RTT, джиттера, потерь UDP и расчет оптимального битрейта для связки устройств.")
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(148, 163, 184)),
-                            );
-                            ui.add_space(8.0);
-
-                            if self.calibration_in_progress {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new("Выполняются сетевые замеры (RTT, джиттер, зонды)...")
-                                            .size(12.0)
-                                            .color(Color32::from_rgb(192, 132, 252)),
-                                    );
-                                });
-                                ui.add_space(6.0);
-                            } else if let Some(ref status) = self.calibration_status {
-                                ui.label(
-                                    RichText::new(status)
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(52, 211, 153)),
-                                );
-                                ui.add_space(6.0);
-                            }
-
-                            let calib_btn = ui.add_enabled(
-                                !self.calibration_in_progress,
-                                egui::Button::new(RichText::new("Запустить калибровку канала").strong()),
-                            );
-                            if calib_btn.clicked() {
-                                if let Some(addr) = self.parse_manual_endpoint() {
-                                    self.calibration_in_progress = true;
-                                    self.calibration_status = Some("Запуск замера RTT, джиттера и пропускной способности...".to_string());
-                                    action = LauncherAction::Calibrate(addr);
-                                } else {
-                                    self.error_message = Some("Для калибровки укажите корректный IP хост-сервера в поле ввода".to_string());
-                                }
-                            }
                         });
 
                     ui.add_space(16.0);

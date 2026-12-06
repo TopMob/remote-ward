@@ -8,7 +8,7 @@
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x86__64)-0078D6.svg)](https://microsoft.com/windows)
 [![Rust](https://img.shields.io/badge/Rust-1.87%2B%20(2021%20Edition)-orange.svg)](https://www.rust-lang.org)
-[![Tests](https://img.shields.io/badge/Tests-43%20Passed%20(100%25)-brightgreen.svg)]()
+[![Tests](https://img.shields.io/badge/Tests-46%20Passed%20(100%25)-brightgreen.svg)]()
 
 </div>
 
@@ -121,7 +121,7 @@ cd remote-ward
 ```
 
 ### 2. Запуск набора тестов
-Воркспейс содержит 43 автоматических теста (протокол, сетевой стресс-тест, инжекция ввода, сквозной e2e loopback):
+Воркспейс содержит 46 автоматических тестов (протокол, сетевой стресс-тест, инжекция ввода, сквозной e2e loopback):
 ```cmd
 cargo test --workspace
 ```
@@ -167,7 +167,6 @@ scripts\package.bat
   * `Balanced`: 25 Мбит/с, 60 FPS (H.264)
   * `Efficiency`: 15 Мбит/с, 60 FPS (HEVC / H.265)
   * `Custom`: ручная настройка битрейта (5–100 Мбит/с), FPS (60/90/120/144) и видеокодека.
-* **Взаимная калибровка канала**: измерение RTT, джиттера и потерь пакетов пачкой зондов с автоматическим расчетом оптимального битрейта.
 
 ### Вкладка «Хост-Сервер»
 * Запуск и остановка службы хоста одной кнопкой.
@@ -195,7 +194,7 @@ scripts\package.bat
 | Порт | Протокол | Назначение |
 | :--- | :---: | :--- |
 | **48000** | UDP | Поток видеокадров и WASAPI аудио |
-| **48001** | UDP | Канал управления (Handshake, Ping/Pong RTT, калибровка, смена настроек и мониторов) |
+| **48001** | UDP | Канал управления (Handshake, Ping/Pong RTT, смена настроек и мониторов) |
 | **48002** | UDP | Маяк обнаружения в локальной сети (LAN Discovery Broadcast) |
 
 ---

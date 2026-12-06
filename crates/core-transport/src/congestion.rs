@@ -56,7 +56,7 @@ impl CongestionController {
         self.smoothed_rtt_us as u32
     }
 
-    /// Принудительно установить битрейт (например, по результатам калибровки)
+    /// Принудительно установить целевой битрейт
     pub fn set_target_bitrate(&mut self, bitrate_kbps: u32) {
         self.current_bitrate_kbps =
             bitrate_kbps.clamp(self.config.min_bitrate_kbps, self.config.max_bitrate_kbps);

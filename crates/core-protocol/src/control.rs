@@ -195,20 +195,6 @@ pub enum ControlMessage {
         send_timestamp_us: u64,
     },
 
-    /// Калибровочный тестовый пакет для замера пропускной способности
-    SpeedProbe {
-        session_id: u64,
-        sequence: u32,
-        payload_size: u32,
-    },
-
-    /// Подтверждение получения тестового пакета
-    SpeedProbeAck {
-        session_id: u64,
-        sequence: u32,
-        payload_size: u32,
-    },
-
     /// Переключение активного монитора на хосте
     SwitchMonitor {
         session_id: u64,
@@ -281,8 +267,6 @@ impl ControlMessage {
             Self::Disconnect { session_id, .. } => Some(*session_id),
             Self::Ping { session_id, .. } => Some(*session_id),
             Self::Pong { session_id, .. } => Some(*session_id),
-            Self::SpeedProbe { session_id, .. } => Some(*session_id),
-            Self::SpeedProbeAck { session_id, .. } => Some(*session_id),
             Self::SwitchMonitor { session_id, .. } => Some(*session_id),
             Self::SwitchMonitorAck { session_id, .. } => Some(*session_id),
             Self::SetLocalCursor { session_id, .. } => Some(*session_id),

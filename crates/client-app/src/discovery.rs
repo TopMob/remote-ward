@@ -63,7 +63,11 @@ impl LanDiscovery {
             loop {
                 match socket.recv_from(&mut buf).await {
                     Ok((len, src)) => {
-                        if let Ok(beacon) = HostBeacon::from_bytes(&buf[..len]) {
+                        if let Ok(mut beacon) = HostBeacon::from_bytes(&buf[..len]) {
+                            // Источник UDP-пакета всегда надёжнее поля в маяке (защита от VPN fake-IP на хосте)
+                            if !src.ip().is_loopback() && !src.ip().is_unspecified() {
+                                beacon.host_ip = src.ip().to_string();
+                            }
                             let key = format!("{}:{}", beacon.host_ip, beacon.control_port);
                             let mut map = hosts_clone.lock();
                             map.insert(

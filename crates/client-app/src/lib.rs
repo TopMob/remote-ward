@@ -1,6 +1,5 @@
 pub mod app;
 pub mod audio_player;
-pub mod calibration;
 pub mod config;
 pub mod decoder;
 pub mod discovery;

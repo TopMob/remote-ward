@@ -54,19 +54,8 @@ pub struct StunResult {
     pub rtt_ms: u32,
 }
 
-/// Выполняет STUN Binding Request через существующий UDP-сокет
-pub async fn resolve_public_address(
-    socket: &UdpSocket,
-    stun_server: &str,
-    timeout: Duration,
-) -> Result<StunResult, StunError> {
-    let local_is_ipv4 = socket.local_addr().map(|a| a.is_ipv4()).unwrap_or(true);
-    let server_addr: SocketAddr = tokio::net::lookup_host(stun_server)
-        .await?
-        .find(|addr| addr.is_ipv4() == local_is_ipv4)
-        .ok_or(StunError::NoAddressesFound)?;
-
-    // 1. Формируем заголовок STUN Binding Request (20 байт)
+/// Формирует STUN Binding Request (20 байт) и возвращает пару `(запрос, transaction_id)`
+pub fn build_binding_request() -> ([u8; 20], [u8; 12]) {
     let mut request = [0u8; 20];
     request[0..2].copy_from_slice(&BINDING_REQUEST.to_be_bytes());
     request[2..4].copy_from_slice(&0u16.to_be_bytes()); // Message Length = 0
@@ -91,43 +80,41 @@ pub async fn resolve_public_address(
     }
     request[8..20].copy_from_slice(&tx_id);
 
-    let t0 = std::time::Instant::now();
-    socket.send_to(&request, server_addr).await?;
+    (request, tx_id)
+}
 
-    // 2. Ожидаем ответ STUN Binding Response (игнорируя посторонние UDP-пакеты на сокете)
-    let mut buf = [0u8; 512];
-    let len = tokio::time::timeout(timeout, async {
-        loop {
-            let (len, _src) = socket.recv_from(&mut buf).await?;
-            if len >= 20 {
-                let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
-                let magic = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
-                if msg_type == BINDING_RESPONSE && magic == STUN_MAGIC_COOKIE && buf[8..20] == tx_id
-                {
-                    return Ok::<usize, StunError>(len);
-                }
-            }
-        }
-    })
-    .await??;
+/// Разбирает STUN Binding Success Response и проверяет Transaction ID
+pub fn parse_binding_response(
+    buf: &[u8],
+    expected_tx_id: &[u8; 12],
+) -> Result<SocketAddr, StunError> {
+    if buf.len() < 20 {
+        return Err(StunError::ResponseTooShort(buf.len()));
+    }
 
-    let rtt_ms = t0.elapsed().as_millis() as u32;
+    let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
+    let magic = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    if msg_type != BINDING_RESPONSE || magic != STUN_MAGIC_COOKIE {
+        return Err(StunError::InvalidResponse);
+    }
 
-    // 3. Парсим атрибуты (TLV)
+    if &buf[8..20] != expected_tx_id {
+        return Err(StunError::TransactionIdMismatch);
+    }
+
     let mut offset = 20;
-    while offset + 4 <= len {
+    while offset + 4 <= buf.len() {
         let attr_type = u16::from_be_bytes([buf[offset], buf[offset + 1]]);
         let attr_len = u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]) as usize;
         offset += 4;
 
-        if offset + attr_len > len {
+        if offset + attr_len > buf.len() {
             break;
         }
 
         if attr_type == ATTR_XOR_MAPPED_ADDRESS && attr_len >= 8 {
             let family = buf[offset + 1];
             if family == 0x01 {
-                // IPv4
                 let xor_port = u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]);
                 let port = xor_port ^ (STUN_MAGIC_COOKIE >> 16) as u16;
 
@@ -140,10 +127,7 @@ pub async fn resolve_public_address(
                 let ip_u32 = xor_ip ^ STUN_MAGIC_COOKIE;
                 let ip = IpAddr::V4(Ipv4Addr::from(ip_u32));
 
-                return Ok(StunResult {
-                    public_addr: SocketAddr::new(ip, port),
-                    rtt_ms,
-                });
+                return Ok(SocketAddr::new(ip, port));
             }
         } else if attr_type == ATTR_MAPPED_ADDRESS && attr_len >= 8 {
             let family = buf[offset + 1];
@@ -155,10 +139,7 @@ pub async fn resolve_public_address(
                     buf[offset + 6],
                     buf[offset + 7],
                 ));
-                return Ok(StunResult {
-                    public_addr: SocketAddr::new(ip, port),
-                    rtt_ms,
-                });
+                return Ok(SocketAddr::new(ip, port));
             }
         }
 
@@ -167,6 +148,42 @@ pub async fn resolve_public_address(
     }
 
     Err(StunError::NoMappedAddress)
+}
+
+/// Выполняет STUN Binding Request через существующий UDP-сокет
+pub async fn resolve_public_address(
+    socket: &UdpSocket,
+    stun_server: &str,
+    timeout: Duration,
+) -> Result<StunResult, StunError> {
+    let local_is_ipv4 = socket.local_addr().map(|a| a.is_ipv4()).unwrap_or(true);
+    let server_addr: SocketAddr = tokio::net::lookup_host(stun_server)
+        .await?
+        .find(|addr| addr.is_ipv4() == local_is_ipv4)
+        .ok_or(StunError::NoAddressesFound)?;
+
+    let (request, tx_id) = build_binding_request();
+
+    let t0 = std::time::Instant::now();
+    socket.send_to(&request, server_addr).await?;
+
+    // Ожидаем ответ STUN Binding Response (игнорируя посторонние UDP-пакеты на сокете)
+    let mut buf = [0u8; 512];
+    let public_addr = tokio::time::timeout(timeout, async {
+        loop {
+            let (len, _src) = socket.recv_from(&mut buf).await?;
+            if let Ok(addr) = parse_binding_response(&buf[..len], &tx_id) {
+                return Ok::<SocketAddr, StunError>(addr);
+            }
+        }
+    })
+    .await??;
+
+    let rtt_ms = t0.elapsed().as_millis() as u32;
+    Ok(StunResult {
+        public_addr,
+        rtt_ms,
+    })
 }
 
 /// Пытается определить внешний адрес, опрашивая список серверов по очереди
@@ -194,14 +211,53 @@ mod tests {
 
     #[test]
     fn test_stun_header_building() {
-        let mut request = [0u8; 20];
-        request[0..2].copy_from_slice(&BINDING_REQUEST.to_be_bytes());
-        request[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+        let (request, tx_id) = build_binding_request();
 
         assert_eq!(u16::from_be_bytes([request[0], request[1]]), 0x0001);
         assert_eq!(
             u32::from_be_bytes([request[4], request[5], request[6], request[7]]),
             0x2112_A442
         );
+        assert_eq!(&request[8..20], &tx_id);
+    }
+
+    #[test]
+    fn test_stun_parse_xor_mapped_response() {
+        let (_, tx_id) = build_binding_request();
+        let expected_ip = Ipv4Addr::new(203, 0, 113, 42);
+        let expected_port: u16 = 48001;
+
+        let xor_port = expected_port ^ (STUN_MAGIC_COOKIE >> 16) as u16;
+        let xor_ip = u32::from(expected_ip) ^ STUN_MAGIC_COOKIE;
+
+        let mut resp = [0u8; 32];
+        resp[0..2].copy_from_slice(&BINDING_RESPONSE.to_be_bytes());
+        resp[2..4].copy_from_slice(&12u16.to_be_bytes());
+        resp[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+        resp[8..20].copy_from_slice(&tx_id);
+
+        // ATTR_XOR_MAPPED_ADDRESS (type=0x0020, len=8)
+        resp[20..22].copy_from_slice(&ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+        resp[22..24].copy_from_slice(&8u16.to_be_bytes());
+        resp[24] = 0;
+        resp[25] = 0x01; // IPv4
+        resp[26..28].copy_from_slice(&xor_port.to_be_bytes());
+        resp[28..32].copy_from_slice(&xor_ip.to_be_bytes());
+
+        let parsed = parse_binding_response(&resp, &tx_id).expect("valid XOR-MAPPED-ADDRESS");
+        assert_eq!(
+            parsed,
+            SocketAddr::new(IpAddr::V4(expected_ip), expected_port)
+        );
+
+        let wrong_tx = [0xAA; 12];
+        assert!(matches!(
+            parse_binding_response(&resp, &wrong_tx),
+            Err(StunError::TransactionIdMismatch)
+        ));
+        assert!(matches!(
+            parse_binding_response(&[0x52, 0x57, 0, 1], &tx_id),
+            Err(StunError::ResponseTooShort(_))
+        ));
     }
 }

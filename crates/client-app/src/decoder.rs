@@ -3,10 +3,13 @@ use std::time::Instant;
 use thiserror::Error;
 use windows::core::{Interface, GUID, VARIANT};
 use windows::Win32::Media::MediaFoundation::{
-    ICodecAPI, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup,
-    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFT_MESSAGE_COMMAND_FLUSH,
-    MFT_OUTPUT_DATA_BUFFER, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+    ICodecAPI, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MFCreateAlignedMemoryBuffer,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown,
+    MFStartup, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_DEFAULT_STRIDE,
     MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION,
 };
 use windows::Win32::System::Com::{
@@ -40,6 +43,7 @@ pub struct MftVideoDecoder {
     decoder: Option<IMFTransform>,
     width: u32,
     height: u32,
+    stride: u32,
     fps: u32,
     codec: VideoCodec,
     output_stream_id: u32,
@@ -48,7 +52,66 @@ pub struct MftVideoDecoder {
     reusable_in_buffer: Option<IMFMediaBuffer>,
     reusable_in_cap: u32,
     reusable_out_sample: Option<IMFSample>,
+    reusable_out_buffer: Option<IMFMediaBuffer>,
     reusable_out_cap: u32,
+}
+
+/// Выбирает нативный выходной тип NV12 из доступных типов самого MFT (сохраняет stride, размер сэмпла и атрибуты)
+fn configure_nv12_output_type(
+    decoder: &IMFTransform,
+    stream_id: u32,
+    width: &mut u32,
+    height: &mut u32,
+    stride: &mut u32,
+) -> Result<(), DecodeError> {
+    for idx in 0..32u32 {
+        // SAFETY: decoder — валидный инициализированный IMFTransform с установленным input type.
+        let avail_res = unsafe { decoder.GetOutputAvailableType(stream_id, idx) };
+        let avail_type = match avail_res {
+            Ok(t) => t,
+            Err(_) => break,
+        };
+
+        let subtype = unsafe { avail_type.GetGUID(&MF_MT_SUBTYPE) };
+        if subtype == Ok(MFVideoFormat_NV12) {
+            if let Ok(new_size) = unsafe { avail_type.GetUINT64(&MF_MT_FRAME_SIZE) } {
+                let w = (new_size >> 32) as u32;
+                let h = (new_size & 0xFFFF_FFFF) as u32;
+                if w > 0 && h > 0 {
+                    *width = w;
+                    *height = h;
+                }
+            }
+            *stride = match unsafe { avail_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) } {
+                Ok(raw) => {
+                    let abs_stride = (raw as i32).unsigned_abs();
+                    if abs_stride >= *width {
+                        abs_stride
+                    } else {
+                        *width
+                    }
+                }
+                Err(_) => *width,
+            };
+            unsafe {
+                decoder.SetOutputType(stream_id, &avail_type, 0)?;
+            }
+            return Ok(());
+        }
+    }
+
+    // Резервный вариант, если MFT не перечислил NV12 явно
+    // SAFETY: Создаём стандартный тип вывода NV12 с заданным размером кадра.
+    unsafe {
+        let output_type: IMFMediaType = MFCreateMediaType()?;
+        let frame_size = ((*width as u64) << 32) | (*height as u64);
+        output_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        output_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+        output_type.SetUINT64(&MF_MT_FRAME_SIZE, frame_size)?;
+        decoder.SetOutputType(stream_id, &output_type, 0)?;
+    }
+    *stride = *width;
+    Ok(())
 }
 
 impl MftVideoDecoder {
@@ -104,7 +167,7 @@ impl MftVideoDecoder {
         list
     }
 
-    pub fn new(width: u32, height: u32, codec: VideoCodec) -> Result<Self, DecodeError> {
+    pub fn new(mut width: u32, mut height: u32, codec: VideoCodec) -> Result<Self, DecodeError> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, 0)?;
@@ -149,26 +212,30 @@ impl MftVideoDecoder {
             decoder.SetInputType(0, &input_type, 0)?;
         }
 
-        // 2. Устанавливаем тип выходных данных (NV12 аппаратный)
-        let output_type: IMFMediaType = unsafe { MFCreateMediaType()? };
+        // 2. Выбираем нативный выходной тип NV12 из доступных типов самого MFT
+        let mut stride = width;
+        configure_nv12_output_type(&decoder, 0, &mut width, &mut height, &mut stride)?;
+
+        // 3. Уведомляем MFT о начале стриминга (требуется некоторым драйверным и встроенным декодерам)
+        // SAFETY: decoder полностью настроен (input + output типы заданы).
         unsafe {
-            output_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            output_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-            output_type.SetUINT64(&MF_MT_FRAME_SIZE, frame_size)?;
-            decoder.SetOutputType(0, &output_type, 0)?;
+            let _ = decoder.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+            let _ = decoder.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
         }
 
         tracing::info!(
-            "Аппаратный декодер Media Foundation MFT ({:?}) успешно настроен: {}x{}",
+            "Аппаратный декодер Media Foundation MFT ({:?}) успешно настроен: {}x{} (stride={})",
             codec,
             width,
-            height
+            height,
+            stride
         );
 
         Ok(Self {
             decoder: Some(decoder),
             width,
             height,
+            stride,
             fps: 60,
             codec,
             output_stream_id: 0,
@@ -177,6 +244,7 @@ impl MftVideoDecoder {
             reusable_in_buffer: None,
             reusable_in_cap: 0,
             reusable_out_sample: None,
+            reusable_out_buffer: None,
             reusable_out_cap: 0,
         })
     }
@@ -217,33 +285,57 @@ impl MftVideoDecoder {
             return Ok(None);
         }
 
+        // SAFETY: GetOutputStreamInfo читает требования к выходному буферу настроенного потока MFT.
         let stream_info = unsafe { self.decoder().GetOutputStreamInfo(self.output_stream_id)? };
+        let mft_provides_samples = (stream_info.dwFlags
+            & ((MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                as u32))
+            != 0;
 
-        let min_nv12_size = (self.width as usize)
-            .saturating_mul(self.height as usize)
-            .saturating_mul(3)
-            / 2;
-        let buffer_size = (stream_info.cbSize as usize).max(min_nv12_size) as u32;
+        let p_sample = if mft_provides_samples {
+            std::mem::ManuallyDrop::new(None)
+        } else {
+            let row_stride = self.stride.max(self.width) as usize;
+            let min_nv12_size = row_stride
+                .saturating_mul(self.height as usize)
+                .saturating_mul(3)
+                / 2;
+            let buffer_size = (stream_info.cbSize as usize).max(min_nv12_size) as u32;
 
-        if self.reusable_out_sample.is_none() || self.reusable_out_cap < buffer_size {
-            let output_sample: IMFSample = unsafe { MFCreateSample()? };
-            let output_buffer = unsafe { MFCreateMemoryBuffer(buffer_size)? };
-            unsafe {
-                output_sample.AddBuffer(&output_buffer)?;
+            if self.reusable_out_sample.is_none() || self.reusable_out_cap < buffer_size {
+                // SAFETY: Создаём выровненный выходной буфер нужного размера и привязываем к IMFSample.
+                unsafe {
+                    let output_sample: IMFSample = MFCreateSample()?;
+                    let output_buffer: IMFMediaBuffer = if stream_info.cbAlignment > 0 {
+                        MFCreateAlignedMemoryBuffer(buffer_size, stream_info.cbAlignment)?
+                    } else {
+                        MFCreateMemoryBuffer(buffer_size)?
+                    };
+                    output_sample.AddBuffer(&output_buffer)?;
+                    self.reusable_out_sample = Some(output_sample);
+                    self.reusable_out_buffer = Some(output_buffer);
+                    self.reusable_out_cap = buffer_size;
+                }
             }
-            self.reusable_out_sample = Some(output_sample);
-            self.reusable_out_cap = buffer_size;
-        }
-        let output_sample = self.reusable_out_sample.clone().unwrap();
+            if let Some(ref buf) = self.reusable_out_buffer {
+                // SAFETY: Сбрасываем текущую длину переиспользуемого буфера перед передачей в MFT.
+                unsafe {
+                    let _ = buf.SetCurrentLength(0);
+                }
+            }
+            let output_sample = self.reusable_out_sample.clone().unwrap();
+            std::mem::ManuallyDrop::new(Some(output_sample))
+        };
 
         let mut output_data = MFT_OUTPUT_DATA_BUFFER {
             dwStreamID: self.output_stream_id,
-            pSample: std::mem::ManuallyDrop::new(Some(output_sample)),
+            pSample: p_sample,
             dwStatus: 0,
             pEvents: std::mem::ManuallyDrop::new(None),
         };
 
         let mut status = 0u32;
+        // SAFETY: output_data настроен согласно MFT_OUTPUT_STREAM_INFO; ownership ManuallyDrop возвращается сразу после вызова.
         let output_res = unsafe {
             self.decoder()
                 .ProcessOutput(0, std::slice::from_mut(&mut output_data), &mut status)
@@ -254,29 +346,18 @@ impl MftVideoDecoder {
 
         if let Err(e) = output_res {
             if e.code() == MF_E_TRANSFORM_STREAM_CHANGE {
-                // Декодер определил формат потока (SPS/PPS). Обновляем разрешение и тип вывода на NV12
-                if let Ok(avail_type) = unsafe {
-                    self.decoder()
-                        .GetOutputAvailableType(self.output_stream_id, 0)
-                } {
-                    if let Ok(new_size) = unsafe { avail_type.GetUINT64(&MF_MT_FRAME_SIZE) } {
-                        let w = (new_size >> 32) as u32;
-                        let h = (new_size & 0xFFFFFFFF) as u32;
-                        if w > 0 && h > 0 {
-                            self.width = w;
-                            self.height = h;
-                        }
-                    }
-                }
-                let output_type: IMFMediaType = unsafe { MFCreateMediaType()? };
-                let frame_size = ((self.width as u64) << 32) | (self.height as u64);
-                unsafe {
-                    output_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-                    output_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-                    output_type.SetUINT64(&MF_MT_FRAME_SIZE, frame_size)?;
-                    self.decoder()
-                        .SetOutputType(self.output_stream_id, &output_type, 0)?;
-                }
+                // Декодер определил формат потока (SPS/PPS). Выбираем нативный тип NV12 и перевыделяем выходной буфер
+                let dec = self.decoder().clone();
+                configure_nv12_output_type(
+                    &dec,
+                    self.output_stream_id,
+                    &mut self.width,
+                    &mut self.height,
+                    &mut self.stride,
+                )?;
+                self.reusable_out_buffer = None;
+                self.reusable_out_sample = None;
+                self.reusable_out_cap = 0;
                 return self.pull_output_attempts_into(t0, out_buf, attempts + 1);
             }
             if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT {
@@ -290,6 +371,7 @@ impl MftVideoDecoder {
             None => return Ok(None),
         };
 
+        // SAFETY: sample валиден; ConvertToContiguousBuffer и Lock/Unlock спарены в одном блоке.
         let media_buffer = unsafe { sample.ConvertToContiguousBuffer()? };
         let mut buf_ptr = std::ptr::null_mut();
         let mut cur_len = 0u32;
@@ -297,10 +379,30 @@ impl MftVideoDecoder {
             media_buffer.Lock(&mut buf_ptr, None, Some(&mut cur_len))?;
         }
 
-        // Копируем напрямую в переиспользуемый буфер без аллокаций
+        // Копируем в переиспользуемый выходной буфер (с упаковкой stride -> width при наличии выравнивания строк)
         let slice = unsafe { std::slice::from_raw_parts(buf_ptr as *const u8, cur_len as usize) };
-        out_buf.clear();
-        out_buf.extend_from_slice(slice);
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let stride = (self.stride as usize).max(w);
+        let tight_size = w * h * 3 / 2;
+        let min_strided = stride * h + stride * (h / 2);
+
+        if stride == w || slice.len() < min_strided {
+            out_buf.clear();
+            out_buf.extend_from_slice(slice);
+        } else {
+            out_buf.clear();
+            out_buf.reserve(tight_size);
+            for row in 0..h {
+                let start = row * stride;
+                out_buf.extend_from_slice(&slice[start..start + w]);
+            }
+            let uv_base = stride * h;
+            for row in 0..(h / 2) {
+                let start = uv_base + row * stride;
+                out_buf.extend_from_slice(&slice[start..start + w]);
+            }
+        }
 
         unsafe {
             let _ = media_buffer.Unlock();
@@ -393,6 +495,7 @@ impl Drop for MftVideoDecoder {
         // SAFETY: Все COM-интерфейсы Media Foundation обязаны быть освобождены ДО вызова MFShutdown()
         drop(self.reusable_in_buffer.take());
         drop(self.reusable_in_sample.take());
+        drop(self.reusable_out_buffer.take());
         drop(self.reusable_out_sample.take());
         drop(self.decoder.take());
         unsafe {

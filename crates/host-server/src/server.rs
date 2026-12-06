@@ -611,6 +611,7 @@ impl RemoteWardHost {
                                         let old = state
                                             .target_bitrate_kbps
                                             .swap(clamped, Ordering::SeqCst);
+                                        state.congestion.write().set_target_bitrate(clamped);
                                         tracing::info!(
                                             "[СЕТЬ] Клиент запросил изменение битрейта: {} -> {} кбит/с",
                                             old, clamped

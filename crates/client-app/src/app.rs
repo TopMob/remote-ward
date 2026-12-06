@@ -1211,6 +1211,9 @@ async fn spawn_streaming_pipeline(
                 dec.set_fps(negotiated_fps);
             }
 
+            let mut last_decode_warn = Instant::now() - Duration::from_secs(5);
+            let mut suppressed_decode_warns = 0u32;
+
             while is_running_dec.load(Ordering::Relaxed) {
                 match raw_frame_rx.blocking_recv() {
                     Some(assembled_frame) => {
@@ -1233,7 +1236,22 @@ async fn spawn_streaming_pipeline(
                                     let _ = buf_pool_tx.try_send(buffer);
                                 }
                                 Err(e) => {
-                                    tracing::warn!("Ошибка декодера: {:?}", e);
+                                    if last_decode_warn.elapsed() >= Duration::from_secs(1) {
+                                        if suppressed_decode_warns > 0 {
+                                            tracing::warn!(
+                                                "Ошибка декодера (пропущено ещё {} похожих): {:?}",
+                                                suppressed_decode_warns,
+                                                e
+                                            );
+                                            suppressed_decode_warns = 0;
+                                        } else {
+                                            tracing::warn!("Ошибка декодера: {:?}", e);
+                                        }
+                                        last_decode_warn = Instant::now();
+                                    } else {
+                                        suppressed_decode_warns =
+                                            suppressed_decode_warns.saturating_add(1);
+                                    }
                                     if assembled_frame.is_keyframe {
                                         if let Ok(mut new_dec) = MftVideoDecoder::new(
                                             initial_width,

@@ -5,9 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use winit::application::ApplicationHandler;
-use winit::event::{
-    DeviceEvent, DeviceId, ElementState, MouseButton as WinitMouseButton, WindowEvent,
-};
+use winit::event::{ElementState, MouseButton as WinitMouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::platform::windows::WindowAttributesExtWindows;
@@ -61,12 +59,8 @@ pub struct RemoteWardClientApp {
     pub connecting_target: Option<SocketAddr>,
     pub host_handle: Option<HostHandle>,
     pub renderer: Option<crate::renderer::D3D11Renderer>,
-    pub keyboard_hook: Option<crate::keyboard_hook::SystemKeyboardHook>,
-    pub cursor_grabbed: bool,
-    pub local_cursor_enabled: bool,
     pub ctrl_down: bool,
     pub shift_down: bool,
-    pub rctrl_down: bool,
     pub last_monitor_switch: Instant,
     pub frames_rendered: u64,
     pub last_stats_instant: Instant,
@@ -92,12 +86,8 @@ impl RemoteWardClientApp {
             connecting_target: None,
             host_handle: None,
             renderer: None,
-            keyboard_hook: None,
-            cursor_grabbed: false,
-            local_cursor_enabled: false,
             ctrl_down: false,
             shift_down: false,
-            rctrl_down: false,
             last_monitor_switch: Instant::now() - Duration::from_secs(1),
             frames_rendered: 0,
             last_stats_instant: Instant::now(),
@@ -248,27 +238,13 @@ impl RemoteWardClientApp {
     fn toggle_hud_overlay(&mut self) {
         self.launcher_ui.show_overlay = !self.launcher_ui.show_overlay;
         if let Some(ref window) = self.window {
-            if self.launcher_ui.show_overlay {
-                window.set_cursor_visible(true);
-                let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
-                self.cursor_grabbed = false;
-                if let Some(ref hook) = self.keyboard_hook {
-                    hook.set_active(false);
-                }
-                tracing::info!("HUD Оверлей ОТКРЫТ (Ctrl+Shift+O): курсор освобожден для UI");
-            } else {
-                window.set_cursor_visible(true);
-                let grab_mode = if self.cursor_grabbed {
-                    winit::window::CursorGrabMode::Confined
-                } else {
-                    winit::window::CursorGrabMode::None
-                };
-                let _ = window.set_cursor_grab(grab_mode);
-                if let Some(ref hook) = self.keyboard_hook {
-                    hook.set_active(true);
-                }
-                tracing::info!("HUD Оверлей ЗАКРЫТ: курсор возвращен в стрим");
-            }
+            window.set_cursor_visible(true);
+            let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
+        }
+        if self.launcher_ui.show_overlay {
+            tracing::info!("HUD Оверлей ОТКРЫТ (Ctrl+Shift+O): курсор освобожден для UI");
+        } else {
+            tracing::info!("HUD Оверлей ЗАКРЫТ: курсор возвращен в стрим");
         }
     }
 
@@ -291,12 +267,7 @@ impl RemoteWardClientApp {
         if let Some(ref window) = self.window {
             window.set_cursor_visible(true);
             let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
-            self.cursor_grabbed = false;
             window.set_title("Remote-Ward");
-        }
-
-        if let Some(ref hook) = self.keyboard_hook {
-            hook.set_active(false);
         }
 
         tracing::info!("Сеанс стриминга завершен. Окно вернулось в лаунчер Remote-Ward!");
@@ -337,13 +308,6 @@ impl ApplicationHandler for RemoteWardClientApp {
                     if let Ok(handle) = window.window_handle() {
                         if let RawWindowHandle::Win32(win32_handle) = handle.as_raw() {
                             let hwnd = HWND(win32_handle.hwnd.get() as *mut _);
-
-                            // Dummy input_tx для хука в режиме лаунчера
-                            let (dummy_tx, _) = mpsc::unbounded_channel();
-                            let hook =
-                                crate::keyboard_hook::SystemKeyboardHook::install(hwnd, dummy_tx);
-                            hook.set_active(false);
-                            self.keyboard_hook = Some(hook);
 
                             let inner_size = window.inner_size();
                             let render_w = if inner_size.width > 0 {
@@ -429,18 +393,9 @@ impl ApplicationHandler for RemoteWardClientApp {
             }
 
             WindowEvent::Focused(is_focused) => {
-                if let Some(ref hook) = self.keyboard_hook {
-                    let active = if self.session.is_some() && !self.launcher_ui.show_overlay {
-                        true
-                    } else {
-                        is_focused
-                    };
-                    hook.set_active(active);
-                }
                 if !is_focused {
                     self.ctrl_down = false;
                     self.shift_down = false;
-                    self.rctrl_down = false;
                     if is_streaming {
                         if let Some(ref session) = self.session {
                             for button in [
@@ -472,9 +427,6 @@ impl ApplicationHandler for RemoteWardClientApp {
                     if key_code == KeyCode::ShiftLeft || key_code == KeyCode::ShiftRight {
                         self.shift_down = is_pressed;
                     }
-                    if key_code == KeyCode::ControlRight {
-                        self.rctrl_down = is_pressed;
-                    }
 
                     // ШОРТКАТ Ctrl + Shift + O: Внутриигровой HUD оверлей
                     if self.ctrl_down
@@ -487,24 +439,10 @@ impl ApplicationHandler for RemoteWardClientApp {
                         return;
                     }
 
-                    // В режиме оверлея: клавиша Escape закрывает оверлей и возвращает мышь в игру
+                    // В режиме оверлея: клавиша Escape закрывает оверлей и возвращает управление в стрим
                     if is_overlay && key_code == KeyCode::Escape && is_pressed {
                         self.toggle_hud_overlay();
                         return;
-                    }
-
-                    // Экстренное завершение стрима: Right Ctrl + Esc
-                    if (self.rctrl_down || key_code == KeyCode::ControlRight)
-                        && key_code == KeyCode::Escape
-                        && is_pressed
-                    {
-                        if self.session.is_some() {
-                            self.disconnect_to_launcher();
-                            return;
-                        } else {
-                            event_loop.exit();
-                            return;
-                        }
                     }
 
                     // Если мы находимся в активном стриме, обрабатываем управление и транслируем на хост
@@ -531,42 +469,6 @@ impl ApplicationHandler for RemoteWardClientApp {
                                 return;
                             }
 
-                            // F10: Локальный аппаратный курсор
-                            if key_code == KeyCode::F10 && is_pressed {
-                                self.local_cursor_enabled = !self.local_cursor_enabled;
-                                if let Some(ref window) = self.window {
-                                    window.set_cursor_visible(self.local_cursor_enabled);
-                                }
-                                let _ = session.control_tx.send(ControlMessage::SetLocalCursor {
-                                    session_id: session.session_id,
-                                    enabled: self.local_cursor_enabled,
-                                });
-                                return;
-                            }
-
-                            // F11 / Right Ctrl + H: Переключение режима мыши (Рабочий стол / Игровой захват 3D камеры)
-                            if (key_code == KeyCode::F11
-                                || (self.rctrl_down && key_code == KeyCode::KeyH))
-                                && is_pressed
-                            {
-                                self.cursor_grabbed = !self.cursor_grabbed;
-                                if let Some(ref window) = self.window {
-                                    window.set_cursor_visible(!self.cursor_grabbed);
-                                    let grab_mode = if self.cursor_grabbed {
-                                        winit::window::CursorGrabMode::Confined
-                                    } else {
-                                        winit::window::CursorGrabMode::None
-                                    };
-                                    let _ = window.set_cursor_grab(grab_mode);
-                                }
-                                if self.cursor_grabbed {
-                                    tracing::info!("Игровой режим (Raw Relative Mouse): курсор скрыт и захвачен для 3D-камеры");
-                                } else {
-                                    tracing::info!("Режим рабочего стола (Absolute Mouse): курсор виден для управления окнами");
-                                }
-                                return;
-                            }
-
                             // Трансляция клавиши на хост через аппаратный Scan Code
                             if let Some((scan_code, is_extended)) = keycode_to_scancode(key_code) {
                                 let state = match key_event.state {
@@ -586,7 +488,7 @@ impl ApplicationHandler for RemoteWardClientApp {
 
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(ref session) = self.session {
-                    if !is_overlay && !self.cursor_grabbed {
+                    if !is_overlay {
                         let (ox, oy, tw, th) = self.get_letterbox();
                         let (fw, fh) = if self.last_frame_size.0 > 0 && self.last_frame_size.1 > 0 {
                             (self.last_frame_size.0 as f64, self.last_frame_size.1 as f64)
@@ -664,26 +566,6 @@ impl ApplicationHandler for RemoteWardClientApp {
         }
     }
 
-    fn device_event(
-        &mut self,
-        _event_loop: &ActiveEventLoop,
-        _device_id: DeviceId,
-        event: DeviceEvent,
-    ) {
-        if self.session.is_some() && self.cursor_grabbed && !self.launcher_ui.show_overlay {
-            if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
-                if dx != 0.0 || dy != 0.0 {
-                    if let Some(ref session) = self.session {
-                        let _ = session.input_tx.send(InputEvent::MouseMoveRelative {
-                            dx: dx as i32,
-                            dy: dy as i32,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         event_loop.set_control_flow(ControlFlow::WaitUntil(
             Instant::now() + Duration::from_millis(1),
@@ -704,11 +586,6 @@ impl ApplicationHandler for RemoteWardClientApp {
                         if let Some(ref window) = self.window {
                             window.set_cursor_visible(true);
                             let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
-                            self.cursor_grabbed = false;
-                        }
-                        if let Some(ref hook) = self.keyboard_hook {
-                            hook.update_sender(session.input_tx.clone());
-                            hook.set_active(true);
                         }
                         self.session = Some(session);
                     }
@@ -973,13 +850,14 @@ async fn spawn_streaming_pipeline(
         .map_err(|e| format!("Ошибка определения локального видеопорта: {:?}", e))?
         .port();
 
-    let sock_ref = socket2::SockRef::from(&video_socket_std);
-    let _ = sock_ref.set_recv_buffer_size(8 * 1024 * 1024);
-    let _ = video_socket_std.set_nonblocking(true);
-    let video_socket = UdpSocket::from_std(video_socket_std)
-        .map_err(|e| format!("Tokio UDP socket error: {:?}", e))?;
-    let video_socket = Arc::new(video_socket);
-    core_transport::optimize_udp_socket(&video_socket);
+    {
+        let sock_ref = socket2::SockRef::from(&video_socket_std);
+        let _ = sock_ref.set_recv_buffer_size(8 * 1024 * 1024);
+        let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
+        let _ = sock_ref.set_tos(0xB8); // QoS DSCP 46 (Expedited Forwarding)
+    }
+    let _ = video_socket_std.set_read_timeout(Some(Duration::from_millis(50)));
+    let video_socket = Arc::new(video_socket_std);
 
     // 3. Отправляем ClientHello с динамическим портом local_video_port и ожидаем ServerHello
     let target_bitrate = (config.bitrate_mbps * 1000).max(10_000);
@@ -1059,20 +937,8 @@ async fn spawn_streaming_pipeline(
         negotiated_codec
     );
 
-    // 4. Фоновая отправка PUNCH пакетов для пробивки NAT на видеопорт хоста (48000)
+    // 4. Адрес видеопорта хоста для HOLE_PUNCH из потока видеоприемника
     let host_video_addr = SocketAddr::new(host_ctrl_addr.ip(), host_video_port);
-    let is_running_punch = Arc::clone(&is_running);
-    let video_socket_punch = Arc::clone(&video_socket);
-    tokio::spawn(async move {
-        let punch_header = core_protocol::DatagramHeader::new_hole_punch(session_id);
-        let punch_bytes = punch_header.as_bytes();
-        while is_running_punch.load(Ordering::Relaxed) {
-            let _ = video_socket_punch
-                .send_to(punch_bytes, host_video_addr)
-                .await;
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    });
 
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
     let (frame_tx, frame_rx) = mpsc::channel::<DecodedFrame>(4);
@@ -1326,10 +1192,21 @@ async fn spawn_streaming_pipeline(
         })
         .map_err(|e| format!("Не удалось запустить поток декодера: {:?}", e))?;
 
-    // 10. Поток сборки видеопакетов (FrameReassembler + NACK)
+    // 10. Канал команд управления (создаётся до video-receiver для отправки NACK/IDR/ClientStats)
+    let (control_cmd_tx, mut control_cmd_rx) = mpsc::unbounded_channel::<ControlMessage>();
+    let ctrl_socket_cmds = Arc::clone(&control_socket);
+    tokio::spawn(async move {
+        while let Some(msg) = control_cmd_rx.recv().await {
+            if let Ok(bytes) = msg.to_packet() {
+                let _ = ctrl_socket_cmds.send_to(&bytes, host_ctrl_addr).await;
+            }
+        }
+    });
+
+    // 11. Поток сборки видеопакетов (FrameReassembler + NACK) без вложенного Tokio runtime
     let is_running_rx = Arc::clone(&is_running);
     let video_socket_task = Arc::clone(&video_socket);
-    let ctrl_socket_task = Arc::clone(&control_socket);
+    let control_cmd_tx_rx = control_cmd_tx.clone();
     let current_rtt_stats = Arc::clone(&current_rtt_us);
     let audio_player = Arc::new(if config.audio_enabled {
         crate::audio_player::WasapiAudioPlayer::new().ok()
@@ -1344,216 +1221,191 @@ async fn spawn_streaming_pipeline(
             let mut reassembler = FrameReassembler::new(Duration::from_millis(50));
             let mut buf = [0u8; 2048];
 
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
+            let punch_header = core_protocol::DatagramHeader::new_hole_punch(session_id);
+            let punch_bytes = punch_header.as_bytes();
+            let _ = video_socket_task.send_to(punch_bytes, host_video_addr);
+            let mut last_punch_sent = Instant::now();
 
-            rt.block_on(async move {
-                let mut last_frame_id_opt: Option<u32> = None;
-                let mut waiting_for_clean_keyframe = false;
-                let mut packets_received_window = 0u32;
-                let mut packets_lost_window = 0u32;
-                let mut nack_sent_window = 0u32;
-                let mut last_stats_sent = Instant::now();
-                let mut last_nack_instant = Instant::now() - Duration::from_millis(50);
-                let mut last_idr_request = Instant::now() - Duration::from_secs(1);
+            let mut last_frame_id_opt: Option<u32> = None;
+            let mut waiting_for_clean_keyframe = false;
+            let mut packets_received_window = 0u32;
+            let mut packets_lost_window = 0u32;
+            let mut nack_sent_window = 0u32;
+            let mut last_stats_sent = Instant::now();
+            let mut last_nack_instant = Instant::now() - Duration::from_millis(50);
+            let mut last_idr_request = Instant::now() - Duration::from_secs(1);
 
-                while is_running_rx.load(Ordering::Relaxed) {
-                    if last_stats_sent.elapsed() >= Duration::from_millis(1000) {
-                        let total_pkts = packets_received_window + packets_lost_window;
-                        let loss_rate = if total_pkts >= 50 {
-                            packets_lost_window as f32 / total_pkts as f32
-                        } else {
-                            0.0
-                        };
-                        let stats = ControlMessage::ClientStats {
-                            session_id,
-                            rtt_us: current_rtt_stats.load(Ordering::Relaxed),
-                            jitter_us: 0,
-                            decode_latency_us: 0,
-                            render_latency_us: 0,
-                            packet_loss_rate: loss_rate,
-                            nack_sent_count: nack_sent_window,
-                        };
-                        if let Ok(bytes) = stats.to_packet() {
-                            let _ = ctrl_socket_task.send_to(&bytes, host_ctrl_addr).await;
-                        }
-                        packets_received_window = 0;
-                        packets_lost_window = 0;
-                        nack_sent_window = 0;
-                        last_stats_sent = Instant::now();
-                    }
+            while is_running_rx.load(Ordering::Relaxed) {
+                if last_punch_sent.elapsed() >= Duration::from_millis(500) {
+                    let _ = video_socket_task.send_to(punch_bytes, host_video_addr);
+                    last_punch_sent = Instant::now();
+                }
 
-                    let recv_res = tokio::select! {
-                        res = video_socket_task.recv_from(&mut buf) => res,
-                        _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+                if last_stats_sent.elapsed() >= Duration::from_millis(1000) {
+                    let total_pkts = packets_received_window + packets_lost_window;
+                    let loss_rate = if total_pkts >= 50 {
+                        packets_lost_window as f32 / total_pkts as f32
+                    } else {
+                        0.0
                     };
+                    let _ = control_cmd_tx_rx.send(ControlMessage::ClientStats {
+                        session_id,
+                        rtt_us: current_rtt_stats.load(Ordering::Relaxed),
+                        jitter_us: 0,
+                        decode_latency_us: 0,
+                        render_latency_us: 0,
+                        packet_loss_rate: loss_rate,
+                        nack_sent_count: nack_sent_window,
+                    });
+                    packets_received_window = 0;
+                    packets_lost_window = 0;
+                    nack_sent_window = 0;
+                    last_stats_sent = Instant::now();
+                }
 
-                    match recv_res {
-                        Ok((len, _src)) => {
-                            if len < 4 || buf[0] == core_protocol::MSG_TYPE_CONTROL {
-                                continue;
-                            }
+                match video_socket_task.recv_from(&mut buf) {
+                    Ok((len, _src)) => {
+                        if len < 4 || buf[0] == core_protocol::MSG_TYPE_CONTROL {
+                            continue;
+                        }
 
-                            if len < core_protocol::DatagramHeader::SIZE {
-                                continue;
-                            }
+                        if len < core_protocol::DatagramHeader::SIZE {
+                            continue;
+                        }
 
-                            let (hdr, payload) =
-                                match core_protocol::DatagramHeader::parse(&buf[..len]) {
-                                    Ok(res) => res,
-                                    Err(_) => continue,
-                                };
+                        let (hdr, payload) = match core_protocol::DatagramHeader::parse(&buf[..len])
+                        {
+                            Ok(res) => res,
+                            Err(_) => continue,
+                        };
 
-                            if matches!(
-                                hdr.get_channel(),
-                                Ok(core_protocol::ChannelId::AudioHostToClient)
-                            ) {
-                                if let Some(ref player) = *audio_player_task {
-                                    // 16-bit stereo PCM = 4 байта на сэмпл, строго выравниваем длину
-                                    let aligned_len = payload.len() & !3;
-                                    if aligned_len > 0 {
-                                        player.queue_pcm(&payload[..aligned_len]);
-                                    }
+                        if matches!(
+                            hdr.get_channel(),
+                            Ok(core_protocol::ChannelId::AudioHostToClient)
+                        ) {
+                            if let Some(ref player) = *audio_player_task {
+                                // 16-bit stereo PCM = 4 байта на сэмпл, строго выравниваем длину
+                                let aligned_len = payload.len() & !3;
+                                if aligned_len > 0 {
+                                    player.queue_pcm(&payload[..aligned_len]);
                                 }
-                                continue;
                             }
+                            continue;
+                        }
 
-                            packets_received_window += 1;
-                            let datagram = &buf[..len];
-                            let parsed_header = Some((
-                                hdr.get_frame_id(),
-                                hdr.get_packet_index(),
-                                hdr.get_total_packets(),
-                            ));
+                        packets_received_window += 1;
+                        let datagram = &buf[..len];
+                        let parsed_header = Some((
+                            hdr.get_frame_id(),
+                            hdr.get_packet_index(),
+                            hdr.get_total_packets(),
+                        ));
 
-                            match reassembler.process_packet(datagram) {
-                                Ok(Some(assembled_frame)) => {
-                                    if assembled_frame.is_keyframe {
-                                        waiting_for_clean_keyframe = false;
-                                        last_frame_id_opt = Some(assembled_frame.frame_id);
-                                        let _ = raw_frame_tx.try_send(assembled_frame);
-                                    } else {
-                                        let is_gap = match last_frame_id_opt {
-                                            Some(last_id) => core_transport::is_newer_frame(
-                                                assembled_frame.frame_id,
-                                                last_id.wrapping_add(1),
-                                            ),
-                                            None => true,
-                                        };
+                        match reassembler.process_packet(datagram) {
+                            Ok(Some(assembled_frame)) => {
+                                if assembled_frame.is_keyframe {
+                                    waiting_for_clean_keyframe = false;
+                                    last_frame_id_opt = Some(assembled_frame.frame_id);
+                                    let _ = raw_frame_tx.try_send(assembled_frame);
+                                } else {
+                                    let is_gap = match last_frame_id_opt {
+                                        Some(last_id) => core_transport::is_newer_frame(
+                                            assembled_frame.frame_id,
+                                            last_id.wrapping_add(1),
+                                        ),
+                                        None => true,
+                                    };
 
-                                        if is_gap {
-                                            waiting_for_clean_keyframe = true;
-                                            let gap = last_frame_id_opt.map_or(1, |lid| {
-                                                assembled_frame
-                                                    .frame_id
-                                                    .wrapping_sub(lid.wrapping_add(1))
-                                                    .max(1)
-                                            });
-                                            packets_lost_window += gap * 20;
+                                    if is_gap {
+                                        waiting_for_clean_keyframe = true;
+                                        let gap = last_frame_id_opt.map_or(1, |lid| {
+                                            assembled_frame
+                                                .frame_id
+                                                .wrapping_sub(lid.wrapping_add(1))
+                                                .max(1)
+                                        });
+                                        packets_lost_window += gap * 20;
 
-                                            if last_idr_request.elapsed()
-                                                >= Duration::from_millis(50)
-                                            {
-                                                let req = ControlMessage::RequestKeyframe {
+                                        if last_idr_request.elapsed() >= Duration::from_millis(50) {
+                                            let _ =
+                                                control_cmd_tx_rx
+                                                    .send(ControlMessage::RequestKeyframe {
                                                     session_id,
                                                     reason:
                                                         core_protocol::KeyframeReason::PacketLoss,
-                                                };
-                                                if let Ok(req_bytes) = req.to_packet() {
-                                                    let _ = ctrl_socket_task
-                                                        .send_to(&req_bytes, host_ctrl_addr)
-                                                        .await;
-                                                }
-                                                last_idr_request = Instant::now();
-                                            }
+                                                });
+                                            last_idr_request = Instant::now();
                                         }
+                                    }
 
-                                        if waiting_for_clean_keyframe {
-                                            continue;
-                                        }
+                                    if waiting_for_clean_keyframe {
+                                        continue;
+                                    }
 
-                                        let fid = assembled_frame.frame_id;
-                                        if raw_frame_tx.try_send(assembled_frame).is_ok() {
-                                            last_frame_id_opt = Some(fid);
-                                        } else {
-                                            waiting_for_clean_keyframe = true;
-                                            if last_idr_request.elapsed()
-                                                >= Duration::from_millis(50)
-                                            {
-                                                let req = ControlMessage::RequestKeyframe {
+                                    let fid = assembled_frame.frame_id;
+                                    if raw_frame_tx.try_send(assembled_frame).is_ok() {
+                                        last_frame_id_opt = Some(fid);
+                                    } else {
+                                        waiting_for_clean_keyframe = true;
+                                        if last_idr_request.elapsed() >= Duration::from_millis(50) {
+                                            let _ =
+                                                control_cmd_tx_rx
+                                                    .send(ControlMessage::RequestKeyframe {
                                                     session_id,
                                                     reason:
                                                         core_protocol::KeyframeReason::DecoderReset,
-                                                };
-                                                if let Ok(req_bytes) = req.to_packet() {
-                                                    let _ = ctrl_socket_task
-                                                        .send_to(&req_bytes, host_ctrl_addr)
-                                                        .await;
-                                                }
-                                                last_idr_request = Instant::now();
-                                            }
+                                                });
+                                            last_idr_request = Instant::now();
                                         }
                                     }
                                 }
-
-                                Ok(None) => {
-                                    if let Some((current_fid, packet_idx, total_pkts)) =
-                                        parsed_header
-                                    {
-                                        let is_last_packet = packet_idx + 1 == total_pkts;
-                                        let missing_opt = if is_last_packet {
-                                            reassembler.get_missing_packets(current_fid)
-                                        } else if packet_idx > 5 {
-                                            reassembler.get_missing_packets_in_flight(current_fid)
-                                        } else {
-                                            None
-                                        };
-
-                                        if let Some(missing) = missing_opt {
-                                            if !missing.is_empty()
-                                                && last_nack_instant.elapsed()
-                                                    >= Duration::from_millis(8)
-                                            {
-                                                nack_sent_window += missing.len() as u32;
-                                                let nack_msg = ControlMessage::Nack {
-                                                    session_id,
-                                                    frame_id: current_fid,
-                                                    missing_packet_indices: missing,
-                                                };
-                                                if let Ok(nack_bytes) = nack_msg.to_packet() {
-                                                    let _ = ctrl_socket_task
-                                                        .send_to(&nack_bytes, host_ctrl_addr)
-                                                        .await;
-                                                }
-                                                last_nack_instant = Instant::now();
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(_) => {}
                             }
-                        }
-                        Err(_) => {
-                            tokio::time::sleep(Duration::from_millis(1)).await;
+
+                            Ok(None) => {
+                                if let Some((current_fid, packet_idx, total_pkts)) = parsed_header {
+                                    let is_last_packet = packet_idx + 1 == total_pkts;
+                                    let missing_opt = if is_last_packet {
+                                        reassembler.get_missing_packets(current_fid)
+                                    } else if packet_idx > 5 {
+                                        reassembler.get_missing_packets_in_flight(current_fid)
+                                    } else {
+                                        None
+                                    };
+
+                                    if let Some(missing) = missing_opt {
+                                        if !missing.is_empty()
+                                            && last_nack_instant.elapsed()
+                                                >= Duration::from_millis(8)
+                                        {
+                                            nack_sent_window += missing.len() as u32;
+                                            let _ = control_cmd_tx_rx.send(ControlMessage::Nack {
+                                                session_id,
+                                                frame_id: current_fid,
+                                                missing_packet_indices: missing,
+                                            });
+                                            last_nack_instant = Instant::now();
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {}
                         }
                     }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                 }
-            });
+            }
         })
         .map_err(|e| format!("Не удалось запустить видеоприемник: {:?}", e))?;
-
-    // 11. Канал команд управления
-    let (control_cmd_tx, mut control_cmd_rx) = mpsc::unbounded_channel::<ControlMessage>();
-    let ctrl_socket_cmds = Arc::clone(&control_socket);
-    tokio::spawn(async move {
-        while let Some(msg) = control_cmd_rx.recv().await {
-            if let Ok(bytes) = msg.to_packet() {
-                let _ = ctrl_socket_cmds.send_to(&bytes, host_ctrl_addr).await;
-            }
-        }
-    });
 
     Ok(StreamingSession {
         session_id,

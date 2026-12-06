@@ -611,7 +611,11 @@ impl RemoteWardHost {
                                         let old = state
                                             .target_bitrate_kbps
                                             .swap(clamped, Ordering::SeqCst);
-                                        state.congestion.write().set_target_bitrate(clamped);
+                                        {
+                                            let mut cc = state.congestion.write();
+                                            cc.set_bitrate_ceiling(clamped);
+                                            cc.set_target_bitrate(clamped);
+                                        }
                                         tracing::info!(
                                             "[СЕТЬ] Клиент запросил изменение битрейта: {} -> {} кбит/с",
                                             old, clamped
@@ -722,6 +726,7 @@ impl RemoteWardHost {
         // Структура исходящего кадра для развязки захвата экрана и сетевой отправки с пейсингом
         struct OutgoingVideoFrame {
             frame_id: u32,
+            packet_count: usize,
             packets: Vec<Vec<u8>>,
             target_addr: SocketAddr,
         }
@@ -732,21 +737,21 @@ impl RemoteWardHost {
         let is_running_sender = Arc::clone(&self.state.is_running);
         let paced_sender_worker = Arc::clone(&paced_sender);
 
+        let packet_pool_tx_capture = packet_pool_tx.clone();
         std::thread::Builder::new()
             .name("video-sender".into())
             .spawn(move || {
                 let _timer = core_transport::ScopedTimerPeriod::set(1);
                 while is_running_sender.load(Ordering::Relaxed) {
                     match sender_rx.blocking_recv() {
-                        Some(mut frame) => {
+                        Some(frame) => {
                             if let Err(e) = paced_sender_worker.send_frame_packets(
                                 frame.frame_id,
-                                &frame.packets,
+                                &frame.packets[..frame.packet_count],
                                 frame.target_addr,
                             ) {
                                 tracing::warn!("Ошибка отправки видеопакетов: {:?}", e);
                             }
-                            frame.packets.clear();
                             let _ = packet_pool_tx.try_send(frame.packets);
                         }
                         None => break,
@@ -902,20 +907,27 @@ impl RemoteWardHost {
                     *last_bitrate_guard = current_target_bitrate;
                     *last_fps_guard = current_target_fps;
                 }
-            } else if current_target_bitrate != *last_bitrate_guard
-                || current_target_fps != *last_fps_guard
-            {
-                // Динамическое изменение битрейта и частоты кадров (ABR и авто-согласование)
-                if let Err(e) = encoder.reconfigure(current_target_bitrate, current_target_fps) {
-                    tracing::warn!(
-                        "Не удалось динамически перенастроить NVENC ({} кбит/с @ {} FPS): {:?}",
-                        current_target_bitrate,
-                        current_target_fps,
-                        e
-                    );
-                } else {
-                    *last_bitrate_guard = current_target_bitrate;
-                    *last_fps_guard = current_target_fps;
+            } else {
+                let fps_changed = current_target_fps != *last_fps_guard;
+                let bitrate_dropped =
+                    *last_bitrate_guard >= current_target_bitrate.saturating_add(2_000);
+                let bitrate_grew =
+                    current_target_bitrate >= last_bitrate_guard.saturating_add(3_000);
+
+                if fps_changed || bitrate_dropped || bitrate_grew {
+                    // Динамическое изменение битрейта и частоты кадров с гистерезисом (ABR и авто-согласование)
+                    if let Err(e) = encoder.reconfigure(current_target_bitrate, current_target_fps)
+                    {
+                        tracing::warn!(
+                            "Не удалось динамически перенастроить NVENC ({} кбит/с @ {} FPS): {:?}",
+                            current_target_bitrate,
+                            current_target_fps,
+                            e
+                        );
+                    } else {
+                        *last_bitrate_guard = current_target_bitrate;
+                        *last_fps_guard = current_target_fps;
+                    }
                 }
             }
 
@@ -936,7 +948,7 @@ impl RemoteWardHost {
                         .unwrap_or_else(|_| Vec::with_capacity(64));
 
                     // Фрагментация на UDP-датаграммы MTU 1380 с переиспользованием пула буферов
-                    FramePacketizer::packetize_into_pool(
+                    let packet_count = FramePacketizer::packetize_into_pool(
                         active_sid,
                         frame_id as u32,
                         timestamp_us,
@@ -952,7 +964,7 @@ impl RemoteWardHost {
                             if is_kf { "KEYFRAME" } else { "кадр" },
                             frame_id,
                             encode_buf.len(),
-                            packets.len(),
+                            packet_count,
                             target_addr
                         );
                     }
@@ -960,12 +972,14 @@ impl RemoteWardHost {
                     // Неблокирующая передача в асинхронный поток отправки — WGC завершается мгновенно (< 1.5 мс)
                     let outgoing = OutgoingVideoFrame {
                         frame_id: frame_id as u32,
+                        packet_count,
                         packets,
                         target_addr,
                     };
-                    if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
-                        sender_tx_capture.try_send(outgoing)
-                    {
+                    if let Err(err) = sender_tx_capture.try_send(outgoing) {
+                        if let tokio::sync::mpsc::error::TrySendError::Full(dropped) = err {
+                            let _ = packet_pool_tx_capture.try_send(dropped.packets);
+                        }
                         tracing::debug!(
                             "Очередь видеопакетов заполнена, пропуск кадра #{}",
                             frame_id

@@ -87,12 +87,12 @@ impl PacedSender {
             return Ok(());
         }
 
-        // 1. Инициализируем запись в буфере NACK
+        // 1. Инициализируем запись в буфере NACK без аллокаций при повторном использовании слотов
         {
             let mut nb = self.nack_buffer.lock();
             nb.begin_frame(frame_id);
             for (idx, pkt) in packets.iter().enumerate() {
-                nb.buffer_packet(frame_id, idx as u16, pkt.clone());
+                nb.buffer_packet_slice(frame_id, idx as u16, pkt);
             }
         }
 

@@ -10,7 +10,6 @@
 //! 3. Буфер ограничен `MAX_FRAMES_BUFFERED` кадрами.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
 
 /// Максимальное количество кадров в NACK-буфере сервера
 pub const MAX_FRAMES_BUFFERED: usize = 8;
@@ -23,11 +22,15 @@ pub const MAX_PACKETS_PER_FRAME: usize = 512;
 /// Запись об отправленном пакете для возможной повторной отправки
 #[derive(Clone)]
 pub struct BufferedPacket {
-    pub frame_id: u32,
     pub packet_index: u16,
     /// Полные байты датаграммы (заголовок + полезная нагрузка)
     pub datagram: Vec<u8>,
-    pub sent_at: Instant,
+}
+
+struct NackFrameSlot {
+    frame_id: u32,
+    packet_count: usize,
+    packets: Vec<BufferedPacket>,
 }
 
 /// Кольцевой буфер отправленных пакетов на серверной стороне.
@@ -35,8 +38,8 @@ pub struct BufferedPacket {
 /// Хранит последние `MAX_FRAMES_BUFFERED` кадров.
 /// При получении NACK ищет нужный пакет и возвращает его для повторной отправки.
 pub struct NackBuffer {
-    /// Кольцевая очередь: (frame_id, created_at, packets)
-    frames: VecDeque<(u32, Instant, Vec<BufferedPacket>)>,
+    /// Кольцевая очередь переиспользуемых слотов кадров
+    frames: VecDeque<NackFrameSlot>,
     max_frames: usize,
 }
 
@@ -55,41 +58,72 @@ impl NackBuffer {
         }
     }
 
-    /// Начать запись нового кадра
+    /// Начать запись нового кадра с переиспользованием вытесненного слота и его буферов
     pub fn begin_frame(&mut self, frame_id: u32) {
-        // Удаляем самый старый кадр если буфер заполнен
-        if self.frames.len() >= self.max_frames {
-            self.frames.pop_front();
+        if self.max_frames == 0 {
+            return;
         }
-        self.frames
-            .push_back((frame_id, Instant::now(), Vec::with_capacity(32)));
+        if self.frames.len() >= self.max_frames {
+            if let Some(mut recycled) = self.frames.pop_front() {
+                recycled.frame_id = frame_id;
+                recycled.packet_count = 0;
+                self.frames.push_back(recycled);
+                return;
+            }
+        }
+        self.frames.push_back(NackFrameSlot {
+            frame_id,
+            packet_count: 0,
+            packets: Vec::with_capacity(32),
+        });
     }
 
-    /// Добавить отправленный пакет в буфер текущего кадра, сразу помечая его копию флагом RETRANSMIT
-    pub fn buffer_packet(&mut self, frame_id: u32, packet_index: u16, mut datagram: Vec<u8>) {
-        if datagram.len() >= core_protocol::DatagramHeader::SIZE {
-            let hdr: &mut core_protocol::DatagramHeader =
-                bytemuck::from_bytes_mut(&mut datagram[..core_protocol::DatagramHeader::SIZE]);
+    /// Записать срез датаграммы в буфер кадра без лишних аллокаций, помечая копию флагом RETRANSMIT
+    pub fn buffer_packet_slice(&mut self, frame_id: u32, packet_index: u16, datagram: &[u8]) {
+        let Some(slot) = self
+            .frames
+            .iter_mut()
+            .rev()
+            .find(|slot| slot.frame_id == frame_id)
+        else {
+            return;
+        };
+
+        if slot.packet_count >= MAX_PACKETS_PER_FRAME {
+            return;
+        }
+
+        let target_pkt = if slot.packet_count < slot.packets.len() {
+            let pkt = &mut slot.packets[slot.packet_count];
+            pkt.packet_index = packet_index;
+            pkt.datagram.clear();
+            pkt.datagram.extend_from_slice(datagram);
+            pkt
+        } else {
+            let mut buf = Vec::with_capacity(datagram.len().max(1440));
+            buf.extend_from_slice(datagram);
+            slot.packets.push(BufferedPacket {
+                packet_index,
+                datagram: buf,
+            });
+            slot.packets.last_mut().expect("just pushed BufferedPacket")
+        };
+
+        if target_pkt.datagram.len() >= core_protocol::DatagramHeader::SIZE {
+            let hdr: &mut core_protocol::DatagramHeader = bytemuck::from_bytes_mut(
+                &mut target_pkt.datagram[..core_protocol::DatagramHeader::SIZE],
+            );
             if hdr.get_magic() == core_protocol::PROTOCOL_MAGIC {
                 hdr.flags |= core_protocol::flags::RETRANSMIT;
             }
         }
-        // Находим запись для этого frame_id
-        if let Some((_, _, packets)) = self
-            .frames
-            .iter_mut()
-            .rev()
-            .find(|(fid, _, _)| *fid == frame_id)
-        {
-            if packets.len() < MAX_PACKETS_PER_FRAME {
-                packets.push(BufferedPacket {
-                    frame_id,
-                    packet_index,
-                    datagram,
-                    sent_at: Instant::now(),
-                });
-            }
-        }
+
+        slot.packet_count += 1;
+    }
+
+    /// Добавить отправленный пакет в буфер текущего кадра, сразу помечая его копию флагом RETRANSMIT
+    pub fn buffer_packet(&mut self, frame_id: u32, packet_index: u16, datagram: Vec<u8>) {
+        self.buffer_packet_slice(frame_id, packet_index, &datagram);
     }
 
     /// Найти пакеты по NACK-запросу.
@@ -98,17 +132,18 @@ impl NackBuffer {
     pub fn get_packets_for_nack(&self, frame_id: u32, missing_indices: &[u16]) -> Vec<Vec<u8>> {
         let mut result = Vec::with_capacity(missing_indices.len());
 
-        if let Some((_, _, packets)) = self
+        if let Some(slot) = self
             .frames
             .iter()
             .rev()
-            .find(|(fid, _, _)| *fid == frame_id)
+            .find(|slot| slot.frame_id == frame_id)
         {
+            let active = &slot.packets[..slot.packet_count];
             for &idx in missing_indices {
-                if let Some(pkt) = packets
+                if let Some(pkt) = active
                     .get(idx as usize)
                     .filter(|p| p.packet_index == idx)
-                    .or_else(|| packets.iter().find(|p| p.packet_index == idx))
+                    .or_else(|| active.iter().find(|p| p.packet_index == idx))
                 {
                     result.push(pkt.datagram.clone());
                 }
@@ -129,17 +164,18 @@ impl NackBuffer {
         F: FnMut(&[u8]),
     {
         let mut sent = 0usize;
-        if let Some((_, _, packets)) = self
+        if let Some(slot) = self
             .frames
             .iter()
             .rev()
-            .find(|(fid, _, _)| *fid == frame_id)
+            .find(|slot| slot.frame_id == frame_id)
         {
+            let active = &slot.packets[..slot.packet_count];
             for &idx in missing_indices {
-                if let Some(pkt) = packets
+                if let Some(pkt) = active
                     .get(idx as usize)
                     .filter(|p| p.packet_index == idx)
-                    .or_else(|| packets.iter().find(|p| p.packet_index == idx))
+                    .or_else(|| active.iter().find(|p| p.packet_index == idx))
                 {
                     f(&pkt.datagram);
                     sent += 1;
@@ -147,12 +183,6 @@ impl NackBuffer {
             }
         }
         sent
-    }
-
-    /// Удалить кадры старше указанного порога
-    pub fn cleanup_old(&mut self, max_age: Duration) {
-        self.frames
-            .retain(|(_, created_at, _)| created_at.elapsed() < max_age);
     }
 
     /// Количество кадров в буфере
@@ -230,5 +260,32 @@ mod tests {
         assert!(parsed.is_retransmit());
         assert!(parsed.is_last_packet());
         assert_eq!(payload, &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn test_nack_buffer_recycles_slot_capacity() {
+        let mut buffer = NackBuffer::with_capacity(2);
+
+        buffer.begin_frame(1);
+        for idx in 0..5u16 {
+            buffer.buffer_packet_slice(1, idx, &[idx as u8; 8]);
+        }
+
+        buffer.begin_frame(2);
+        buffer.buffer_packet_slice(2, 0, &[99u8; 8]);
+
+        // Вытесняем кадр 1 (с 5 пакетами) и записываем кадр 3 только с 2 пакетами
+        buffer.begin_frame(3);
+        buffer.buffer_packet_slice(3, 0, &[10u8; 8]);
+        buffer.buffer_packet_slice(3, 1, &[20u8; 8]);
+
+        assert!(buffer.get_packets_for_nack(1, &[0]).is_empty());
+        // Индексы 2..5 от старого кадра 1 не должны быть видны в кадре 3
+        let found = buffer.get_packets_for_nack(3, &[0, 1, 2, 3, 4]);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0], vec![10u8; 8]);
+        assert_eq!(found[1], vec![20u8; 8]);
+        // Слот сохранил выделенный вектор на 5 пакетов
+        assert_eq!(buffer.frames.back().unwrap().packets.len(), 5);
     }
 }

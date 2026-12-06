@@ -78,6 +78,9 @@ impl FramePacketizer {
     }
 
     /// Запись всех датаграмм кадра в переиспользуемый пул буферов (Zero-Allocation на горячем пути)
+    ///
+    /// Возвращает количество записанных датаграмм; лишние буферы в `out_packets` сохраняются
+    /// для повторного использования без переаллокации внутренней памяти.
     pub fn packetize_into_pool(
         session_id: u64,
         frame_id: u32,
@@ -86,7 +89,7 @@ impl FramePacketizer {
         frame_data: &[u8],
         max_payload_size: usize,
         out_packets: &mut Vec<Vec<u8>>,
-    ) {
+    ) -> usize {
         let mut count = 0usize;
         for (header, chunk) in Self::packetize(
             session_id,
@@ -107,7 +110,7 @@ impl FramePacketizer {
             buf.extend_from_slice(chunk);
             count += 1;
         }
-        out_packets.truncate(count);
+        count
     }
 
     /// Разбиение кадра на готовые к отправке датаграммы (для тестов или фолбэка)
@@ -168,5 +171,32 @@ mod tests {
             bytes_written,
             super::super::packet::DatagramHeader::SIZE + 1000
         );
+    }
+
+    #[test]
+    fn test_packetize_into_pool_reuses_capacity() {
+        let mut pool: Vec<Vec<u8>> = Vec::new();
+        let big_frame = vec![0xAB; 10 * 100];
+        let big_count =
+            FramePacketizer::packetize_into_pool(77, 1, 1000, true, &big_frame, 100, &mut pool);
+        assert_eq!(big_count, 10);
+        assert_eq!(pool.len(), 10);
+
+        let small_frame = vec![0xCD; 2 * 100];
+        let small_count =
+            FramePacketizer::packetize_into_pool(77, 2, 2000, false, &small_frame, 100, &mut pool);
+        assert_eq!(small_count, 2);
+        // Ёмкость пула сохраняется после перехода от большого кадра к маленькому
+        assert_eq!(pool.len(), 10);
+
+        for (idx, pkt) in pool[..small_count].iter().enumerate() {
+            let (hdr, payload) =
+                super::super::packet::DatagramHeader::parse(pkt).expect("valid datagram");
+            assert_eq!(hdr.get_frame_id(), 2);
+            assert_eq!(hdr.get_packet_index(), idx as u16);
+            assert_eq!(hdr.get_total_packets(), 2);
+            assert!(!hdr.is_keyframe());
+            assert_eq!(payload, &[0xCD; 100]);
+        }
     }
 }

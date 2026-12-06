@@ -62,6 +62,14 @@ impl CongestionController {
             bitrate_kbps.clamp(self.config.min_bitrate_kbps, self.config.max_bitrate_kbps);
     }
 
+    /// Ограничить верхний потолок битрейта (например, выбранным пользователем значением на клиенте)
+    pub fn set_bitrate_ceiling(&mut self, max_kbps: u32) {
+        self.config.max_bitrate_kbps = max_kbps.max(self.config.min_bitrate_kbps);
+        self.current_bitrate_kbps = self
+            .current_bitrate_kbps
+            .clamp(self.config.min_bitrate_kbps, self.config.max_bitrate_kbps);
+    }
+
     /// Обновление состояния контроллера при получении телеметрии от клиента
     pub fn update_feedback(&mut self, rtt_us: u32, packet_loss_rate: f32) -> u32 {
         let packet_loss_rate = if packet_loss_rate.is_finite() {
@@ -171,5 +179,24 @@ mod tests {
         let before = controller.current_bitrate_kbps();
         controller.update_feedback(25_000, 0.0);
         assert!(controller.current_bitrate_kbps() <= before);
+    }
+
+    #[test]
+    fn test_congestion_controller_respects_ceiling() {
+        let config = CongestionConfig {
+            min_bitrate_kbps: 8_000,
+            max_bitrate_kbps: 50_000,
+            initial_bitrate_kbps: 45_000,
+            bufferbloat_threshold_us: 15_000,
+        };
+
+        let mut controller = CongestionController::new(config);
+        controller.set_bitrate_ceiling(35_000);
+        assert_eq!(controller.current_bitrate_kbps(), 35_000);
+
+        for _ in 0..10 {
+            controller.update_feedback(2_000, 0.0);
+        }
+        assert_eq!(controller.current_bitrate_kbps(), 35_000);
     }
 }

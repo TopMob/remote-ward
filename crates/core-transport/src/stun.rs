@@ -7,8 +7,6 @@
 //! Использует публичные STUN-серверы Google и Cloudflare по умолчанию.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::time::Duration;
-use tokio::net::UdpSocket;
 
 /// Магическая кука STUN (RFC 5389)
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
@@ -30,12 +28,6 @@ pub const DEFAULT_STUN_SERVERS: &[&str] = &[
 
 #[derive(Debug, thiserror::Error)]
 pub enum StunError {
-    #[error("Ошибка ввода-вывода или DNS резолва STUN сервера: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("STUN сервер не вернул сетевых адресов по DNS")]
-    NoAddressesFound,
-    #[error("Таймаут ожидания ответа STUN сервера")]
-    Timeout(#[from] tokio::time::error::Elapsed),
     #[error("STUN ответ слишком короткий ({0} байт)")]
     ResponseTooShort(usize),
     #[error("Неверный тип сообщения или Magic Cookie в ответе STUN")]
@@ -44,14 +36,6 @@ pub enum StunError {
     TransactionIdMismatch,
     #[error("В ответе STUN не найден атрибут Mapped Address")]
     NoMappedAddress,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StunResult {
-    /// Внешний публичный адрес
-    pub public_addr: SocketAddr,
-    /// Время отклика STUN-сервера
-    pub rtt_ms: u32,
 }
 
 /// Формирует STUN Binding Request (20 байт) и возвращает пару `(запрос, transaction_id)`
@@ -148,61 +132,6 @@ pub fn parse_binding_response(
     }
 
     Err(StunError::NoMappedAddress)
-}
-
-/// Выполняет STUN Binding Request через существующий UDP-сокет
-pub async fn resolve_public_address(
-    socket: &UdpSocket,
-    stun_server: &str,
-    timeout: Duration,
-) -> Result<StunResult, StunError> {
-    let local_is_ipv4 = socket.local_addr().map(|a| a.is_ipv4()).unwrap_or(true);
-    let server_addr: SocketAddr = tokio::net::lookup_host(stun_server)
-        .await?
-        .find(|addr| addr.is_ipv4() == local_is_ipv4)
-        .ok_or(StunError::NoAddressesFound)?;
-
-    let (request, tx_id) = build_binding_request();
-
-    let t0 = std::time::Instant::now();
-    socket.send_to(&request, server_addr).await?;
-
-    // Ожидаем ответ STUN Binding Response (игнорируя посторонние UDP-пакеты на сокете)
-    let mut buf = [0u8; 512];
-    let public_addr = tokio::time::timeout(timeout, async {
-        loop {
-            let (len, _src) = socket.recv_from(&mut buf).await?;
-            if let Ok(addr) = parse_binding_response(&buf[..len], &tx_id) {
-                return Ok::<SocketAddr, StunError>(addr);
-            }
-        }
-    })
-    .await??;
-
-    let rtt_ms = t0.elapsed().as_millis() as u32;
-    Ok(StunResult {
-        public_addr,
-        rtt_ms,
-    })
-}
-
-/// Пытается определить внешний адрес, опрашивая список серверов по очереди
-pub async fn discover_public_endpoint(socket: &UdpSocket) -> Option<StunResult> {
-    for &server in DEFAULT_STUN_SERVERS {
-        if let Ok(res) = resolve_public_address(socket, server, Duration::from_millis(1500)).await {
-            tracing::info!(
-                "[WAN NAT] Внешний публичный адрес определен через {}: {} (RTT: {} мс)",
-                server,
-                res.public_addr,
-                res.rtt_ms
-            );
-            return Some(res);
-        }
-    }
-    tracing::info!(
-        "[WAN NAT] Публичный STUN-адрес не определен (активен режим локальной сети LAN)"
-    );
-    None
 }
 
 #[cfg(test)]

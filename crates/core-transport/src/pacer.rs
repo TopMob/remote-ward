@@ -8,7 +8,9 @@ pub struct PacketPacer {
 
 impl Default for PacketPacer {
     fn default() -> Self {
-        Self { pacing_factor: 0.6 }
+        Self {
+            pacing_factor: 0.25,
+        }
     }
 }
 

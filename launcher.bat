@@ -10,37 +10,37 @@ echo ===================================================
 echo           Remote-Ward Launcher
 echo ===================================================
 
-:: Locate release binary
 set "BIN_PATH="
+
+:: 1. Packaged release mode: prebuilt binary right next to this script
 if exist "client-app.exe" (
     set "BIN_PATH=client-app.exe"
-) else if exist "target\x86_64-pc-windows-msvc\release\client-app.exe" (
-    set "BIN_PATH=target\x86_64-pc-windows-msvc\release\client-app.exe"
-) else if exist "target\release\client-app.exe" (
-    set "BIN_PATH=target\release\client-app.exe"
-)
-
-:: If binary does not exist, build it on-demand
-if not defined BIN_PATH (
-    echo [Remote-Ward] Release binary not found. Building release target...
-    where cargo >nul 2>&1
-    if !ERRORLEVEL! neq 0 (
-        echo [Remote-Ward] ERROR: Neither prebuilt binary nor Rust/Cargo toolchain was found!
-        echo Please install Rust from https://rustup.rs/ or download prebuilt release binaries.
-        pause
-        exit /b 1
-    )
-    cargo build --release -p client-app
-    if !ERRORLEVEL! neq 0 (
-        echo [Remote-Ward] ERROR: Build failed.
-        pause
-        exit /b 1
+) else (
+    :: 2. Repository dev mode: ensure release binary is always up to date
+    if exist "Cargo.toml" (
+        where cargo >nul 2>&1
+        if !ERRORLEVEL! equ 0 (
+            echo [Remote-Ward] Checking/building release binary...
+            cargo build --release -p client-app
+            if !ERRORLEVEL! neq 0 (
+                echo [Remote-Ward] ERROR: Build failed.
+                pause
+                exit /b 1
+            )
+        )
     )
     if exist "target\x86_64-pc-windows-msvc\release\client-app.exe" (
         set "BIN_PATH=target\x86_64-pc-windows-msvc\release\client-app.exe"
     ) else if exist "target\release\client-app.exe" (
         set "BIN_PATH=target\release\client-app.exe"
     )
+)
+
+if not defined BIN_PATH (
+    echo [Remote-Ward] ERROR: Neither prebuilt binary nor Rust/Cargo toolchain was found!
+    echo Please install Rust from https://rustup.rs/ or download prebuilt release binaries.
+    pause
+    exit /b 1
 )
 
 echo [Remote-Ward] Starting Remote-Ward Client (%BIN_PATH%)...

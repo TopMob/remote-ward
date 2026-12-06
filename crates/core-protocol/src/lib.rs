@@ -126,29 +126,7 @@ mod tests {
     }
 
     #[test]
-    fn test_calibration_and_cursor_messages() {
-        let cal = ControlMessage::CalibrationReport {
-            session_id: 1,
-            min_rtt_us: 1500,
-            avg_rtt_us: 2500,
-            jitter_us: 400,
-            loss_rate: 0.0,
-            selected_bitrate_kbps: 30000,
-        };
-        let cal_pkt = cal.to_packet().expect("serialize cal");
-        let dec_cal = ControlMessage::from_packet(&cal_pkt).expect("deserialize cal");
-        match dec_cal {
-            ControlMessage::CalibrationReport {
-                min_rtt_us,
-                selected_bitrate_kbps,
-                ..
-            } => {
-                assert_eq!(min_rtt_us, 1500);
-                assert_eq!(selected_bitrate_kbps, 30000);
-            }
-            _ => panic!("Expected CalibrationReport"),
-        }
-
+    fn test_local_cursor_message() {
         let cursor = ControlMessage::SetLocalCursor {
             session_id: 1,
             enabled: true,

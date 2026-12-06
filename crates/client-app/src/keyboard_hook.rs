@@ -54,7 +54,6 @@ static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
 struct HookContext {
     target_hwnd: isize,
     is_active: Arc<AtomicBool>,
-    is_running: Arc<AtomicBool>,
     input_tx: mpsc::UnboundedSender<InputEvent>,
 }
 
@@ -135,7 +134,6 @@ unsafe extern "system" fn low_level_keyboard_proc(
                             if vk == VK_ESCAPE {
                                 if is_down {
                                     tracing::info!("[KEY_HOOK] Нажат Right Ctrl + Esc -> экстренное завершение клиента");
-                                    ctx.is_running.store(false, Ordering::Relaxed);
                                     let _ = PostMessageW(
                                         HWND(ctx.target_hwnd as *mut _),
                                         WM_CLOSE,
@@ -284,11 +282,7 @@ pub struct SystemKeyboardHook {
 
 impl SystemKeyboardHook {
     /// Установить низкоуровневый хук клавиатуры Windows в выделенном потоке
-    pub fn install(
-        target_hwnd: HWND,
-        is_running: Arc<AtomicBool>,
-        input_tx: mpsc::UnboundedSender<InputEvent>,
-    ) -> Self {
+    pub fn install(target_hwnd: HWND, input_tx: mpsc::UnboundedSender<InputEvent>) -> Self {
         let is_active = Arc::new(AtomicBool::new(true));
         let thread_id = Arc::new(AtomicU32::new(0));
 
@@ -307,7 +301,6 @@ impl SystemKeyboardHook {
                 *HOOK_CTX.write() = Some(HookContext {
                     target_hwnd: target_raw,
                     is_active: is_active_clone,
-                    is_running,
                     input_tx,
                 });
 

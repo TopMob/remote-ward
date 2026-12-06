@@ -209,16 +209,6 @@ pub enum ControlMessage {
         payload_size: u32,
     },
 
-    /// Отчет о калибровке сети
-    CalibrationReport {
-        session_id: u64,
-        min_rtt_us: u32,
-        avg_rtt_us: u32,
-        jitter_us: u32,
-        loss_rate: f32,
-        selected_bitrate_kbps: u32,
-    },
-
     /// Переключение активного монитора на хосте
     SwitchMonitor {
         session_id: u64,
@@ -293,7 +283,6 @@ impl ControlMessage {
             Self::Pong { session_id, .. } => Some(*session_id),
             Self::SpeedProbe { session_id, .. } => Some(*session_id),
             Self::SpeedProbeAck { session_id, .. } => Some(*session_id),
-            Self::CalibrationReport { session_id, .. } => Some(*session_id),
             Self::SwitchMonitor { session_id, .. } => Some(*session_id),
             Self::SwitchMonitorAck { session_id, .. } => Some(*session_id),
             Self::SetLocalCursor { session_id, .. } => Some(*session_id),

@@ -35,6 +35,7 @@ pub enum LauncherAction {
 pub struct HostLiveInfo {
     pub is_running: bool,
     pub client_addr: Option<SocketAddr>,
+    pub public_addr: Option<SocketAddr>,
     pub frames_streamed: u64,
 }
 
@@ -49,6 +50,7 @@ pub struct LauncherUI {
     pub show_overlay: bool,
     pub connecting_addr: Option<SocketAddr>,
     pub copied_ip_at: Option<Instant>,
+    pub copied_wan_at: Option<Instant>,
     pub cached_local_ip: String,
     pub cached_monitors: Vec<(usize, u32, u32)>,
     pub cached_codecs: Vec<core_protocol::VideoCodec>,
@@ -76,6 +78,7 @@ impl LauncherUI {
             show_overlay: false,
             connecting_addr: None,
             copied_ip_at: None,
+            copied_wan_at: None,
             cached_local_ip: get_local_ip_string(),
             cached_monitors,
             cached_codecs,
@@ -885,6 +888,41 @@ impl LauncherUI {
                     });
 
                     if is_running {
+                        if let Some(wan_addr) = self
+                            .host_server_info
+                            .as_ref()
+                            .and_then(|i| i.public_addr)
+                        {
+                            let wan_str = wan_addr.to_string();
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Внешний WAN IP (STUN):")
+                                        .size(13.0)
+                                        .color(Color32::from_rgb(148, 163, 184)),
+                                );
+                                ui.label(
+                                    RichText::new(&wan_str)
+                                        .size(14.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(192, 132, 252)),
+                                );
+
+                                let is_wan_copied = self
+                                    .copied_wan_at
+                                    .is_some_and(|t| t.elapsed().as_secs_f32() < 2.0);
+                                let wan_btn_text = if is_wan_copied {
+                                    "✓ Скопировано!"
+                                } else {
+                                    "📋 Скопировать WAN"
+                                };
+                                if ui.button(RichText::new(wan_btn_text).size(12.0)).clicked() {
+                                    ui.output_mut(|o| o.copied_text = wan_str.clone());
+                                    self.copied_wan_at = Some(Instant::now());
+                                }
+                            });
+                        }
+
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.label(

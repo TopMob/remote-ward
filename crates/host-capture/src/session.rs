@@ -64,6 +64,33 @@ impl ScreenCaptureSession {
         Ok(result)
     }
 
+    /// Получить виртуальные координаты рабочего стола (origin_x, origin_y, width, height) для монитора
+    pub fn monitor_region(monitor_index: usize) -> Option<(i32, i32, u32, u32)> {
+        // SAFETY: CreateDXGIFactory1 и EnumAdapters1/EnumOutputs/GetDesc безопасны при валидных COM-вызовах.
+        let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory1 =
+            unsafe { windows::Win32::Graphics::Dxgi::CreateDXGIFactory1().ok()? };
+        let mut adapter_idx = 0u32;
+        let mut global_idx = 0usize;
+
+        while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+            let mut out_idx = 0u32;
+            while let Ok(output) = unsafe { adapter.EnumOutputs(out_idx) } {
+                if let Ok(desc) = unsafe { output.GetDesc() } {
+                    if global_idx == monitor_index {
+                        let rc = desc.DesktopCoordinates;
+                        let w = (rc.right - rc.left).unsigned_abs();
+                        let h = (rc.bottom - rc.top).unsigned_abs();
+                        return Some((rc.left, rc.top, w, h));
+                    }
+                    global_idx += 1;
+                }
+                out_idx += 1;
+            }
+            adapter_idx += 1;
+        }
+        None
+    }
+
     /// Запуск захвата основного дисплея с автоматическим отказоустойчивым переходом на DXGI
     pub fn start<F>(callback: F) -> Result<Self, CaptureError>
     where

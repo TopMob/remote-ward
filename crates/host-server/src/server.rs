@@ -49,6 +49,7 @@ impl Default for HostConfig {
 pub struct ServerState {
     pub client_endpoint: Arc<RwLock<Option<SocketAddr>>>,
     pub client_control_endpoint: Arc<RwLock<Option<SocketAddr>>>,
+    pub public_endpoint: Arc<RwLock<Option<SocketAddr>>>,
     pub last_client_activity: Arc<parking_lot::Mutex<Instant>>,
     pub session_id: Arc<AtomicU64>,
     pub force_keyframe: Arc<AtomicBool>,
@@ -82,6 +83,7 @@ impl RemoteWardHost {
         let state = Arc::new(ServerState {
             client_endpoint: Arc::new(RwLock::new(None)),
             client_control_endpoint: Arc::new(RwLock::new(None)),
+            public_endpoint: Arc::new(RwLock::new(None)),
             last_client_activity: Arc::new(Mutex::new(Instant::now())),
             session_id: Arc::new(AtomicU64::new(0)),
             force_keyframe: Arc::new(AtomicBool::new(true)),
@@ -152,8 +154,10 @@ impl RemoteWardHost {
         // Определение публичного адреса хоста через STUN для удаленного подключения извне дома (WAN)
         {
             let stun_socket = Arc::clone(&control_socket);
+            let public_endpoint_state = Arc::clone(&self.state.public_endpoint);
             tokio::spawn(async move {
                 if let Some(res) = core_transport::discover_public_endpoint(&stun_socket).await {
+                    *public_endpoint_state.write() = Some(res.public_addr);
                     tracing::info!("============================================================");
                     tracing::info!(
                         "   ПУБЛИЧНЫЙ АДРЕС ХОСТА ДЛЯ ПОДКЛЮЧЕНИЯ ИЗ ИНТЕРНЕТА (WAN):  "
@@ -420,11 +424,15 @@ impl RemoteWardHost {
                                         // Форсируем первый I-кадр (IDR) для немедленного отображения
                                         state.force_keyframe.store(true, Ordering::SeqCst);
 
-                                        // Синхронизируем инжектор ввода с реальным разрешением экрана хоста
+                                        // Синхронизируем инжектор ввода с координатами и разрешением активного монитора хоста
                                         let real_w = state.display_width.load(Ordering::Relaxed);
                                         let real_h = state.display_height.load(Ordering::Relaxed);
                                         if real_w > 0 && real_h > 0 {
-                                            injector.update_dimensions(real_w, real_h);
+                                            let mon_idx =
+                                                state.target_monitor_index.load(Ordering::Relaxed);
+                                            sync_injector_region(
+                                                &injector, mon_idx, real_w, real_h,
+                                            );
                                         }
 
                                         // Авто-согласование стратегии трансляции (UltraLAN, StandardWiFi, WanRemote)
@@ -565,26 +573,6 @@ impl RemoteWardHost {
                                         tracing::info!(
                                             "[СЕТЬ] Клиент запросил изменение битрейта: {} -> {} кбит/с",
                                             old, clamped
-                                        );
-                                    }
-
-                                    ControlMessage::CalibrationReport {
-                                        min_rtt_us,
-                                        avg_rtt_us,
-                                        jitter_us,
-                                        loss_rate,
-                                        selected_bitrate_kbps,
-                                        ..
-                                    } if is_authorized_session => {
-                                        let clamped = selected_bitrate_kbps.clamp(4_000, 60_000);
-                                        state.target_bitrate_kbps.store(clamped, Ordering::SeqCst);
-                                        tracing::info!(
-                                            "[КАЛИБРОВКА] Отчет клиента: RTT мин/ср: {:.2}/{:.2} мс, Джиттер: {:.2} мс, Потери: {:.1}%. Установлен битрейт: {} кбит/с",
-                                            min_rtt_us as f32 / 1000.0,
-                                            avg_rtt_us as f32 / 1000.0,
-                                            jitter_us as f32 / 1000.0,
-                                            loss_rate * 100.0,
-                                            clamped
                                         );
                                     }
 
@@ -803,7 +791,8 @@ impl RemoteWardHost {
                     width,
                     height
                 );
-                injector_frame.update_dimensions(width, height);
+                let mon_idx = state_capture.target_monitor_index.load(Ordering::Relaxed);
+                sync_injector_region(&injector_frame, mon_idx, width, height);
                 let codec = *state_capture.selected_codec.read();
                 *last_codec_guard = codec;
                 match NvencEncoder::new_from_raw_device(
@@ -968,6 +957,12 @@ impl RemoteWardHost {
         self.state
             .display_height
             .store(capture_session.height, Ordering::Relaxed);
+        sync_injector_region(
+            &self.input_injector,
+            initial_monitor,
+            capture_session.width,
+            capture_session.height,
+        );
 
         tracing::info!(
             "Сессия захвата экрана запущена [{:?}, монитор #{}]: разрешение дисплея {}x{}",
@@ -1028,7 +1023,12 @@ impl RemoteWardHost {
                             Ok(new_session) => {
                                 supervisor_state.display_width.store(new_session.width, Ordering::Relaxed);
                                 supervisor_state.display_height.store(new_session.height, Ordering::Relaxed);
-                                supervisor_injector.update_dimensions(new_session.width, new_session.height);
+                                sync_injector_region(
+                                    &supervisor_injector,
+                                    target_monitor,
+                                    new_session.width,
+                                    new_session.height,
+                                );
                                 current_monitor = target_monitor;
                                 current_cursor = target_cursor;
                                 supervisor_state.force_keyframe.store(true, Ordering::SeqCst);
@@ -1096,6 +1096,19 @@ fn get_broadcast_targets(local_ip: &str) -> Vec<SocketAddr> {
         )));
     }
     targets
+}
+
+fn sync_injector_region(
+    injector: &WindowsInputInjector,
+    monitor_index: u32,
+    fallback_w: u32,
+    fallback_h: u32,
+) {
+    if let Some((ox, oy, w, h)) = ScreenCaptureSession::monitor_region(monitor_index as usize) {
+        injector.update_region(ox, oy, w, h);
+    } else {
+        injector.update_region(0, 0, fallback_w, fallback_h);
+    }
 }
 
 #[cfg(test)]

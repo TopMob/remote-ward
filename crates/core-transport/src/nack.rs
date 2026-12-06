@@ -65,8 +65,15 @@ impl NackBuffer {
             .push_back((frame_id, Instant::now(), Vec::with_capacity(32)));
     }
 
-    /// Добавить отправленный пакет в буфер текущего кадра
-    pub fn buffer_packet(&mut self, frame_id: u32, packet_index: u16, datagram: Vec<u8>) {
+    /// Добавить отправленный пакет в буфер текущего кадра, сразу помечая его копию флагом RETRANSMIT
+    pub fn buffer_packet(&mut self, frame_id: u32, packet_index: u16, mut datagram: Vec<u8>) {
+        if datagram.len() >= core_protocol::DatagramHeader::SIZE {
+            let hdr: &mut core_protocol::DatagramHeader =
+                bytemuck::from_bytes_mut(&mut datagram[..core_protocol::DatagramHeader::SIZE]);
+            if hdr.get_magic() == core_protocol::PROTOCOL_MAGIC {
+                hdr.flags |= core_protocol::flags::RETRANSMIT;
+            }
+        }
         // Находим запись для этого frame_id
         if let Some((_, _, packets)) = self
             .frames
@@ -194,5 +201,34 @@ mod tests {
         assert!(buffer.get_packets_for_nack(0, &[0]).is_empty());
         // Кадры 2, 3, 4 доступны
         assert!(!buffer.get_packets_for_nack(4, &[0]).is_empty());
+    }
+
+    #[test]
+    fn test_nack_buffer_marks_retransmit_flag() {
+        let mut buffer = NackBuffer::new();
+        buffer.begin_frame(7);
+
+        let header = core_protocol::DatagramHeader::new(
+            42,
+            core_protocol::ChannelId::Video,
+            core_protocol::flags::LAST_PACKET_IN_FRAME,
+            7,
+            0,
+            1,
+            1000,
+            4,
+        );
+        let mut pkt = Vec::with_capacity(core_protocol::DatagramHeader::SIZE + 4);
+        pkt.extend_from_slice(header.as_bytes());
+        pkt.extend_from_slice(&[1, 2, 3, 4]);
+
+        buffer.buffer_packet(7, 0, pkt);
+
+        let retransmits = buffer.get_packets_for_nack(7, &[0]);
+        assert_eq!(retransmits.len(), 1);
+        let (parsed, payload) = core_protocol::DatagramHeader::parse(&retransmits[0]).unwrap();
+        assert!(parsed.is_retransmit());
+        assert!(parsed.is_last_packet());
+        assert_eq!(payload, &[1, 2, 3, 4]);
     }
 }

@@ -12,8 +12,8 @@
    * ИИ-ассистент **обязан** прочитать и держать в контексте ключевые файлы проекта:
      * [`readme.md`](./readme.md) — подробная архитектура системы (Host / Client), целевые задержки (< 10–15 мс сквозной инпут-лаг), конвейеры захвата/кодирования/декодирования, горячие клавиши и дорожная карта.
      * [`Cargo.toml`](./Cargo.toml) — корневой манифест воркспейса, утверждённый список зависимостей и профили оптимизации компилятора (`lto = "thin"`, `panic = "abort"`).
-     * [`crates/core-protocol/`](./crates/core-protocol/) — бинарные структуры протокола (`DatagramHeader`, `FrameChunkHeader`, `InputPacket`, `InputEvent`, `ControlMessage`, MTU 1380, каналы и флаги).
-     * [`crates/core-transport/`](./crates/core-transport/) — сетевой транспорт (Reed-Solomon FEC, NACK, PacedSender, QoS DSCP 46, сокеты, STUN, ABR Congestion Controller).
+     * [`crates/core-protocol/`](./crates/core-protocol/) — бинарные структуры протокола (`DatagramHeader`, `FramePacketizer`, `InputPacket`, `InputEvent`, `ControlMessage`, MTU 1380, каналы и флаги).
+     * [`crates/core-transport/`](./crates/core-transport/) — сетевой транспорт (NACK, PacedSender, QoS DSCP 46, сокеты, STUN, ABR Congestion Controller).
      * [`remote_ward_config.json`](./remote_ward_config.json) — сохранённая конфигурация сессии (пресеты битрейта, FPS, кодек, IP-адреса).
      * [`AGENTS.md`](./AGENTS.md) — настоящие правила и ограничения.
 2. **Категорический запрет на догадки:**
@@ -25,11 +25,11 @@
 ## 1. Строгий технологический стек (STRICT STACK POLICY)
 
 1. Проект создаётся **исключительно** на утверждённом системном стеке:
-   * **Язык и редакция:** Rust 2021 Edition (компилятор MSVC, целевая платформа `x86_64-pc-windows-msvc`).
+   * **Язык и редакция:** Rust 1.87+ (2021 Edition, компилятор MSVC, целевая платформа `x86_64-pc-windows-msvc`).
    * **Целевая ОС:** Windows 10 / 11 (64-bit).
    * **Графика и захват экрана (Screen Capture):**
      * **Windows Graphics Capture (WGC)** через `windows-capture` / WinRT COM — Zero-Copy D3D11 текстуры напрямую с физического GPU без блокировки локального экрана хоста.
-     * **DXGI Desktop Duplication** (`win_desktop_duplication`) в качестве резервного механизма захвата.
+     * **DXGI Desktop Duplication** (прямой Win32 DXGI API) в качестве резервного механизма захвата.
    * **Аппаратное кодирование (Video Encode):**
      * **NVIDIA NVENC** (`moq-nvenc` / прямой NVENC C-API) — CBR Ultra-Low Latency, Preset P1/P2 (минимальный инпут-лаг), Zero-Copy импорт D3D11 текстур без промежуточного копирования через CPU RAM.
    * **Аппаратное декодирование (Video Decode):**
@@ -45,13 +45,12 @@
      * **Raw Input / Relative Mouse** для плавного обзора камеры на 360° в 3D-редакторах (Blender, Unreal Engine) и играх.
    * **Сетевой транспорт (UDP Ultra-Low Latency):**
      * Кастомный UDP сокет (`socket2`) с non-blocking I/O и оптимизацией буферов (`SO_RCVBUF`, `SO_SNDBUF` по 4–8 МБ).
-     * **Reed-Solomon Erasure Coding** (`reed-solomon-erasure` с SIMD) для упреждающего восстановления потерянных UDP-пакетов без ожидания сервера.
      * **Селективный NACK Retransmit** (быстрый дозапрос утерянных фрагментов с отсечкой по RTT).
-     * **Микросекундный пейсер (PacedSender):** высокоточный мультимедийный таймер Windows (`timeSetEvent`) для сглаживания микро-всплесков трафика (micro-bursts) и предотвращения bufferbloat.
+     * **Микросекундный пейсер (PacedSender):** высокоточный мультимедийный таймер Windows (`timeBeginPeriod(1)` через `ScopedTimerPeriod`) для сглаживания микро-всплесков трафика (micro-bursts) и предотвращения bufferbloat.
      * **Wi-Fi QoS:** маркировка пакетов DSCP 46 (Expedited Forwarding / приоритет очередей WMM Video/Voice).
      * **NAT Traversal & Discovery:** клиент STUN (RFC 5389, Google/Cloudflare) и UDP LAN Discovery (239.255.0.1 / Broadcast).
    * **Асинхронность и многопоточность:**
-     * Tokio 1.43 (`full`), Rayon 1.10 (параллельные вычисления), `parking_lot` (быстрые мьютексы/rwlock'и), `crossbeam-channel` (высокопроизводительные lockless очереди).
+     * Tokio 1.43 (`full`), `parking_lot` (быстрые мьютексы/rwlock'и), `crossbeam-channel` (высокопроизводительные lockless очереди).
    * **Клиентский GUI:**
      * `winit` v0.30 + `egui` v0.30 (`egui-winit`) — ультралегковесный, отзывчивый GUI-интерфейс лаунчера и настроек без раздувания бинарника.
    * **Сериализация и структуры:**
@@ -92,7 +91,7 @@
    * Корректная модель COM-апартаментов: системные потоки, работающие с COM/WinRT, обязаны корректно инициализировать апартаменты (`CoInitializeEx` с `COINIT_MULTITHREADED`).
 4. **Отказоустойчивость конвейера (Pipeline Resilience):**
    * Переключение мониторов (<kbd>F8</kbd>) и изменение разрешения хоста не должны приводить к падению: MFT декодер и D3D11 SwapChain должны корректно переинициализироваться на лету (Zero-Crash recovery).
-   * Все глобальные системные ресурсы (хук клавиатуры `WH_KEYBOARD_LL`, D3D11 ресурсы, сокеты, дескрипторы мультимедийного таймера) обязаны гарантированно освобождаться в `Drop` (`UnhookWindowsHookEx`, `timeKillEvent`).
+   * Все глобальные системные ресурсы (хук клавиатуры `WH_KEYBOARD_LL`, D3D11 ресурсы, сокеты, дескрипторы мультимедийного таймера) обязаны гарантированно освобождаться в `Drop` (`UnhookWindowsHookEx`, `timeEndPeriod`).
 
 ---
 
@@ -148,7 +147,7 @@
      ```cmd
      cargo test --workspace
      ```
-     > Все 35+ юнит- и интеграционных тестов обязаны проходить успешно.
+     > Все 40+ юнит- и интеграционных тестов обязаны проходить успешно.
    * Проверить форматирование кода:
      ```cmd
      cargo fmt --check

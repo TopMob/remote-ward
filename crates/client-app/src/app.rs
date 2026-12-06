@@ -344,12 +344,8 @@ impl ApplicationHandler for RemoteWardClientApp {
 
                             // Dummy input_tx для хука в режиме лаунчера
                             let (dummy_tx, _) = mpsc::unbounded_channel();
-                            let is_running_dummy = Arc::new(AtomicBool::new(true));
-                            let hook = crate::keyboard_hook::SystemKeyboardHook::install(
-                                hwnd,
-                                is_running_dummy,
-                                dummy_tx,
-                            );
+                            let hook =
+                                crate::keyboard_hook::SystemKeyboardHook::install(hwnd, dummy_tx);
                             hook.set_active(false);
                             self.keyboard_hook = Some(hook);
 
@@ -910,10 +906,12 @@ impl ApplicationHandler for RemoteWardClientApp {
                 let state = h.host.state();
                 let is_running = state.is_running.load(Ordering::Relaxed);
                 let client = *state.client_endpoint.read();
+                let public_addr = *state.public_endpoint.read();
                 let frames = state.frame_counter.load(Ordering::Relaxed);
                 self.launcher_ui.host_server_info = Some(crate::launcher::HostLiveInfo {
                     is_running,
                     client_addr: client,
+                    public_addr,
                     frames_streamed: frames,
                 });
             } else {

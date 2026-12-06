@@ -8,7 +8,7 @@
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x86__64)-0078D6.svg)](https://microsoft.com/windows)
 [![Rust](https://img.shields.io/badge/Rust-1.87%2B%20(2021%20Edition)-orange.svg)](https://www.rust-lang.org)
-[![Tests](https://img.shields.io/badge/Tests-42%20Passed%20(100%25)-brightgreen.svg)]()
+[![Tests](https://img.shields.io/badge/Tests-43%20Passed%20(100%25)-brightgreen.svg)]()
 
 </div>
 
@@ -42,7 +42,7 @@
 ### 4. Микросекундный UDP-транспорт (Network Transport)
 * Кастомный non-blocking UDP сокет (`socket2`) с оптимизированными буферами приема/передачи (4–8 МБ).
 * **Селективный NACK Retransmit**: быстрый дозапрос утерянных пакетов с динамической отсечкой по RTT.
-* **PacedSender**: сглаживание микро-всплесков сетевого трафика (micro-bursts) через высокоточный мультимедийный таймер Windows (`timeSetEvent`).
+* **PacedSender**: сглаживание микро-всплесков сетевого трафика (micro-bursts) через высокоточный мультимедийный таймер Windows (`timeBeginPeriod(1)` / `ScopedTimerPeriod`).
 * **QoS DSCP 46 (Expedited Forwarding)**: приоритет трафика в очередях современных Wi-Fi роутеров (WMM Video/Voice).
 * **NAT Traversal & Discovery**: встроенный клиент STUN (RFC 5389) и автоматическое обнаружение хостов в локальной сети (LAN Discovery через UDP Broadcast).
 
@@ -87,7 +87,7 @@
 ```text
 crates/
 ├── core-protocol/   # Бинарные заголовки пакетов, POD-структуры, сериализация команд и событий ввода
-├── core-transport/  # UDP-сокеты, пейсер timeSetEvent, NACK, STUN, ABR
+├── core-transport/  # UDP-сокеты, пейсер timeBeginPeriod(1), NACK, STUN, ABR
 ├── host-capture/    # Zero-Copy захват экрана (WGC WinRT COM и DXGI Desktop Duplication)
 ├── host-encode/     # Аппаратное кодирование видеопотока через NVIDIA NVENC (H.264 / HEVC)
 ├── host-input/      # Инжекция аппаратных скан-кодов Win32 SendInput и защита от залипаний
@@ -121,7 +121,7 @@ cd remote-ward
 ```
 
 ### 2. Запуск набора тестов
-Воркспейс содержит 42 автоматических теста (протокол, сетевой стресс-тест, инжекция ввода, сквозной e2e loopback):
+Воркспейс содержит 43 автоматических теста (протокол, сетевой стресс-тест, инжекция ввода, сквозной e2e loopback):
 ```cmd
 cargo test --workspace
 ```

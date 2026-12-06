@@ -33,9 +33,6 @@ bytemuck = { version = "1.21", features = ["derive"] }
 # Сеть и криптография
 socket2 = "0.5"
 
-# FEC — кодирование с исправлением ошибок (Reed-Solomon для UDP видео)
-reed-solomon-erasure = { version = "6.0", features = ["simd-accel"] }
-
 # Windows API
 windows = "0.58"
 

@@ -15,10 +15,6 @@ fn default_cas() -> f32 {
     0.55
 }
 
-fn default_fec_profile() -> String {
-    "Wi-Fi (10:2)".to_string()
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AppConfig {
     pub last_host_ip: String,
@@ -28,10 +24,6 @@ pub struct AppConfig {
     pub bitrate_mbps: u32,
     pub preferred_codec: VideoCodec,
     pub is_host_mode: bool,
-    #[serde(default = "default_true")]
-    pub fec_enabled: bool,
-    #[serde(default = "default_fec_profile")]
-    pub fec_profile: String,
     #[serde(default = "default_cas")]
     pub cas_sharpening: f32,
     #[serde(default = "default_true")]
@@ -52,8 +44,6 @@ impl Default for AppConfig {
             bitrate_mbps: 45,
             preferred_codec: VideoCodec::H264,
             is_host_mode: false,
-            fec_enabled: true,
-            fec_profile: default_fec_profile(),
             cas_sharpening: default_cas(),
             fastsync_tearing: true,
             selected_monitor: 0,

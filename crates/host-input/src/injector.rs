@@ -290,12 +290,6 @@ impl WindowsInputInjector {
                 };
                 self.send(&[input])
             }
-
-            InputEvent::Gamepad(_gamepad) => {
-                // Геймпад обрабатывается через виртуальный XInput контроллер (ViGEmBus) при наличии драйвера.
-                // В базовой поставке игнорируем без ошибки.
-                Ok(())
-            }
         }
     }
 

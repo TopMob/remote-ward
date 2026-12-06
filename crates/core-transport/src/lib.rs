@@ -1,5 +1,4 @@
 pub mod congestion;
-pub mod fec;
 pub mod nack;
 pub mod pacer;
 pub mod reassembler;
@@ -9,8 +8,7 @@ pub mod stun;
 pub mod timer;
 
 pub use congestion::{CongestionConfig, CongestionController};
-pub use fec::{FecConfig, FecDecoder, FecEncoder};
-pub use nack::{NackBuffer, NackTracker};
+pub use nack::NackBuffer;
 pub use pacer::PacketPacer;
 pub use reassembler::{is_newer_frame, FrameReassembler, ReassembledFrame};
 pub use sender::PacedSender;

@@ -20,12 +20,6 @@ mod tests {
         let bytes = event.to_bytes().expect("serialize");
         let decoded = InputEvent::from_bytes(&bytes).expect("deserialize");
         assert_eq!(event, decoded);
-
-        // Проверка сериализации в срез памяти без аллокаций (Zero-Allocation)
-        let mut buf = [0u8; 64];
-        let len = event.write_to_slice(&mut buf).expect("write_to_slice");
-        let decoded_from_slice = InputEvent::from_packet(&buf[..len]).expect("deserialize slice");
-        assert_eq!(event, decoded_from_slice);
     }
 
     #[test]
@@ -117,9 +111,6 @@ mod tests {
             height: 1080,
             target_fps: 120,
             nack_enabled: true,
-            fec_enabled: true,
-            fec_data_shards: 10,
-            fec_parity_shards: 1,
         });
 
         let pkt = server_hello.to_packet().expect("serialize");

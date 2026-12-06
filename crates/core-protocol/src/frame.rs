@@ -5,28 +5,6 @@ use serde::{Deserialize, Serialize};
 pub enum VideoCodec {
     H264 = 1,
     HEVC = 2,
-    AV1 = 3,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum PixelFormat {
-    NV12 = 1,
-    BGRA8 = 2,
-    RGBA8 = 3,
-    P010 = 4, // 10-bit HDR
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FrameMetadata {
-    pub frame_id: u32,
-    pub timestamp_us: u64,
-    pub width: u32,
-    pub height: u32,
-    pub codec: VideoCodec,
-    pub is_keyframe: bool,
-    pub capture_latency_us: u32,
-    pub encode_latency_us: u32,
 }
 
 /// Фрагментатор видеокадра на датаграммы подходящего размера под MTU

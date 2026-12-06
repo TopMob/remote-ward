@@ -173,7 +173,6 @@ impl NvencEncoder {
         let encode_guid = match codec {
             VideoCodec::H264 => NV_ENC_CODEC_H264_GUID,
             VideoCodec::HEVC => NV_ENC_CODEC_HEVC_GUID,
-            VideoCodec::AV1 => NV_ENC_CODEC_AV1_GUID,
         };
 
         // 3. Многоуровневое согласование пресета кодирования (P1 -> P2 -> P4 -> Legacy Default)
@@ -373,7 +372,6 @@ impl NvencEncoder {
                     NV_ENC_VUI_MATRIX_COEFFS::NV_ENC_VUI_MATRIX_COEFFS_BT709;
                 hevc.hevcVUIParameters.videoFullRangeFlag = 0; // Limited range
             }
-            _ => {}
         }
 
         // 4. Инициализация параметров энкодера

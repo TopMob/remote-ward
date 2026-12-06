@@ -33,7 +33,6 @@ pub enum PacketError {
 pub enum ChannelId {
     Video = 0,
     AudioHostToClient = 1,
-    AudioClientToHost = 2,
     Input = 3,
 }
 
@@ -44,7 +43,6 @@ impl TryFrom<u8> for ChannelId {
         match val {
             0 => Ok(Self::Video),
             1 => Ok(Self::AudioHostToClient),
-            2 => Ok(Self::AudioClientToHost),
             3 => Ok(Self::Input),
             unknown => Err(PacketError::UnknownChannel(unknown)),
         }
@@ -54,8 +52,6 @@ impl TryFrom<u8> for ChannelId {
 pub mod flags {
     pub const KEYFRAME: u8 = 1 << 0;
     pub const LAST_PACKET_IN_FRAME: u8 = 1 << 1;
-    /// Пакет является FEC-восстановительным (parity shard)
-    pub const FEC_PARITY: u8 = 1 << 2;
     pub const HOLE_PUNCH: u8 = 1 << 3;
     /// Пакет является повторной передачей по NACK-запросу
     pub const RETRANSMIT: u8 = 1 << 4;
@@ -74,21 +70,17 @@ pub struct DatagramHeader {
     pub version: u8,
     /// Канал данных (ChannelId)
     pub channel: u8,
-    /// Флаги (KEYFRAME, LAST_PACKET_IN_FRAME, FEC_PARITY, HOLE_PUNCH, RETRANSMIT)
+    /// Флаги (KEYFRAME, LAST_PACKET_IN_FRAME, HOLE_PUNCH, RETRANSMIT)
     pub flags: u8,
-    /// Индекс FEC-группы (для группировки данных + parity шардов)
-    pub fec_shard_index: u8,
-    /// Общее количество шардов в FEC-группе (data + parity)
-    pub fec_total_shards: u8,
-    /// Выравнивание
-    pub reserved: u8,
+    /// Зарезервировано для выравнивания
+    pub reserved: [u8; 3],
     /// Идентификатор активной сессии (Session ID, Big-Endian)
     pub session_id: [u8; 8],
     /// Порядковый номер кадра (Big-Endian)
     pub frame_id: [u8; 4],
     /// Индекс фрагмента в текущем кадре (0..total_packets-1)
     pub packet_index: [u8; 2],
-    /// Общее количество фрагментов в данном кадре (data shards only)
+    /// Общее количество фрагментов в данном кадре
     pub total_packets: [u8; 2],
     /// Монотонная метка времени хоста в микросекундах (Big-Endian)
     pub timestamp_us: [u8; 8],
@@ -117,9 +109,7 @@ impl DatagramHeader {
             version: PROTOCOL_VERSION,
             channel: channel as u8,
             flags,
-            fec_shard_index: 0,
-            fec_total_shards: 0,
-            reserved: 0,
+            reserved: [0; 3],
             session_id: session_id.to_be_bytes(),
             frame_id: frame_id.to_be_bytes(),
             packet_index: packet_index.to_be_bytes(),
@@ -190,10 +180,6 @@ impl DatagramHeader {
 
     pub fn is_hole_punch(&self) -> bool {
         (self.flags & flags::HOLE_PUNCH) != 0
-    }
-
-    pub fn is_fec_parity(&self) -> bool {
-        (self.flags & flags::FEC_PARITY) != 0
     }
 
     pub fn is_retransmit(&self) -> bool {

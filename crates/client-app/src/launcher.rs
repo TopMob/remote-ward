@@ -2,7 +2,7 @@
 //!
 //! Современный интерфейс лаунчера в стиле Parsec / Moonlight на базе egui:
 //! - Левая навигационная панель (Подключение, Хост-сервер, Настройки, Диагностика)
-//! - Управление качеством стрима до старта (FEC, резкость CAS, FastSync/VSync, монитор)
+//! - Управление качеством стрима до старта (резкость CAS, FastSync/VSync, монитор, звук)
 //! - Встроенный просмотрщик логов и диагностики вместо консольного окна CMD
 //! - Внутриигровой HUD оверлей (Ctrl+Shift+O)
 
@@ -198,7 +198,7 @@ impl LauncherUI {
                 let nav_items = [
                     (LauncherTab::Connect, "Подключение", "Поиск ПК и вход"),
                     (LauncherTab::Host, "Хост-сервер", "Раздача экрана"),
-                    (LauncherTab::Settings, "Настройки", "FEC, CAS, кодек, FPS"),
+                    (LauncherTab::Settings, "Настройки", "CAS, кодек, FPS, звук"),
                     (LauncherTab::Diagnostics, "Диагностика", "Железо и логи"),
                 ];
 
@@ -264,7 +264,6 @@ impl LauncherUI {
                             match config.preferred_codec {
                                 core_protocol::VideoCodec::H264 => "H.264",
                                 core_protocol::VideoCodec::HEVC => "HEVC",
-                                core_protocol::VideoCodec::AV1 => "AV1",
                             },
                             config.bitrate_mbps,
                             config.target_fps
@@ -545,11 +544,6 @@ impl LauncherUI {
                             } else {
                                 "VSync"
                             };
-                            let fec_label = if config.fec_enabled {
-                                config.fec_profile.as_str()
-                            } else {
-                                "FEC OFF"
-                            };
                             let cas_pct = (config.cas_sharpening * 100.0).round() as u32;
                             let audio_label = if config.audio_enabled { "Звук ON" } else { "Звук OFF" };
 
@@ -564,8 +558,8 @@ impl LauncherUI {
                             ui.add_space(2.0);
                             ui.label(
                                 RichText::new(format!(
-                                    "{} • CAS {}% • {} • {}",
-                                    fastsync_label, cas_pct, fec_label, audio_label
+                                    "{} • CAS {}% • {}",
+                                    fastsync_label, cas_pct, audio_label
                                 ))
                                 .size(11.0)
                                 .color(Color32::from_rgb(148, 163, 184)),
@@ -1193,42 +1187,6 @@ impl LauncherUI {
 
                             ui.add_space(8.0);
                             ui.separator();
-                            ui.add_space(8.0);
-
-                            if ui
-                                .checkbox(
-                                    &mut config.fec_enabled,
-                                    "Reed-Solomon FEC (защита от потерь UDP)",
-                                )
-                                .changed()
-                            {
-                                config.save();
-                            }
-
-                            if config.fec_enabled {
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.label("Профиль FEC:");
-                                    let prev = config.fec_profile.clone();
-                                    egui::ComboBox::from_id_salt("settings_fec_profile")
-                                        .selected_text(&config.fec_profile)
-                                        .show_ui(ui, |ui| {
-                                            for prof in
-                                                ["LAN (10:1)", "Wi-Fi (10:2)", "Lossy (8:2)"]
-                                            {
-                                                ui.selectable_value(
-                                                    &mut config.fec_profile,
-                                                    prof.to_string(),
-                                                    prof,
-                                                );
-                                            }
-                                        });
-                                    if config.fec_profile != prev {
-                                        config.save();
-                                    }
-                                });
-                            }
-
                             ui.add_space(8.0);
 
                             if ui

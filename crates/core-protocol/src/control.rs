@@ -48,10 +48,10 @@ impl From<String> for KeyframeReason {
 pub enum StreamingStrategy {
     /// Локальная сеть Ethernet / сверхбыстрый Wi-Fi 5-6GHz (RTT < 3 мс, 90-120 FPS, битрейт до 45 Мбит/с, FastSync)
     UltraLan,
-    /// Стандартный домашний Wi-Fi (RTT 3-15 мс, 60 FPS, WMM QoS, сбалансированный FEC и NACK)
+    /// Стандартный домашний Wi-Fi (RTT 3-15 мс, 60 FPS, WMM QoS, сбалансированный NACK)
     #[default]
     StandardWifi,
-    /// Удаленное подключение через интернет / WAN (RTT > 15 мс, усиленный FEC 10:3, консервативный битрейт)
+    /// Удаленное подключение через интернет / WAN (RTT > 15 мс, консервативный битрейт)
     WanRemote,
 }
 
@@ -78,8 +78,6 @@ pub struct ClientHello {
     pub video_port: u16,
     /// Клиент поддерживает NACK (Selective Retransmit)
     pub supports_nack: bool,
-    /// Клиент поддерживает FEC (Forward Error Correction)
-    pub supports_fec: bool,
 }
 
 impl Default for ClientHello {
@@ -99,7 +97,6 @@ impl Default for ClientHello {
             dpi_scale: 1.0,
             video_port: 48000,
             supports_nack: true,
-            supports_fec: true,
         }
     }
 }
@@ -118,12 +115,6 @@ pub struct ServerHello {
     pub target_fps: u32,
     /// Сервер включил NACK
     pub nack_enabled: bool,
-    /// Сервер включил FEC
-    pub fec_enabled: bool,
-    /// Количество data-шардов в FEC-группе
-    pub fec_data_shards: u8,
-    /// Количество parity-шардов в FEC-группе
-    pub fec_parity_shards: u8,
 }
 
 impl Default for ServerHello {
@@ -139,9 +130,6 @@ impl Default for ServerHello {
             height: 1080,
             target_fps: 60,
             nack_enabled: true,
-            fec_enabled: true,
-            fec_data_shards: 10,
-            fec_parity_shards: 2,
         }
     }
 }
@@ -183,8 +171,6 @@ pub enum ControlMessage {
         decode_latency_us: u32,
         render_latency_us: u32,
         packet_loss_rate: f32,
-        /// Количество успешных FEC-восстановлений с момента последнего отчёта
-        fec_recovered_count: u32,
         /// Количество NACK-запросов с момента последнего отчёта
         nack_sent_count: u32,
     },

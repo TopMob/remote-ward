@@ -63,7 +63,6 @@ impl MftVideoDecoder {
         let clsid = match codec {
             VideoCodec::H264 => CLSID_CMSH264DECODER_MFT,
             VideoCodec::HEVC => CLSID_MSH265DECODER_MFT,
-            VideoCodec::AV1 => return false,
         };
 
         std::thread::spawn(move || unsafe {
@@ -114,7 +113,6 @@ impl MftVideoDecoder {
         let clsid = match codec {
             VideoCodec::H264 => CLSID_CMSH264DECODER_MFT,
             VideoCodec::HEVC => CLSID_MSH265DECODER_MFT,
-            VideoCodec::AV1 => return Err(DecodeError::UnsupportedCodec(codec)),
         };
 
         let decoder: IMFTransform =
@@ -140,7 +138,6 @@ impl MftVideoDecoder {
         let input_subtype = match codec {
             VideoCodec::H264 => MFVideoFormat_H264,
             VideoCodec::HEVC => MFVideoFormat_HEVC,
-            VideoCodec::AV1 => unreachable!(),
         };
 
         let input_type: IMFMediaType = unsafe { MFCreateMediaType()? };

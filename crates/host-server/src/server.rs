@@ -6,8 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
 use core_protocol::{
-    ControlMessage, FramePacketizer, InputEvent, InputPacket, ServerHello, VideoCodec,
-    PROTOCOL_VERSION,
+    ControlMessage, FramePacketizer, InputPacket, ServerHello, VideoCodec, PROTOCOL_VERSION,
 };
 use core_transport::{CongestionConfig, CongestionController, PacedSender};
 use host_capture::ScreenCaptureSession;
@@ -329,10 +328,6 @@ impl RemoteWardHost {
                                                 tracing::trace!("Ошибка инжекции ввода: {:?}", e);
                                             }
                                         }
-                                    } else if let Ok(input_event) = InputEvent::from_packet(data) {
-                                        if let Err(e) = injector.inject(&input_event) {
-                                            tracing::trace!("Ошибка инжекции ввода: {:?}", e);
-                                        }
                                     }
                                 }
                                 continue;
@@ -459,17 +454,9 @@ impl RemoteWardHost {
                                             core_protocol::StreamingStrategy::WanRemote
                                         };
 
-                                        let (fec_data, fec_parity) = match strategy {
-                                            core_protocol::StreamingStrategy::UltraLan => (10, 1),
-                                            core_protocol::StreamingStrategy::StandardWifi => {
-                                                (10, 2)
-                                            }
-                                            core_protocol::StreamingStrategy::WanRemote => (10, 3),
-                                        };
-
                                         tracing::info!(
-                                            "[АВТО-СТРАТЕГИЯ] Согласована стратегия: {:?} [FPS: {}, FastSync: {}, Кодек: {:?}, FEC: {}:{}]",
-                                            strategy, negotiated_fps, hello.supports_tearing, selected, fec_data, fec_parity
+                                            "[АВТО-СТРАТЕГИЯ] Согласована стратегия: {:?} [FPS: {}, FastSync: {}, Кодек: {:?}]",
+                                            strategy, negotiated_fps, hello.supports_tearing, selected
                                         );
 
                                         state.target_fps.store(negotiated_fps, Ordering::Relaxed);
@@ -494,9 +481,6 @@ impl RemoteWardHost {
                                             },
                                             target_fps: negotiated_fps,
                                             nack_enabled: hello.supports_nack,
-                                            fec_enabled: hello.supports_fec,
-                                            fec_data_shards: fec_data,
-                                            fec_parity_shards: fec_parity,
                                         });
 
                                         if let Ok(resp_bytes) = response.to_packet() {

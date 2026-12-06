@@ -97,8 +97,6 @@ async fn spawn_test_host(
                             {
                                 let _ = state_ctrl.input_injector.inject(&input_pkt.event);
                             }
-                        } else if let Ok(input_event) = InputEvent::from_packet(data) {
-                            let _ = state_ctrl.input_injector.inject(&input_event);
                         }
                         continue;
                     }
@@ -137,9 +135,6 @@ async fn spawn_test_host(
                                     height: 1440,
                                     target_fps: 120,
                                     nack_enabled: true,
-                                    fec_enabled: true,
-                                    fec_data_shards: 10,
-                                    fec_parity_shards: 1,
                                 });
 
                                 if let Ok(bytes) = resp.to_packet() {
@@ -284,7 +279,6 @@ async fn test_dual_instance_handshake_and_ping_pong_rtt() {
         dpi_scale: 1.0,
         video_port: client_vid_port,
         supports_nack: true,
-        supports_fec: true,
     });
 
     let hello_pkt = hello.to_packet().unwrap();
@@ -318,15 +312,9 @@ async fn test_dual_instance_handshake_and_ping_pong_rtt() {
         "    Target Resolution: {}x{} @ {} FPS",
         server_hello.width, server_hello.height, server_hello.target_fps
     );
-    println!(
-        "    FEC Parameters: {}:{} (data:parity)",
-        server_hello.fec_data_shards, server_hello.fec_parity_shards
-    );
 
     assert_eq!(server_hello.target_fps, 120);
     assert_eq!(server_hello.strategy, StreamingStrategy::UltraLan);
-    assert_eq!(server_hello.fec_data_shards, 10);
-    assert_eq!(server_hello.fec_parity_shards, 1);
 
     // 2. Measure 50 Ping/Pong Round-Trips over loopback UDP
     let ping_count = 50;
@@ -425,7 +413,6 @@ async fn test_dual_instance_paced_streaming_and_nack_over_udp() {
         dpi_scale: 1.0,
         video_port: client_vid_addr.port(),
         supports_nack: true,
-        supports_fec: true,
     });
     client_ctrl
         .send_to(&hello.to_packet().unwrap(), host_ctrl_addr)
@@ -613,7 +600,6 @@ async fn test_dual_instance_input_injection_and_watchdog_timeout() {
         dpi_scale: 1.0,
         video_port: 0,
         supports_nack: true,
-        supports_fec: true,
     });
     client_ctrl
         .send_to(&hello.to_packet().unwrap(), host_ctrl_addr)
@@ -855,7 +841,6 @@ async fn test_dual_instance_artificial_network_stress_simulation() {
         dpi_scale: 1.0,
         video_port: 0,
         supports_nack: true,
-        supports_fec: true,
     });
 
     let t0 = Instant::now();
@@ -937,7 +922,6 @@ async fn test_dual_instance_artificial_network_stress_simulation() {
         decode_latency_us: 1_200,
         render_latency_us: 800,
         packet_loss_rate: 0.0,
-        fec_recovered_count: 0,
         nack_sent_count: 0,
     };
     client_sock
@@ -964,7 +948,6 @@ async fn test_dual_instance_artificial_network_stress_simulation() {
         decode_latency_us: 1_200,
         render_latency_us: 800,
         packet_loss_rate: 0.04, // 4% loss
-        fec_recovered_count: 12,
         nack_sent_count: 8,
     };
     client_sock

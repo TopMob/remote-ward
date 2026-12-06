@@ -1061,7 +1061,6 @@ async fn spawn_streaming_pipeline(
         dpi_scale: 1.0,
         video_port: local_video_port,
         supports_nack: true,
-        supports_fec: config.fec_enabled,
     });
     let hello_bytes = hello.to_packet().map_err(|e| format!("{:?}", e))?;
 
@@ -1142,11 +1141,7 @@ async fn spawn_streaming_pipeline(
     let current_monitor_shared = Arc::new(AtomicU32::new(0));
     let current_monitor_shared_ctrl = Arc::clone(&current_monitor_shared);
 
-    // 5. Сетевая калибровка и применение выбранного битрейта
-    let _calibration =
-        crate::calibration::run_network_calibration(&control_socket, host_ctrl_addr, session_id)
-            .await;
-
+    // 5. Применяем выбранный битрейт и целевой FPS
     let settings_msg = ControlMessage::ChangeStreamSettings {
         session_id,
         target_bitrate_kbps: target_bitrate,
@@ -1374,7 +1369,7 @@ async fn spawn_streaming_pipeline(
         })
         .map_err(|e| format!("Не удалось запустить поток декодера: {:?}", e))?;
 
-    // 10. Поток сборки видеопакетов (FrameReassembler + NACK + FEC)
+    // 10. Поток сборки видеопакетов (FrameReassembler + NACK)
     let is_running_rx = Arc::clone(&is_running);
     let video_socket_task = Arc::clone(&video_socket);
     let ctrl_socket_task = Arc::clone(&control_socket);
@@ -1422,7 +1417,6 @@ async fn spawn_streaming_pipeline(
                             decode_latency_us: 0,
                             render_latency_us: 0,
                             packet_loss_rate: loss_rate,
-                            fec_recovered_count: 0,
                             nack_sent_count: nack_sent_window,
                         };
                         if let Ok(bytes) = stats.to_packet() {

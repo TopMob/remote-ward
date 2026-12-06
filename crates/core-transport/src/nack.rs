@@ -3,177 +3,20 @@
 //! Вместо запроса нового IDR-кадра при потере одного пакета, клиент
 //! отправляет NACK — запрос повторной отправки конкретных пакетов.
 //!
-//! ## Алгоритм (клиентская сторона — NackTracker)
-//!
-//! 1. Reassembler получает пакет → обновляет битмап полученных пакетов кадра.
-//! 2. При получении пакета с `packet_index > ожидаемого` — детектируется пропуск.
-//! 3. Через `NACK_DELAY_MS` (6ms) без получения пропущенных пакетов →
-//!    отправляем `ControlMessage::Nack { missing_packet_indices }`.
-//! 4. При получении LAST_PACKET_IN_FRAME — если кадр ещё не полный,
-//!    немедленно шлём NACK для всех отсутствующих.
-//!
 //! ## Алгоритм (серверная сторона — NackBuffer)
 //!
 //! 1. При отправке каждого пакета — сохраняем копию в кольцевом буфере.
 //! 2. При получении NACK — ищем нужные пакеты в буфере и повторно отправляем.
 //! 3. Буфер ограничен `MAX_FRAMES_BUFFERED` кадрами.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
-
-/// Задержка перед отправкой NACK после детектирования пробела
-/// 6ms << 16.6ms (1 кадр при 60fps)
-pub const NACK_DELAY: Duration = Duration::from_millis(6);
 
 /// Максимальное количество кадров в NACK-буфере сервера
 pub const MAX_FRAMES_BUFFERED: usize = 8;
 
 /// Максимальное количество пакетов, которые NACK-буфер хранит на кадр
 pub const MAX_PACKETS_PER_FRAME: usize = 512;
-
-// ─── Клиентская сторона ───────────────────────────────────────────────────────
-
-/// Информация о конкретном пропущенном пакете
-struct MissingPacket {
-    packet_index: u16,
-    detected_at: Instant,
-    nack_sent: bool,
-}
-
-/// Трекер пропущенных пакетов на клиентской стороне.
-///
-/// Используется совместно с `FrameReassembler`: при обнаружении пробела
-/// в sequence пакетов кадра регистрирует пропущенный пакет.
-pub struct NackTracker {
-    /// Пропущенные пакеты по frame_id
-    missing: HashMap<u32, Vec<MissingPacket>>,
-    nack_delay: Duration,
-}
-
-impl NackTracker {
-    pub fn new() -> Self {
-        Self {
-            missing: HashMap::new(),
-            nack_delay: NACK_DELAY,
-        }
-    }
-
-    pub fn with_delay(delay: Duration) -> Self {
-        Self {
-            missing: HashMap::new(),
-            nack_delay: delay,
-        }
-    }
-
-    /// Зарегистрировать пропущенный пакет кадра
-    pub fn register_missing(&mut self, frame_id: u32, packet_index: u16) {
-        const MAX_TRACKED_FRAMES: usize = 32;
-        if self.missing.len() >= MAX_TRACKED_FRAMES && !self.missing.contains_key(&frame_id) {
-            self.cleanup_old(Duration::from_millis(100));
-            if self.missing.len() >= MAX_TRACKED_FRAMES {
-                if let Some(&oldest_fid) = self
-                    .missing
-                    .iter()
-                    .min_by_key(|(_, v)| v.first().map(|m| m.detected_at))
-                    .map(|(k, _)| k)
-                {
-                    self.missing.remove(&oldest_fid);
-                }
-            }
-        }
-        let entry = self.missing.entry(frame_id).or_default();
-        // Не добавлять дубликаты
-        if entry.len() < MAX_PACKETS_PER_FRAME
-            && !entry.iter().any(|m| m.packet_index == packet_index)
-        {
-            entry.push(MissingPacket {
-                packet_index,
-                detected_at: Instant::now(),
-                nack_sent: false,
-            });
-        }
-    }
-
-    /// Отметить пакет как полученный (пришёл после NACK или сам дошёл)
-    pub fn mark_received(&mut self, frame_id: u32, packet_index: u16) {
-        if let Some(missing) = self.missing.get_mut(&frame_id) {
-            missing.retain(|m| m.packet_index != packet_index);
-            if missing.is_empty() {
-                self.missing.remove(&frame_id);
-            }
-        }
-    }
-
-    /// Удалить все записи для завершённого кадра
-    pub fn frame_complete(&mut self, frame_id: u32) {
-        self.missing.remove(&frame_id);
-    }
-
-    /// Получить список NACK-запросов, готовых к отправке (задержка истекла).
-    ///
-    /// Возвращает вектор `(frame_id, missing_indices)`.
-    /// После вызова маркирует возвращённые пакеты как "NACK отправлен".
-    pub fn drain_pending_nacks(&mut self) -> Vec<(u32, Vec<u16>)> {
-        let delay = self.nack_delay;
-        let mut result = Vec::new();
-
-        for (frame_id, missing) in &mut self.missing {
-            let pending: Vec<u16> = missing
-                .iter_mut()
-                .filter(|m| !m.nack_sent && m.detected_at.elapsed() >= delay)
-                .map(|m| {
-                    m.nack_sent = true;
-                    m.packet_index
-                })
-                .collect();
-
-            if !pending.is_empty() {
-                for chunk in pending.chunks(32) {
-                    result.push((*frame_id, chunk.to_vec()));
-                }
-            }
-        }
-
-        result
-    }
-
-    /// Немедленные NACK'и для всех оставшихся пакетов кадра
-    /// (вызывается при получении LAST_PACKET_IN_FRAME но кадр ещё неполный)
-    pub fn drain_immediate_nacks(&mut self, frame_id: u32) -> Vec<u16> {
-        if let Some(missing) = self.missing.get_mut(&frame_id) {
-            let indices: Vec<u16> = missing
-                .iter_mut()
-                .filter(|m| !m.nack_sent)
-                .map(|m| {
-                    m.nack_sent = true;
-                    m.packet_index
-                })
-                .collect();
-            indices
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// Удалить устаревшие записи (кадры старше threshold)
-    pub fn cleanup_old(&mut self, max_age: Duration) {
-        self.missing.retain(|_, missing| {
-            missing.retain(|m| m.detected_at.elapsed() < max_age);
-            !missing.is_empty()
-        });
-    }
-
-    /// Количество кадров с отслеживаемыми пропусками
-    pub fn tracked_frames(&self) -> usize {
-        self.missing.len()
-    }
-}
-
-impl Default for NackTracker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 // ─── Серверная сторона ───────────────────────────────────────────────────────
 
@@ -320,25 +163,6 @@ impl Default for NackBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_nack_tracker_basic() {
-        let mut tracker = NackTracker::with_delay(Duration::from_millis(0));
-
-        tracker.register_missing(10, 3);
-        tracker.register_missing(10, 7);
-
-        // Задержка 0ms → сразу должны быть готовы
-        let nacks = tracker.drain_pending_nacks();
-        assert_eq!(nacks.len(), 1);
-        assert_eq!(nacks[0].0, 10);
-        assert!(nacks[0].1.contains(&3));
-        assert!(nacks[0].1.contains(&7));
-
-        // Повторный вызов — NACK уже отправлен, не дублировать
-        let nacks2 = tracker.drain_pending_nacks();
-        assert!(nacks2.is_empty());
-    }
 
     #[test]
     fn test_nack_buffer_retransmit() {

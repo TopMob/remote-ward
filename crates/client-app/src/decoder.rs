@@ -1,16 +1,23 @@
 use core_protocol::VideoCodec;
 use std::time::Instant;
 use thiserror::Error;
-use windows::core::{Interface, GUID, VARIANT};
+use windows::core::{IUnknown_Vtbl, Interface, GUID, VARIANT};
+use windows::Win32::Foundation::{S_FALSE, S_OK};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D, D3D11_CREATE_DEVICE_FLAG,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+};
 use windows::Win32::Media::MediaFoundation::{
-    ICodecAPI, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MFCreateAlignedMemoryBuffer,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown,
-    MFStartup, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_DEFAULT_STRIDE,
-    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION,
+    ICodecAPI, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
+    IMFTransform, MFCreateAlignedMemoryBuffer, MFCreateDXGIDeviceManager, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFVideoArea,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
+    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_VERSION,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -38,31 +45,385 @@ pub struct DecodedFrame {
     pub latency_us: u64,
 }
 
+pub enum DecodedFrameOutput {
+    Gpu {
+        texture: ID3D11Texture2D,
+        subresource: u32,
+        width: u32,
+        height: u32,
+        decode_time_us: u64,
+    },
+    Cpu {
+        width: u32,
+        height: u32,
+        decode_time_us: u64,
+    },
+}
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<DecodedFrameOutput>();
+};
+
+const INPUT_SAMPLE_POOL_MAX: usize = 8;
+
+/// Возвращает текущий COM reference count интерфейса без изменения итогового счетчика.
+#[inline]
+fn com_refcount<T: Interface>(iface: &T) -> u32 {
+    // SAFETY: `iface` — валидный COM-указатель; пара AddRef + Release оставляет итоговый счетчик
+    // неизменным, а Release возвращает актуальное число живых ссылок.
+    unsafe {
+        let raw = iface.as_raw();
+        let vtbl = *(raw as *const *const IUnknown_Vtbl);
+        ((*vtbl).AddRef)(raw);
+        ((*vtbl).Release)(raw)
+    }
+}
+
+struct InputSampleSlot {
+    sample: IMFSample,
+    buffer: IMFMediaBuffer,
+    capacity: u32,
+    idle_sample_refs: u32,
+    idle_buffer_refs: u32,
+}
+
+impl InputSampleSlot {
+    fn new(capacity: u32) -> Result<Self, windows::core::Error> {
+        // SAFETY: MFCreateSample / MFCreateMemoryBuffer / AddBuffer вызываются после MFStartup.
+        unsafe {
+            let sample: IMFSample = MFCreateSample()?;
+            let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(capacity)?;
+            sample.AddBuffer(&buffer)?;
+            let idle_sample_refs = com_refcount(&sample);
+            let idle_buffer_refs = com_refcount(&buffer);
+            Ok(Self {
+                sample,
+                buffer,
+                capacity,
+                idle_sample_refs,
+                idle_buffer_refs,
+            })
+        }
+    }
+
+    /// Проверяет, что ни `IMFSample`, ни его `IMFMediaBuffer` не удерживаются MFT-декодером.
+    #[inline]
+    fn is_idle(&self) -> bool {
+        com_refcount(&self.sample) <= self.idle_sample_refs
+            && com_refcount(&self.buffer) <= self.idle_buffer_refs
+    }
+}
+
+/// RAII-обертка для `IMFMediaBuffer::Lock` / `Unlock`, гарантирующая разблокировку на любом пути выхода.
+struct MediaBufferLock<'a> {
+    buffer: &'a IMFMediaBuffer,
+    ptr: *mut u8,
+    max_len: u32,
+    cur_len: u32,
+}
+
+impl<'a> MediaBufferLock<'a> {
+    fn lock(buffer: &'a IMFMediaBuffer) -> Result<Self, windows::core::Error> {
+        let mut ptr = std::ptr::null_mut();
+        let mut max_len = 0u32;
+        let mut cur_len = 0u32;
+        // SAFETY: `buffer` — валидный IMFMediaBuffer; при Ok указатель `ptr` валиден до Unlock().
+        unsafe {
+            buffer.Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len))?;
+        }
+        Ok(Self {
+            buffer,
+            ptr,
+            max_len,
+            cur_len,
+        })
+    }
+
+    fn unlock(self) -> Result<(), windows::core::Error> {
+        let buffer = self.buffer;
+        std::mem::forget(self);
+        // SAFETY: `buffer` был заблокирован в `Self::lock` и еще не разблокирован.
+        unsafe { buffer.Unlock() }
+    }
+}
+
+impl Drop for MediaBufferLock<'_> {
+    fn drop(&mut self) {
+        // SAFETY: Гарантированный Unlock() при раннем возврате или ошибке.
+        unsafe {
+            let _ = self.buffer.Unlock();
+        }
+    }
+}
+
+/// RAII-обертка над `CoInitializeEx` / `CoUninitialize`: освобождает COM в `Drop`
+/// только если именно этот экземпляр инкрементировал счетчик (`S_OK` или `S_FALSE`).
+struct ComInitGuard {
+    initialized: bool,
+    init_thread: std::thread::ThreadId,
+}
+
+impl ComInitGuard {
+    fn init_mta() -> Self {
+        // SAFETY: CoInitializeEx(None, COINIT_MULTITHREADED) безопасен для текущего потока;
+        // CoUninitialize вызывается в Drop строго при S_OK/S_FALSE на том же потоке.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let initialized = hr == S_OK || hr == S_FALSE;
+        Self {
+            initialized,
+            init_thread: std::thread::current().id(),
+        }
+    }
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.initialized && std::thread::current().id() == self.init_thread {
+            // SAFETY: Текущий поток успешно вызвал CoInitializeEx (S_OK/S_FALSE) в init_mta().
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// RAII-обертка над `MFStartup` / `MFShutdown`, гарантирующая парный `MFShutdown` на любых путях выхода.
+struct MfStartupGuard {
+    active: bool,
+}
+
+impl MfStartupGuard {
+    fn startup() -> Result<Self, windows::core::Error> {
+        // SAFETY: MFStartup парно балансируется вызовом MFShutdown в Drop.
+        unsafe {
+            MFStartup(MF_VERSION, 0)?;
+        }
+        Ok(Self { active: true })
+    }
+}
+
+impl Drop for MfStartupGuard {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: Вызывается после освобождения всех Media Foundation COM-интерфейсов.
+            unsafe {
+                let _ = MFShutdown();
+            }
+        }
+    }
+}
+
+/// Параметры закодированного NV12-буфера и видимой области отображения (`MF_MT_MINIMUM_DISPLAY_APERTURE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Nv12OutputLayout {
+    coded_width: u32,
+    coded_height: u32,
+    stride: u32,
+    visible_width: u32,
+    visible_height: u32,
+    crop_x: u32,
+    crop_y: u32,
+}
+
+impl Nv12OutputLayout {
+    fn from_dimensions(width: u32, height: u32) -> Self {
+        Self {
+            coded_width: width,
+            coded_height: height,
+            stride: width,
+            visible_width: width,
+            visible_height: height,
+            crop_x: 0,
+            crop_y: 0,
+        }
+    }
+
+    fn apply_aperture(&mut self, offset_x: i16, offset_y: i16, width: i32, height: i32) {
+        if offset_x < 0 || offset_y < 0 || width <= 0 || height <= 0 {
+            return;
+        }
+        // Для NV12 (4:2:0) смещение кропа должно лежать на границе 2x2.
+        let crop_x = (offset_x as u32) & !1;
+        let crop_y = (offset_y as u32) & !1;
+        let vis_w = width as u32;
+        let vis_h = height as u32;
+        if crop_x
+            .checked_add(vis_w)
+            .is_some_and(|right| right <= self.coded_width)
+            && crop_y
+                .checked_add(vis_h)
+                .is_some_and(|bottom| bottom <= self.coded_height)
+        {
+            self.crop_x = crop_x;
+            self.crop_y = crop_y;
+            self.visible_width = vis_w;
+            self.visible_height = vis_h;
+        }
+    }
+}
+
+fn read_display_aperture(media_type: &IMFMediaType) -> Option<MFVideoArea> {
+    let mut raw = [0u8; std::mem::size_of::<MFVideoArea>()];
+    let mut blob_size = 0u32;
+    // SAFETY: `media_type` — валидный IMFMediaType; `raw` вмещает ровно size_of::<MFVideoArea>() байт.
+    let res = unsafe {
+        media_type.GetBlob(
+            &MF_MT_MINIMUM_DISPLAY_APERTURE,
+            &mut raw,
+            Some(&mut blob_size),
+        )
+    };
+    if res.is_ok() && blob_size as usize == std::mem::size_of::<MFVideoArea>() {
+        // SAFETY: `raw` полностью инициализирован вызовом GetBlob; read_unaligned безопасен при любом выравнивании.
+        Some(unsafe { std::ptr::read_unaligned(raw.as_ptr() as *const MFVideoArea) })
+    } else {
+        None
+    }
+}
+
+/// Упаковывает NV12-кадр из буфера со stride и coded-размерами в плотный NV12-буфер видимого размера.
+fn copy_nv12_cropped(
+    slice: &[u8],
+    layout: Nv12OutputLayout,
+    out_buf: &mut Vec<u8>,
+) -> Result<(), DecodeError> {
+    let coded_w = layout.coded_width as usize;
+    let coded_h = layout.coded_height as usize;
+    let vis_w = layout.visible_width as usize;
+    let vis_h = layout.visible_height as usize;
+    let crop_x = (layout.crop_x as usize) & !1;
+    let crop_y = (layout.crop_y as usize) & !1;
+    let stride = (layout.stride as usize).max(coded_w);
+
+    if coded_w == 0
+        || coded_h == 0
+        || vis_w == 0
+        || vis_h == 0
+        || crop_x.saturating_add(vis_w) > coded_w
+        || crop_y.saturating_add(vis_h) > coded_h
+    {
+        return Err(DecodeError::ProcessOutputFailed(format!(
+            "Некорректная геометрия NV12: visible={}x{}, crop=({},{}), coded={}x{}, stride={}",
+            vis_w, vis_h, crop_x, crop_y, coded_w, coded_h, stride
+        )));
+    }
+
+    let uv_base = stride.saturating_mul(coded_h);
+    let min_strided = uv_base.saturating_add(stride.saturating_mul(coded_h / 2));
+    if slice.len() < min_strided {
+        return Err(DecodeError::ProcessOutputFailed(format!(
+            "Недостаточный размер выходного NV12 буфера: {} < {} (coded={}x{}, stride={})",
+            slice.len(),
+            min_strided,
+            coded_w,
+            coded_h,
+            stride
+        )));
+    }
+
+    let vis_uv_h = vis_h / 2;
+    let tight_size = vis_w
+        .saturating_mul(vis_h)
+        .saturating_add(vis_w.saturating_mul(vis_uv_h));
+
+    out_buf.clear();
+    out_buf.reserve(tight_size);
+
+    if stride == vis_w && crop_x == 0 {
+        let y_start = crop_y * stride;
+        let y_len = vis_h * vis_w;
+        out_buf.extend_from_slice(&slice[y_start..y_start + y_len]);
+
+        let uv_start = uv_base + (crop_y / 2) * stride;
+        let uv_len = vis_uv_h * vis_w;
+        out_buf.extend_from_slice(&slice[uv_start..uv_start + uv_len]);
+    } else {
+        for row in 0..vis_h {
+            let start = (crop_y + row) * stride + crop_x;
+            out_buf.extend_from_slice(&slice[start..start + vis_w]);
+        }
+        let uv_crop_y = crop_y / 2;
+        for row in 0..vis_uv_h {
+            let start = uv_base + (uv_crop_y + row) * stride + crop_x;
+            out_buf.extend_from_slice(&slice[start..start + vis_w]);
+        }
+    }
+
+    Ok(())
+}
+
 /// Аппаратный декодер видеокадров на базе Windows Media Foundation MFT (Intel QuickSync / Direct3D)
 pub struct MftVideoDecoder {
     decoder: Option<IMFTransform>,
-    width: u32,
-    height: u32,
-    stride: u32,
+    d3d_manager: Option<IMFDXGIDeviceManager>,
+    dxva_enabled: bool,
+    shared_device: bool,
+    layout: Nv12OutputLayout,
     fps: u32,
     codec: VideoCodec,
     output_stream_id: u32,
     frame_count: u64,
-    reusable_in_sample: Option<IMFSample>,
-    reusable_in_buffer: Option<IMFMediaBuffer>,
-    reusable_in_cap: u32,
+    input_pool: Vec<InputSampleSlot>,
+    input_pool_cursor: usize,
     reusable_out_sample: Option<IMFSample>,
     reusable_out_buffer: Option<IMFMediaBuffer>,
     reusable_out_cap: u32,
+    // Порядок полей важен: guard-ы стоят последними и срабатывают ПОСЛЕ освобождения COM/MFT полей.
+    _mf_guard: MfStartupGuard,
+    _com_guard: ComInitGuard,
 }
 
-/// Выбирает нативный выходной тип NV12 из доступных типов самого MFT (сохраняет stride, размер сэмпла и атрибуты)
+fn create_video_d3d11_device() -> Result<ID3D11Device, windows::core::Error> {
+    let mut device = None;
+    let mut context = None;
+    // SAFETY: Создаём локальное D3D11-устройство с VIDEO_SUPPORT для аппаратного декодирования MFT.
+    let video_res = unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            None,
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+    };
+    if video_res.is_err() {
+        device = None;
+        context = None;
+        // SAFETY: Резервное создание D3D11-устройства без флага VIDEO_SUPPORT.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                None,
+                D3D11_CREATE_DEVICE_FLAG(0),
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+        }
+    }
+    let dev = device.ok_or_else(windows::core::Error::from_win32)?;
+    if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+        // SAFETY: Включаем защиту многопоточного доступа на D3D11-устройстве.
+        unsafe {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+    }
+    Ok(dev)
+}
+
+/// Выбирает нативный выходной тип NV12 из доступных типов самого MFT (сохраняет stride, размер сэмпла и display aperture)
 fn configure_nv12_output_type(
     decoder: &IMFTransform,
     stream_id: u32,
-    width: &mut u32,
-    height: &mut u32,
-    stride: &mut u32,
+    layout: &mut Nv12OutputLayout,
 ) -> Result<(), DecodeError> {
     for idx in 0..32u32 {
         // SAFETY: decoder — валидный инициализированный IMFTransform с установленным input type.
@@ -78,23 +439,47 @@ fn configure_nv12_output_type(
                 let w = (new_size >> 32) as u32;
                 let h = (new_size & 0xFFFF_FFFF) as u32;
                 if w > 0 && h > 0 {
-                    *width = w;
-                    *height = h;
+                    layout.coded_width = w;
+                    layout.coded_height = h;
                 }
             }
-            *stride = match unsafe { avail_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) } {
-                Ok(raw) => {
-                    let abs_stride = (raw as i32).unsigned_abs();
-                    if abs_stride >= *width {
-                        abs_stride
-                    } else {
-                        *width
-                    }
-                }
-                Err(_) => *width,
+            layout.stride = match unsafe { avail_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) } {
+                Ok(raw) => (raw as i32).unsigned_abs().max(layout.coded_width),
+                Err(_) => layout.coded_width,
             };
+            layout.visible_width = layout.coded_width;
+            layout.visible_height = layout.coded_height;
+            layout.crop_x = 0;
+            layout.crop_y = 0;
+
+            let avail_aperture = read_display_aperture(&avail_type);
+            if let Some(area) = avail_aperture {
+                layout.apply_aperture(
+                    area.OffsetX.value,
+                    area.OffsetY.value,
+                    area.Area.cx,
+                    area.Area.cy,
+                );
+            }
+
+            // SAFETY: `avail_type` получен от самого декодера и имеет subtype NV12.
             unsafe {
                 decoder.SetOutputType(stream_id, &avail_type, 0)?;
+            }
+
+            if avail_aperture.is_none() {
+                // Некоторые драйверы выставляют MF_MT_MINIMUM_DISPLAY_APERTURE уже после SetOutputType.
+                // SAFETY: stream_id настроен через SetOutputType выше.
+                if let Ok(cur_type) = unsafe { decoder.GetOutputCurrentType(stream_id) } {
+                    if let Some(area) = read_display_aperture(&cur_type) {
+                        layout.apply_aperture(
+                            area.OffsetX.value,
+                            area.OffsetY.value,
+                            area.Area.cx,
+                            area.Area.cy,
+                        );
+                    }
+                }
             }
             return Ok(());
         }
@@ -104,13 +489,17 @@ fn configure_nv12_output_type(
     // SAFETY: Создаём стандартный тип вывода NV12 с заданным размером кадра.
     unsafe {
         let output_type: IMFMediaType = MFCreateMediaType()?;
-        let frame_size = ((*width as u64) << 32) | (*height as u64);
+        let frame_size = ((layout.coded_width as u64) << 32) | (layout.coded_height as u64);
         output_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         output_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
         output_type.SetUINT64(&MF_MT_FRAME_SIZE, frame_size)?;
         decoder.SetOutputType(stream_id, &output_type, 0)?;
     }
-    *stride = *width;
+    layout.stride = layout.coded_width;
+    layout.visible_width = layout.coded_width;
+    layout.visible_height = layout.coded_height;
+    layout.crop_x = 0;
+    layout.crop_y = 0;
     Ok(())
 }
 
@@ -128,23 +517,15 @@ impl MftVideoDecoder {
             VideoCodec::HEVC => CLSID_MSH265DECODER_MFT,
         };
 
-        std::thread::spawn(move || unsafe {
-            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-            let mf_ok = MFStartup(MF_VERSION, 0).is_ok();
-            let supported = if mf_ok {
-                let res: Result<IMFTransform, _> =
-                    CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER);
-                res.is_ok()
-            } else {
-                false
+        std::thread::spawn(move || {
+            let _com_guard = ComInitGuard::init_mta();
+            let Ok(_mf_guard) = MfStartupGuard::startup() else {
+                return false;
             };
-            if mf_ok {
-                let _ = MFShutdown();
-            }
-            if com_ok {
-                CoUninitialize();
-            }
-            supported
+            // SAFETY: COM и Media Foundation инициализированы guard-ами, которые освободятся после удаления IMFTransform.
+            let res: Result<IMFTransform, _> =
+                unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER) };
+            res.is_ok()
         })
         .join()
         .unwrap_or(false)
@@ -167,19 +548,84 @@ impl MftVideoDecoder {
         list
     }
 
-    pub fn new(mut width: u32, mut height: u32, codec: VideoCodec) -> Result<Self, DecodeError> {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, 0)?;
-        }
+    pub fn new(width: u32, height: u32, codec: VideoCodec) -> Result<Self, DecodeError> {
+        Self::new_with_device(width, height, codec, None)
+    }
+
+    pub fn new_with_device(
+        width: u32,
+        height: u32,
+        codec: VideoCodec,
+        d3d11_device: Option<ID3D11Device>,
+    ) -> Result<Self, DecodeError> {
+        let com_guard = ComInitGuard::init_mta();
+        let mf_guard = MfStartupGuard::startup()?;
 
         let clsid = match codec {
             VideoCodec::H264 => CLSID_CMSH264DECODER_MFT,
             VideoCodec::HEVC => CLSID_MSH265DECODER_MFT,
         };
 
+        // SAFETY: COM и MF инициализированы через com_guard и mf_guard; при ошибке guard-ы корректно очистятся.
         let decoder: IMFTransform =
             unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER)? };
+
+        let shared_device = d3d11_device.is_some();
+        let active_device = match d3d11_device {
+            Some(dev) => {
+                if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+                    // SAFETY: Гарантируем SetMultithreadProtected(true) на переданном D3D11-устройстве.
+                    unsafe {
+                        let _ = mt.SetMultithreadProtected(true);
+                    }
+                }
+                Some(dev)
+            }
+            None => create_video_d3d11_device().ok(),
+        };
+
+        let mut d3d_manager: Option<IMFDXGIDeviceManager> = None;
+        let mut dxva_enabled = false;
+        if let Some(ref dev) = active_device {
+            let mut reset_token = 0u32;
+            let mut manager_opt: Option<IMFDXGIDeviceManager> = None;
+            // SAFETY: MFCreateDXGIDeviceManager вызывается после MFStartup; при успехе
+            // привязываем D3D11-устройство и передаём менеджер в MFT до настройки медиатипов.
+            let mgr_res = unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut manager_opt) };
+            match mgr_res {
+                Ok(()) => {
+                    if let Some(manager) = manager_opt {
+                        let setup_res = unsafe {
+                            manager.ResetDevice(dev, reset_token).and_then(|()| {
+                                decoder.ProcessMessage(
+                                    MFT_MESSAGE_SET_D3D_MANAGER,
+                                    manager.as_raw() as usize,
+                                )
+                            })
+                        };
+                        match setup_res {
+                            Ok(()) => {
+                                dxva_enabled = true;
+                                d3d_manager = Some(manager);
+                                tracing::info!(
+                                    "MFT D3D11VA (IMFDXGIDeviceManager) активирован (shared_device={})",
+                                    shared_device
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "MFT не принял MFT_MESSAGE_SET_D3D_MANAGER ({:?}), работаем в CPU-режиме",
+                                    e
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("MFCreateDXGIDeviceManager не удался ({:?}), CPU-режим", e);
+                }
+            }
+        }
 
         // Включаем режим минимальной задержки (Low-Latency Mode)
         const CODECAPI_AV_LOW_LATENCY_MODE: GUID =
@@ -213,8 +659,8 @@ impl MftVideoDecoder {
         }
 
         // 2. Выбираем нативный выходной тип NV12 из доступных типов самого MFT
-        let mut stride = width;
-        configure_nv12_output_type(&decoder, 0, &mut width, &mut height, &mut stride)?;
+        let mut layout = Nv12OutputLayout::from_dimensions(width, height);
+        configure_nv12_output_type(&decoder, 0, &mut layout)?;
 
         // 3. Уведомляем MFT о начале стриминга (требуется некоторым драйверным и встроенным декодерам)
         // SAFETY: decoder полностью настроен (input + output типы заданы).
@@ -224,28 +670,33 @@ impl MftVideoDecoder {
         }
 
         tracing::info!(
-            "Аппаратный декодер Media Foundation MFT ({:?}) успешно настроен: {}x{} (stride={})",
+            "Аппаратный декодер Media Foundation MFT ({:?}) успешно настроен: visible={}x{}, coded={}x{} (stride={}, dxva={})",
             codec,
-            width,
-            height,
-            stride
+            layout.visible_width,
+            layout.visible_height,
+            layout.coded_width,
+            layout.coded_height,
+            layout.stride,
+            dxva_enabled
         );
 
         Ok(Self {
             decoder: Some(decoder),
-            width,
-            height,
-            stride,
+            d3d_manager,
+            dxva_enabled,
+            shared_device,
+            layout,
             fps: 60,
             codec,
             output_stream_id: 0,
             frame_count: 0,
-            reusable_in_sample: None,
-            reusable_in_buffer: None,
-            reusable_in_cap: 0,
+            input_pool: Vec::with_capacity(INPUT_SAMPLE_POOL_MAX),
+            input_pool_cursor: 0,
             reusable_out_sample: None,
             reusable_out_buffer: None,
             reusable_out_cap: 0,
+            _mf_guard: mf_guard,
+            _com_guard: com_guard,
         })
     }
 
@@ -267,20 +718,22 @@ impl MftVideoDecoder {
         }
     }
 
-    fn pull_output_into(
+    fn pull_output_internal(
         &mut self,
         t0: Instant,
         out_buf: &mut Vec<u8>,
-    ) -> Result<Option<(u32, u32, u64)>, DecodeError> {
-        self.pull_output_attempts_into(t0, out_buf, 0)
+        allow_gpu: bool,
+    ) -> Result<Option<DecodedFrameOutput>, DecodeError> {
+        self.pull_output_attempts_internal(t0, out_buf, 0, allow_gpu)
     }
 
-    fn pull_output_attempts_into(
+    fn pull_output_attempts_internal(
         &mut self,
         t0: Instant,
         out_buf: &mut Vec<u8>,
         attempts: usize,
-    ) -> Result<Option<(u32, u32, u64)>, DecodeError> {
+        allow_gpu: bool,
+    ) -> Result<Option<DecodedFrameOutput>, DecodeError> {
         if attempts >= 3 {
             return Ok(None);
         }
@@ -295,9 +748,9 @@ impl MftVideoDecoder {
         let p_sample = if mft_provides_samples {
             std::mem::ManuallyDrop::new(None)
         } else {
-            let row_stride = self.stride.max(self.width) as usize;
+            let row_stride = self.layout.stride.max(self.layout.coded_width) as usize;
             let min_nv12_size = row_stride
-                .saturating_mul(self.height as usize)
+                .saturating_mul(self.layout.coded_height as usize)
                 .saturating_mul(3)
                 / 2;
             let buffer_size = (stream_info.cbSize as usize).max(min_nv12_size) as u32;
@@ -323,7 +776,10 @@ impl MftVideoDecoder {
                     let _ = buf.SetCurrentLength(0);
                 }
             }
-            let output_sample = self.reusable_out_sample.clone().unwrap();
+            let output_sample = self
+                .reusable_out_sample
+                .clone()
+                .ok_or_else(|| DecodeError::ProcessOutputFailed("missing output sample".into()))?;
             std::mem::ManuallyDrop::new(Some(output_sample))
         };
 
@@ -348,17 +804,11 @@ impl MftVideoDecoder {
             if e.code() == MF_E_TRANSFORM_STREAM_CHANGE {
                 // Декодер определил формат потока (SPS/PPS). Выбираем нативный тип NV12 и перевыделяем выходной буфер
                 let dec = self.decoder().clone();
-                configure_nv12_output_type(
-                    &dec,
-                    self.output_stream_id,
-                    &mut self.width,
-                    &mut self.height,
-                    &mut self.stride,
-                )?;
+                configure_nv12_output_type(&dec, self.output_stream_id, &mut self.layout)?;
                 self.reusable_out_buffer = None;
                 self.reusable_out_sample = None;
                 self.reusable_out_cap = 0;
-                return self.pull_output_attempts_into(t0, out_buf, attempts + 1);
+                return self.pull_output_attempts_internal(t0, out_buf, attempts + 1, allow_gpu);
             }
             if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT {
                 return Ok(None);
@@ -371,78 +821,136 @@ impl MftVideoDecoder {
             None => return Ok(None),
         };
 
-        // SAFETY: sample валиден; ConvertToContiguousBuffer и Lock/Unlock спарены в одном блоке.
+        if allow_gpu && self.shared_device && self.dxva_enabled {
+            // SAFETY: sample валиден; пробуем извлечь IMFDXGIBuffer и разделяемую ID3D11Texture2D.
+            if let Ok(buffer) = unsafe { sample.GetBufferByIndex(0) } {
+                if let Ok(dxgi_buf) = buffer.cast::<IMFDXGIBuffer>() {
+                    let mut raw_tex: *mut std::ffi::c_void = std::ptr::null_mut();
+                    // SAFETY: GetResource(ID3D11Texture2D::IID) при S_OK возвращает AddRef-нутый COM-указатель.
+                    let res = unsafe { dxgi_buf.GetResource(&ID3D11Texture2D::IID, &mut raw_tex) };
+                    if res.is_ok() && !raw_tex.is_null() {
+                        // SAFETY: raw_tex валиден и владеет +1 COM-ссылкой, передаваемой в ID3D11Texture2D.
+                        let texture = unsafe { ID3D11Texture2D::from_raw(raw_tex) };
+                        let subresource = unsafe { dxgi_buf.GetSubresourceIndex() }.unwrap_or(0);
+                        let decode_time_us = t0.elapsed().as_micros() as u64;
+                        return Ok(Some(DecodedFrameOutput::Gpu {
+                            texture,
+                            subresource,
+                            width: self.layout.visible_width,
+                            height: self.layout.visible_height,
+                            decode_time_us,
+                        }));
+                    }
+                }
+            }
+        }
+
+        // SAFETY: sample валиден; ConvertToContiguousBuffer и RAII MediaBufferLock гарантируют парный Lock/Unlock.
         let media_buffer = unsafe { sample.ConvertToContiguousBuffer()? };
-        let mut buf_ptr = std::ptr::null_mut();
-        let mut cur_len = 0u32;
-        unsafe {
-            media_buffer.Lock(&mut buf_ptr, None, Some(&mut cur_len))?;
+        let lock = MediaBufferLock::lock(&media_buffer)?;
+
+        if lock.cur_len == 0 || lock.ptr.is_null() {
+            drop(lock);
+            return Ok(None);
         }
 
-        // Копируем в переиспользуемый выходной буфер (с упаковкой stride -> width при наличии выравнивания строк)
-        let slice = unsafe { std::slice::from_raw_parts(buf_ptr as *const u8, cur_len as usize) };
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let stride = (self.stride as usize).max(w);
-        let tight_size = w * h * 3 / 2;
-        let min_strided = stride * h + stride * (h / 2);
+        // Копируем в переиспользуемый выходной буфер (с кропом visible-области и упаковкой stride -> visible_width)
+        // SAFETY: lock.ptr проверен на не-null и lock.cur_len > 0; память валидна на время жизни `lock`.
+        let slice =
+            unsafe { std::slice::from_raw_parts(lock.ptr as *const u8, lock.cur_len as usize) };
+        let copy_res = copy_nv12_cropped(slice, self.layout, out_buf);
+        drop(lock);
+        copy_res?;
 
-        if stride == w || slice.len() < min_strided {
-            out_buf.clear();
-            out_buf.extend_from_slice(slice);
-        } else {
-            out_buf.clear();
-            out_buf.reserve(tight_size);
-            for row in 0..h {
-                let start = row * stride;
-                out_buf.extend_from_slice(&slice[start..start + w]);
-            }
-            let uv_base = stride * h;
-            for row in 0..(h / 2) {
-                let start = uv_base + row * stride;
-                out_buf.extend_from_slice(&slice[start..start + w]);
-            }
-        }
+        let decode_time_us = t0.elapsed().as_micros() as u64;
 
-        unsafe {
-            let _ = media_buffer.Unlock();
-        }
-
-        let latency_us = t0.elapsed().as_micros() as u64;
-
-        Ok(Some((self.width, self.height, latency_us)))
+        Ok(Some(DecodedFrameOutput::Cpu {
+            width: self.layout.visible_width,
+            height: self.layout.visible_height,
+            decode_time_us,
+        }))
     }
 
-    /// Подача сжатых данных NAL и декодирование в предоставленный буфер (Zero-Allocation)
-    pub fn decode_into(
+    /// Возвращает свободный (не удерживаемый MFT) входной слот из пула без аллокаций в установившемся режиме.
+    fn acquire_input_slot(
+        &mut self,
+        needed_len: u32,
+    ) -> Result<(IMFSample, IMFMediaBuffer), DecodeError> {
+        let pool_len = self.input_pool.len();
+        let mut first_small_idle_idx: Option<usize> = None;
+
+        for offset in 0..pool_len {
+            let idx = (self.input_pool_cursor + offset) % pool_len;
+            let slot = &self.input_pool[idx];
+            if slot.is_idle() {
+                if slot.capacity >= needed_len {
+                    self.input_pool_cursor = (idx + 1) % pool_len;
+                    return Ok((slot.sample.clone(), slot.buffer.clone()));
+                }
+                if first_small_idle_idx.is_none() {
+                    first_small_idle_idx = Some(idx);
+                }
+            }
+        }
+
+        let cap = needed_len.max(64 * 1024);
+        let new_slot = InputSampleSlot::new(cap)?;
+        let pair = (new_slot.sample.clone(), new_slot.buffer.clone());
+
+        if let Some(idx) = first_small_idle_idx {
+            // Пересоздаём свободный слот меньшей ёмкости на месте
+            self.input_pool[idx] = new_slot;
+            self.input_pool_cursor = (idx + 1) % self.input_pool.len();
+        } else if self.input_pool.len() < INPUT_SAMPLE_POOL_MAX {
+            self.input_pool.push(new_slot);
+            self.input_pool_cursor = 0;
+        }
+        // Если пул заполнен и все слоты заняты MFT, возвращаем временный буфер (освободится после MFT).
+        Ok(pair)
+    }
+
+    fn decode_internal(
         &mut self,
         compressed_nal: &[u8],
         out_buf: &mut Vec<u8>,
-    ) -> Result<Option<(u32, u32, u64)>, DecodeError> {
+        allow_gpu: bool,
+    ) -> Result<Option<DecodedFrameOutput>, DecodeError> {
         let t0 = Instant::now();
 
-        let needed_len = compressed_nal.len() as u32;
-        if self.reusable_in_sample.is_none() || self.reusable_in_cap < needed_len {
-            let cap = needed_len.max(64 * 1024);
-            let sample: IMFSample = unsafe { MFCreateSample()? };
-            let buffer = unsafe { MFCreateMemoryBuffer(cap)? };
-            unsafe {
-                sample.AddBuffer(&buffer)?;
-            }
-            self.reusable_in_sample = Some(sample);
-            self.reusable_in_buffer = Some(buffer);
-            self.reusable_in_cap = cap;
-        }
-        let sample = self.reusable_in_sample.clone().unwrap();
-        let buffer = self.reusable_in_buffer.clone().unwrap();
+        let needed_len = u32::try_from(compressed_nal.len()).map_err(|_| {
+            DecodeError::ProcessInputFailed("Размер входного NAL превышает u32::MAX".into())
+        })?;
+        let (sample, buffer) = self.acquire_input_slot(needed_len)?;
 
+        {
+            let lock = MediaBufferLock::lock(&buffer)?;
+            if lock.ptr.is_null() {
+                return Err(DecodeError::ProcessInputFailed(
+                    "IMFMediaBuffer::Lock вернул null-указатель".into(),
+                ));
+            }
+            if compressed_nal.len() > lock.max_len as usize {
+                return Err(DecodeError::ProcessInputFailed(format!(
+                    "Размер NAL ({}) превышает max_len буфера MFT ({})",
+                    compressed_nal.len(),
+                    lock.max_len
+                )));
+            }
+            if !compressed_nal.is_empty() {
+                // SAFETY: lock.ptr не-null и валиден для записи минимум lock.max_len >= compressed_nal.len() байт.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        compressed_nal.as_ptr(),
+                        lock.ptr,
+                        compressed_nal.len(),
+                    );
+                }
+            }
+            lock.unlock()?;
+        }
+
+        // SAFETY: buffer разблокирован и вмещает needed_len байт; sample валиден.
         unsafe {
-            let mut ptr = std::ptr::null_mut();
-            let mut max_len = 0u32;
-            let mut cur_len = 0u32;
-            buffer.Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len))?;
-            std::ptr::copy_nonoverlapping(compressed_nal.as_ptr(), ptr, compressed_nal.len());
-            buffer.Unlock()?;
             buffer.SetCurrentLength(needed_len)?;
 
             // Устанавливаем метку времени (в 100-нс интервалах)
@@ -453,11 +961,32 @@ impl MftVideoDecoder {
         }
         self.frame_count += 1;
 
-        // 2. Отправляем входной образец в MFT декодер
+        // 2. Отправляем входной образец в MFT декодер, не теряя выгруженный при MF_E_NOTACCEPTING кадр.
+        let mut drained: Option<DecodedFrameOutput> = None;
         let input_res = unsafe { self.decoder().ProcessInput(0, &sample, 0) };
         if let Err(e) = input_res {
-            let _ = self.pull_output_into(t0, out_buf);
-            let retry_res = unsafe { self.decoder().ProcessInput(0, &sample, 0) };
+            drained = self.pull_output_internal(t0, out_buf, allow_gpu)?;
+            let mut retry_res = unsafe { self.decoder().ProcessInput(0, &sample, 0) };
+
+            if e.code() == MF_E_NOTACCEPTING {
+                for _ in 0..3 {
+                    let still_full = matches!(
+                        retry_res,
+                        Err(ref retry_err) if retry_err.code() == MF_E_NOTACCEPTING
+                    );
+                    if !still_full {
+                        break;
+                    }
+                    match self.pull_output_internal(t0, out_buf, allow_gpu)? {
+                        Some(frame) => {
+                            drained = Some(frame);
+                            retry_res = unsafe { self.decoder().ProcessInput(0, &sample, 0) };
+                        }
+                        None => break,
+                    }
+                }
+            }
+
             if let Err(retry_err) = retry_res {
                 self.flush();
                 let last_res = unsafe { self.decoder().ProcessInput(0, &sample, 0) };
@@ -470,13 +999,49 @@ impl MftVideoDecoder {
             }
         }
 
-        // 3. Получаем выходной декодированный кадр в out_buf
-        self.pull_output_into(t0, out_buf)
+        // 3. Получаем выходной декодированный кадр (или возвращаем сохранённый drained кадр при NEED_MORE_INPUT)
+        match self.pull_output_internal(t0, out_buf, allow_gpu)? {
+            Some(frame) => Ok(Some(frame)),
+            None => Ok(drained),
+        }
+    }
+
+    /// Подача сжатых данных NAL и получение D3D11VA GPU-текстуры или CPU NV12 кадра в `out_buf`.
+    pub fn decode_into_output(
+        &mut self,
+        compressed_nal: &[u8],
+        out_buf: &mut Vec<u8>,
+    ) -> Result<Option<DecodedFrameOutput>, DecodeError> {
+        self.decode_internal(compressed_nal, out_buf, true)
+    }
+
+    /// Подача сжатых данных NAL и декодирование в предоставленный буфер (Zero-Allocation в установившемся режиме)
+    pub fn decode_into(
+        &mut self,
+        compressed_nal: &[u8],
+        out_buf: &mut Vec<u8>,
+    ) -> Result<Option<(u32, u32, u64)>, DecodeError> {
+        match self.decode_internal(compressed_nal, out_buf, false)? {
+            Some(DecodedFrameOutput::Cpu {
+                width,
+                height,
+                decode_time_us,
+            }) => Ok(Some((width, height, decode_time_us))),
+            Some(DecodedFrameOutput::Gpu {
+                width,
+                height,
+                decode_time_us,
+                ..
+            }) => Ok(Some((width, height, decode_time_us))),
+            None => Ok(None),
+        }
     }
 
     /// Подача сжатых данных NAL и извлечение декодированного кадра (NV12)
     pub fn decode(&mut self, compressed_nal: &[u8]) -> Result<Option<DecodedFrame>, DecodeError> {
-        let mut data = Vec::with_capacity((self.width * self.height * 3 / 2) as usize);
+        let mut data = Vec::with_capacity(
+            (self.layout.visible_width * self.layout.visible_height * 3 / 2) as usize,
+        );
         if let Some((w, h, lat)) = self.decode_into(compressed_nal, &mut data)? {
             Ok(Some(DecodedFrame {
                 width: w,
@@ -492,14 +1057,107 @@ impl MftVideoDecoder {
 
 impl Drop for MftVideoDecoder {
     fn drop(&mut self) {
-        // SAFETY: Все COM-интерфейсы Media Foundation обязаны быть освобождены ДО вызова MFShutdown()
-        drop(self.reusable_in_buffer.take());
-        drop(self.reusable_in_sample.take());
+        // SAFETY: Все COM/MFT/D3D11 интерфейсы обязаны быть освобождены ДО Drop у _mf_guard и _com_guard.
+        self.input_pool.clear();
         drop(self.reusable_out_buffer.take());
         drop(self.reusable_out_sample.take());
         drop(self.decoder.take());
-        unsafe {
-            let _ = MFShutdown();
+        drop(self.d3d_manager.take());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aperture_crops_coded_1088_to_visible_1080() {
+        let mut layout = Nv12OutputLayout::from_dimensions(1920, 1088);
+        layout.stride = 2048;
+        layout.apply_aperture(0, 0, 1920, 1080);
+        assert_eq!(layout.coded_width, 1920);
+        assert_eq!(layout.coded_height, 1088);
+        assert_eq!(layout.stride, 2048);
+        assert_eq!(layout.visible_width, 1920);
+        assert_eq!(layout.visible_height, 1080);
+        assert_eq!(layout.crop_x, 0);
+        assert_eq!(layout.crop_y, 0);
+
+        // Выходящий за границы coded-кадра кроп должен игнорироваться.
+        layout.apply_aperture(0, 16, 1920, 1080);
+        assert_eq!(layout.visible_height, 1080);
+        assert_eq!(layout.crop_y, 0);
+    }
+
+    #[test]
+    fn copy_nv12_cropped_removes_stride_and_coded_bottom_rows() {
+        let layout = Nv12OutputLayout {
+            coded_width: 6,
+            coded_height: 6,
+            stride: 8,
+            visible_width: 4,
+            visible_height: 4,
+            crop_x: 2,
+            crop_y: 0,
+        };
+        // Y: 6 строк по 8 байт; UV: 3 строки по 8 байт -> 72 байта
+        let mut src = vec![0xFFu8; 8 * 6 + 8 * 3];
+        for row in 0..4usize {
+            for col in 0..4usize {
+                src[row * 8 + (2 + col)] = (row * 10 + col) as u8;
+            }
         }
+        let uv_base = 8 * 6;
+        for row in 0..2usize {
+            for col in 0..4usize {
+                src[uv_base + row * 8 + (2 + col)] = (100 + row * 10 + col) as u8;
+            }
+        }
+
+        let mut out = Vec::new();
+        copy_nv12_cropped(&src, layout, &mut out).expect("valid strided NV12 crop");
+        assert_eq!(out.len(), 4 * 4 + 4 * 2);
+        // Проверяем, что Y-строки (0..4) и UV-строки (0..2) извлечены без padding и нижних строк (4..6).
+        for row in 0..4usize {
+            for col in 0..4usize {
+                assert_eq!(out[row * 4 + col], (row * 10 + col) as u8);
+            }
+        }
+        let out_uv = 16;
+        for row in 0..2usize {
+            for col in 0..4usize {
+                assert_eq!(out[out_uv + row * 4 + col], (100 + row * 10 + col) as u8);
+            }
+        }
+    }
+
+    #[test]
+    fn copy_nv12_cropped_rejects_undersized_buffer() {
+        let layout = Nv12OutputLayout {
+            coded_width: 1920,
+            coded_height: 1088,
+            stride: 2048,
+            visible_width: 1920,
+            visible_height: 1080,
+            crop_x: 0,
+            crop_y: 0,
+        };
+        let undersized = vec![0u8; 2048 * 1080];
+        let mut out = Vec::new();
+        let err = copy_nv12_cropped(&undersized, layout, &mut out).unwrap_err();
+        assert!(matches!(err, DecodeError::ProcessOutputFailed(_)));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn com_and_mf_guards_balance_nested_init_without_leaks() {
+        let c1 = ComInitGuard::init_mta();
+        let c2 = ComInitGuard::init_mta();
+        let m1 = MfStartupGuard::startup().expect("MFStartup 1");
+        let m2 = MfStartupGuard::startup().expect("MFStartup 2");
+        drop(m2);
+        drop(m1);
+        drop(c2);
+        drop(c1);
     }
 }

@@ -66,29 +66,24 @@ impl ScreenCaptureSession {
 
     /// Получить виртуальные координаты рабочего стола (origin_x, origin_y, width, height) для монитора
     pub fn monitor_region(monitor_index: usize) -> Option<(i32, i32, u32, u32)> {
+        // Приоритет: точные границы выбранного WGC-монитора через GetMonitorInfoW(HMONITOR),
+        // чтобы индекс из `enumerate_monitors()` всегда совпадал с координатами SetCursorPos.
+        if let Some(region) = WgcCaptureSession::monitor_region(monitor_index) {
+            return Some(region);
+        }
+
+        // Резервный поиск по DXGI, если EnumDisplayMonitors недоступен
         // SAFETY: CreateDXGIFactory1 и EnumAdapters1/EnumOutputs/GetDesc безопасны при валидных COM-вызовах.
         let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory1 =
             unsafe { windows::Win32::Graphics::Dxgi::CreateDXGIFactory1().ok()? };
-        let mut adapter_idx = 0u32;
-        let mut global_idx = 0usize;
-
-        while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
-            let mut out_idx = 0u32;
-            while let Ok(output) = unsafe { adapter.EnumOutputs(out_idx) } {
-                if let Ok(desc) = unsafe { output.GetDesc() } {
-                    if global_idx == monitor_index {
-                        let rc = desc.DesktopCoordinates;
-                        let w = (rc.right - rc.left).unsigned_abs();
-                        let h = (rc.bottom - rc.top).unsigned_abs();
-                        return Some((rc.left, rc.top, w, h));
-                    }
-                    global_idx += 1;
-                }
-                out_idx += 1;
-            }
-            adapter_idx += 1;
-        }
-        None
+        let (adapter_idx, out_idx) = Self::resolve_dxgi_adapter_output(monitor_index);
+        let adapter = unsafe { factory.EnumAdapters1(adapter_idx).ok()? };
+        let output = unsafe { adapter.EnumOutputs(out_idx).ok()? };
+        let desc = unsafe { output.GetDesc().ok()? };
+        let rc = desc.DesktopCoordinates;
+        let w = (rc.right - rc.left).unsigned_abs();
+        let h = (rc.bottom - rc.top).unsigned_abs();
+        Some((rc.left, rc.top, w, h))
     }
 
     /// Запуск захвата основного дисплея с автоматическим отказоустойчивым переходом на DXGI
@@ -199,6 +194,10 @@ impl ScreenCaptureSession {
                     {
                         match capturer.acquire_frame(100) {
                             Ok(frame) => {
+                                if frame.info.LastPresentTime == 0 {
+                                    // Обновление только позиции/формы курсора без нового кадра рабочего стола
+                                    continue;
+                                }
                                 let tex_ptr = frame.texture.as_raw();
                                 let dev_ptr = capturer.device.as_raw();
                                 let fw = capturer.width;
@@ -263,7 +262,9 @@ impl ScreenCaptureSession {
     }
 
     fn resolve_dxgi_adapter_output(monitor_index: usize) -> (u32, u32) {
-        // SAFETY: CreateDXGIFactory1 и EnumAdapters1/EnumOutputs безопасны при валидных COM-вызовах.
+        let target_hmonitor = WgcCaptureSession::monitor_hmonitor(monitor_index);
+
+        // SAFETY: CreateDXGIFactory1 и EnumAdapters1/EnumOutputs/GetDesc безопасны при валидных COM-вызовах.
         if let Ok(factory) = unsafe {
             windows::Win32::Graphics::Dxgi::CreateDXGIFactory1::<
                 windows::Win32::Graphics::Dxgi::IDXGIFactory1,
@@ -271,19 +272,39 @@ impl ScreenCaptureSession {
         } {
             let mut adapter_idx = 0u32;
             let mut global_idx = 0usize;
+            let mut fallback_pair: Option<(u32, u32)> = None;
+
             while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
                 let mut out_idx = 0u32;
-                while let Ok(_output) = unsafe { adapter.EnumOutputs(out_idx) } {
-                    if global_idx == monitor_index {
-                        return (adapter_idx, out_idx);
+                while let Ok(output) = unsafe { adapter.EnumOutputs(out_idx) } {
+                    if let Some(hmon) = target_hmonitor {
+                        if let Ok(desc) = unsafe { output.GetDesc() } {
+                            if desc.Monitor == hmon {
+                                return (adapter_idx, out_idx);
+                            }
+                        }
+                    }
+                    if fallback_pair.is_none() && global_idx == monitor_index {
+                        fallback_pair = Some((adapter_idx, out_idx));
                     }
                     global_idx += 1;
                     out_idx += 1;
                 }
                 adapter_idx += 1;
             }
+
+            if let Some(pair) = fallback_pair {
+                return pair;
+            }
         }
         (0, monitor_index as u32)
+    }
+
+    /// Проверяет, закрылась ли активная сессия захвата (например, по событию WGC `on_closed`).
+    pub fn is_closed(&self) -> bool {
+        self.wgc_session
+            .as_ref()
+            .is_some_and(WgcCaptureSession::is_closed)
     }
 
     /// Остановка сессии захвата и освобождение всех системных ресурсов

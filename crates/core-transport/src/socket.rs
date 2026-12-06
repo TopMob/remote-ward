@@ -21,8 +21,10 @@ fn probe_udp_local_ip(target: &str) -> Option<std::net::Ipv4Addr> {
     }
 }
 
-/// Определение реального локального LAN IPv4-адреса в обход VPN TUN-маршрутов (например, FlClashX 198.18.0.1)
-pub fn get_local_ip() -> Option<std::net::IpAddr> {
+fn select_local_ipv4<F>(mut probe: F) -> Option<std::net::IpAddr>
+where
+    F: FnMut(&str) -> Option<std::net::Ipv4Addr>,
+{
     // Три непересекающиеся RFC 1918 цели: основной шлюз LAN выигрывает по большинству,
     // минуя публичные маршруты VPN (198.18.0.0/15) и узкие виртуальные подсети (Hyper-V 192.168.240.0/20)
     const LAN_PROBE_TARGETS: [&str; 3] =
@@ -32,7 +34,7 @@ pub fn get_local_ip() -> Option<std::net::IpAddr> {
     let mut non_vpn_fallback: Option<std::net::Ipv4Addr> = None;
 
     for target in LAN_PROBE_TARGETS {
-        if let Some(ip) = probe_udp_local_ip(target) {
+        if let Some(ip) = probe(target) {
             if is_vpn_or_special_ipv4(ip) {
                 continue;
             }
@@ -57,42 +59,124 @@ pub fn get_local_ip() -> Option<std::net::IpAddr> {
         return Some(std::net::IpAddr::V4(ip));
     }
 
-    probe_udp_local_ip("8.8.8.8:80").map(std::net::IpAddr::V4)
+    probe("8.8.8.8:80")
+        .filter(|&ip| !is_vpn_or_special_ipv4(ip))
+        .map(std::net::IpAddr::V4)
+}
+
+/// Определение реального локального LAN IPv4-адреса в обход VPN TUN-маршрутов (например, FlClashX 198.18.0.1)
+pub fn get_local_ip() -> Option<std::net::IpAddr> {
+    select_local_ipv4(probe_udp_local_ip)
+}
+
+#[cfg(windows)]
+mod win_sock {
+    use std::os::windows::io::AsRawSocket;
+
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+    const SOCKET_ERROR: i32 = -1;
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAIoctl(
+            s: usize,
+            dw_io_control_code: u32,
+            lpv_in_buffer: *const core::ffi::c_void,
+            cb_in_buffer: u32,
+            lpv_out_buffer: *mut core::ffi::c_void,
+            cb_out_buffer: u32,
+            lpcb_bytes_returned: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+            lp_completion_routine: *const core::ffi::c_void,
+        ) -> i32;
+    }
+
+    pub fn disable_udp_connreset<S: AsRawSocket>(socket: &S) -> std::io::Result<()> {
+        let new_behavior: i32 = 0; // FALSE: отключаем WSAECONNRESET при ICMP Port Unreachable
+        let mut bytes_returned: u32 = 0;
+        let raw_socket = socket.as_raw_socket() as usize;
+
+        // SAFETY: `raw_socket` получен из валидного заимствованного сокета `S: AsRawSocket`;
+        // `new_behavior` (`i32` / Win32 `BOOL`) и `bytes_returned` (`u32` / Win32 `DWORD`) —
+        // корректные стековые буферы, удовлетворяющие контракту `WSAIoctl(SIO_UDP_CONNRESET)`.
+        let rc = unsafe {
+            WSAIoctl(
+                raw_socket,
+                SIO_UDP_CONNRESET,
+                (&raw const new_behavior).cast::<core::ffi::c_void>(),
+                core::mem::size_of::<i32>() as u32,
+                core::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                core::ptr::null_mut(),
+                core::ptr::null(),
+            )
+        };
+        if rc == SOCKET_ERROR {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Низкоуровневая оптимизация любого Windows UDP-сокета (`SIO_UDP_CONNRESET`, буферы 4 МБ, QoS DSCP 46)
+#[cfg(windows)]
+pub fn optimize_udp_socket_raw<S: std::os::windows::io::AsRawSocket>(socket: &S) {
+    if let Err(e) = win_sock::disable_udp_connreset(socket) {
+        tracing::debug!("Не удалось отключить SIO_UDP_CONNRESET: {:?}", e);
+    } else {
+        tracing::trace!("Отключен SIO_UDP_CONNRESET на UDP-сокете");
+    }
+
+    let raw_sock = socket.as_raw_socket();
+    // SAFETY: `raw_sock` заимствован из живого `&S` и не передаёт владение;
+    // `borrowed` используется строго в пределах данной функции.
+    let borrowed = unsafe { std::os::windows::io::BorrowedSocket::borrow_raw(raw_sock) };
+    let sock_ref = socket2::SockRef::from(&borrowed);
+
+    // 1. Увеличиваем системный буфер приема ядра Windows до 4 МБ
+    // Это предотвращает переполнение буфера и потерю видеопакетов при микро-всплесках I-кадров
+    const BUFFER_SIZE: usize = 4 * 1024 * 1024;
+    if let Err(e) = sock_ref.set_recv_buffer_size(BUFFER_SIZE) {
+        tracing::debug!("Не удалось установить SO_RCVBUF 4MB: {:?}", e);
+    } else {
+        tracing::trace!("Установлен SO_RCVBUF: 4 МБ");
+    }
+
+    // 2. Увеличиваем буфер отправки ядра Windows до 4 МБ
+    if let Err(e) = sock_ref.set_send_buffer_size(BUFFER_SIZE) {
+        tracing::debug!("Не удалось установить SO_SNDBUF 4MB: {:?}", e);
+    } else {
+        tracing::trace!("Установлен SO_SNDBUF: 4 МБ");
+    }
+
+    // 3. Устанавливаем QoS / DSCP 46 (Expedited Forwarding, 0x2E << 2 = 0xB8)
+    // Для Wi-Fi роутеров с поддержкой WMM (802.11e) это помещает видеопакеты в аппаратную очередь AC_VI/AC_VO
+    if let Err(e) = sock_ref.set_tos(0xB8) {
+        tracing::debug!(
+            "QoS/TOS не поддерживается или ограничен групповой политикой Windows: {:?}",
+            e
+        );
+    } else {
+        tracing::trace!("Установлен QoS DSCP 46 (Expedited Forwarding) для WMM");
+    }
 }
 
 /// Низкоуровневая оптимизация UDP-сокетов Windows для стриминга сверхнизкой задержки
 pub fn optimize_udp_socket(socket: &tokio::net::UdpSocket) {
     #[cfg(windows)]
-    {
-        let sock_ref = socket2::SockRef::from(socket);
+    optimize_udp_socket_raw(socket);
+    #[cfg(not(windows))]
+    let _ = socket;
+}
 
-        // 1. Увеличиваем системный буфер приема ядра Windows до 4 МБ
-        // Это предотвращает переполнение буфера и потерю видеопакетов при микро-всплесках I-кадров
-        const BUFFER_SIZE: usize = 4 * 1024 * 1024;
-        if let Err(e) = sock_ref.set_recv_buffer_size(BUFFER_SIZE) {
-            tracing::debug!("Не удалось установить SO_RCVBUF 4MB: {:?}", e);
-        } else {
-            tracing::trace!("Установлен SO_RCVBUF: 4 МБ");
-        }
-
-        // 2. Увеличиваем буфер отправки ядра Windows до 4 МБ
-        if let Err(e) = sock_ref.set_send_buffer_size(BUFFER_SIZE) {
-            tracing::debug!("Не удалось установить SO_SNDBUF 4MB: {:?}", e);
-        } else {
-            tracing::trace!("Установлен SO_SNDBUF: 4 МБ");
-        }
-
-        // 3. Устанавливаем QoS / DSCP 46 (Expedited Forwarding, 0x2E << 2 = 0xB8)
-        // Для Wi-Fi роутеров с поддержкой WMM (802.11e) это помещает видеопакеты в аппаратную очередь AC_VI/AC_VO
-        if let Err(e) = sock_ref.set_tos(0xB8) {
-            tracing::debug!(
-                "QoS/TOS не поддерживается или ограничен групповой политикой Windows: {:?}",
-                e
-            );
-        } else {
-            tracing::trace!("Установлен QoS DSCP 46 (Expedited Forwarding) для WMM");
-        }
-    }
+/// Низкоуровневая оптимизация синхронного `std::net::UdpSocket` для стриминга сверхнизкой задержки
+pub fn optimize_std_udp_socket(socket: &std::net::UdpSocket) {
+    #[cfg(windows)]
+    optimize_udp_socket_raw(socket);
+    #[cfg(not(windows))]
+    let _ = socket;
 }
 
 #[cfg(test)]
@@ -128,5 +212,48 @@ mod tests {
                 ip
             );
         }
+    }
+
+    #[test]
+    fn test_select_local_ipv4_filters_8_8_8_8_vpn_fallback() {
+        // Only VPN / special addresses available -> must return None
+        let only_vpn = select_local_ipv4(|target| match target {
+            "8.8.8.8:80" => Some(Ipv4Addr::new(198, 18, 0, 1)),
+            _ => Some(Ipv4Addr::new(100, 64, 1, 2)),
+        });
+        assert_eq!(only_vpn, None);
+
+        // LAN probes return VPN/special, but 8.8.8.8 returns real public/non-VPN IP -> allowed
+        let public_fallback = select_local_ipv4(|target| match target {
+            "8.8.8.8:80" => Some(Ipv4Addr::new(203, 0, 113, 10)),
+            _ => Some(Ipv4Addr::new(198, 18, 0, 1)),
+        });
+        assert_eq!(
+            public_fallback,
+            Some(std::net::IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_optimize_std_udp_socket_disables_sio_udp_connreset() {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        optimize_std_udp_socket(&sock);
+        sock.set_read_timeout(Some(std::time::Duration::from_millis(30)))
+            .unwrap();
+
+        // Bind and immediately drop a peer socket so its port is closed (triggers ICMP Port Unreachable)
+        let closed_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_peer.local_addr().unwrap();
+        drop(closed_peer);
+
+        sock.send_to(b"ping", closed_addr).unwrap();
+        let mut buf = [0u8; 32];
+        let err = sock.recv_from(&mut buf).unwrap_err();
+        assert_ne!(
+            err.kind(),
+            std::io::ErrorKind::ConnectionReset,
+            "SIO_UDP_CONNRESET must be disabled on Windows UDP sockets"
+        );
     }
 }

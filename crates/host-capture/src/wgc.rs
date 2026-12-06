@@ -1,4 +1,7 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows_capture::{
     capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
     frame::Frame,
@@ -25,10 +28,13 @@ pub type OnFrameCallback = Arc<
 
 struct WgcFlags {
     callback: OnFrameCallback,
+    closed: Arc<AtomicBool>,
 }
 
 struct WgcCaptureHandler {
     callback: OnFrameCallback,
+    closed: Arc<AtomicBool>,
+    last_warn_at: Option<Instant>,
 }
 
 impl GraphicsCaptureApiHandler for WgcCaptureHandler {
@@ -38,6 +44,8 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
         Ok(Self {
             callback: ctx.flags.callback,
+            closed: ctx.flags.closed,
+            last_warn_at: None,
         })
     }
 
@@ -56,12 +64,22 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
         let device_raw: *mut std::ffi::c_void = unsafe { std::mem::transmute_copy(frame.device()) };
 
         if let Err(e) = (self.callback)(texture_raw, device_raw, width, height) {
-            tracing::warn!("Ошибка в колбэке кадра WGC: {:?}", e);
+            let now = Instant::now();
+            let should_warn = self
+                .last_warn_at
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(2));
+            if should_warn {
+                self.last_warn_at = Some(now);
+                tracing::warn!("Ошибка в колбэке кадра WGC: {:?}", e);
+            } else {
+                tracing::trace!("Ошибка в колбэке кадра WGC: {:?}", e);
+            }
         }
         Ok(())
     }
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
+        self.closed.store(true, Ordering::SeqCst);
         tracing::info!("WGC Capture session closed");
         Ok(())
     }
@@ -71,20 +89,76 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
 pub struct WgcCaptureSession {
     capture_control:
         Option<CaptureControl<WgcCaptureHandler, Box<dyn std::error::Error + Send + Sync>>>,
+    closed: Arc<AtomicBool>,
     pub width: u32,
     pub height: u32,
 }
 
 impl WgcCaptureSession {
+    /// Запрос границ монитора `(origin_x, origin_y, width, height)` по Win32 `HMONITOR`.
+    pub fn query_monitor_bounds(hmonitor: HMONITOR) -> Option<(i32, i32, u32, u32)> {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `mi` инициализирован корректным `cbSize`, `GetMonitorInfoW` безопасен для любого HMONITOR.
+        let ok = unsafe { GetMonitorInfoW(hmonitor, &mut mi) }.as_bool();
+        if !ok {
+            return None;
+        }
+        let rc = mi.rcMonitor;
+        let w = (rc.right - rc.left).unsigned_abs();
+        let h = (rc.bottom - rc.top).unsigned_abs();
+        if w == 0 || h == 0 {
+            return None;
+        }
+        Some((rc.left, rc.top, w, h))
+    }
+
+    fn resolve_wgc_monitor(monitor_index: usize) -> Result<Monitor, CaptureError> {
+        let all_monitors = Monitor::enumerate().ok();
+        if let Some(ref list) = all_monitors {
+            if monitor_index < list.len() {
+                return Ok(list[monitor_index]);
+            } else if !list.is_empty() {
+                return Err(CaptureError::OutputNotFound(monitor_index as u32));
+            }
+        }
+        Monitor::primary()
+            .map_err(|e| CaptureError::InitializationFailed(format!("Монитор не найден: {:?}", e)))
+    }
+
+    /// Получить Win32 `HMONITOR` для указанного индекса монитора в порядке `EnumDisplayMonitors`.
+    pub fn monitor_hmonitor(monitor_index: usize) -> Option<HMONITOR> {
+        Self::resolve_wgc_monitor(monitor_index)
+            .ok()
+            .map(|m| HMONITOR(m.as_raw_hmonitor()))
+    }
+
+    /// Получить виртуальные координаты `(origin_x, origin_y, width, height)` через `GetMonitorInfoW`.
+    pub fn monitor_region(monitor_index: usize) -> Option<(i32, i32, u32, u32)> {
+        let hmon = Self::monitor_hmonitor(monitor_index)?;
+        Self::query_monitor_bounds(hmon)
+    }
+
     /// Получить список всех доступных мониторов системы (индекс, ширина, высота)
     pub fn enumerate_monitors() -> Result<Vec<(usize, u32, u32)>, CaptureError> {
         let monitors = Monitor::enumerate().map_err(|e| {
             CaptureError::InitializationFailed(format!("Ошибка перечисления мониторов: {:?}", e))
         })?;
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity(monitors.len());
         for (i, m) in monitors.into_iter().enumerate() {
-            let w = m.width().unwrap_or(1920);
-            let h = m.height().unwrap_or(1080);
+            let bounds = Self::query_monitor_bounds(HMONITOR(m.as_raw_hmonitor()));
+            let w = m
+                .width()
+                .ok()
+                .or_else(|| bounds.map(|b| b.2))
+                .unwrap_or(1920);
+            let h = m
+                .height()
+                .ok()
+                .or_else(|| bounds.map(|b| b.3))
+                .unwrap_or(1080);
             result.push((i, w, h));
         }
         Ok(result)
@@ -123,31 +197,25 @@ impl WgcCaptureSession {
             + Sync
             + 'static,
     {
-        let all_monitors = Monitor::enumerate().ok();
-        let monitor = if let Some(ref list) = all_monitors {
-            if monitor_index < list.len() {
-                list[monitor_index]
-            } else if list.is_empty() {
-                Monitor::primary().map_err(|e| {
-                    CaptureError::InitializationFailed(format!("Монитор не найден: {:?}", e))
-                })?
-            } else {
-                return Err(CaptureError::OutputNotFound(monitor_index as u32));
-            }
-        } else {
-            Monitor::primary().map_err(|e| {
-                CaptureError::InitializationFailed(format!("Монитор не найден: {:?}", e))
-            })?
-        };
-
+        let monitor = Self::resolve_wgc_monitor(monitor_index)?;
+        let bounds = Self::query_monitor_bounds(HMONITOR(monitor.as_raw_hmonitor()));
         let width = monitor
             .width()
-            .map_err(|e| CaptureError::InitializationFailed(format!("Ширина монитора: {:?}", e)))?;
+            .ok()
+            .or_else(|| bounds.map(|b| b.2))
+            .ok_or_else(|| {
+                CaptureError::InitializationFailed("Не удалось определить ширину монитора".into())
+            })?;
         let height = monitor
             .height()
-            .map_err(|e| CaptureError::InitializationFailed(format!("Высота монитора: {:?}", e)))?;
+            .ok()
+            .or_else(|| bounds.map(|b| b.3))
+            .ok_or_else(|| {
+                CaptureError::InitializationFailed("Не удалось определить высоту монитора".into())
+            })?;
 
         let cb_arc: OnFrameCallback = Arc::new(callback);
+        let closed = Arc::new(AtomicBool::new(false));
 
         let cursor_setting = if with_cursor {
             CursorCaptureSettings::WithCursor
@@ -163,7 +231,10 @@ impl WgcCaptureSession {
             MinimumUpdateIntervalSettings::Default,
             DirtyRegionSettings::Default,
             ColorFormat::Bgra8,
-            WgcFlags { callback: cb_arc },
+            WgcFlags {
+                callback: cb_arc,
+                closed: Arc::clone(&closed),
+            },
         );
 
         let capture_control = WgcCaptureHandler::start_free_threaded(settings).map_err(|e| {
@@ -172,9 +243,15 @@ impl WgcCaptureSession {
 
         Ok(Self {
             capture_control: Some(capture_control),
+            closed,
             width,
             height,
         })
+    }
+
+    /// Проверяет, был ли вызван `on_closed` для этой WGC-сессии.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     /// Остановка сессии захвата
@@ -188,5 +265,23 @@ impl WgcCaptureSession {
 impl Drop for WgcCaptureSession {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wgc_handler_on_closed_sets_flag() {
+        let closed = Arc::new(AtomicBool::new(false));
+        let mut handler = WgcCaptureHandler {
+            callback: Arc::new(|_, _, _, _| Ok(())),
+            closed: Arc::clone(&closed),
+            last_warn_at: None,
+        };
+        assert!(!closed.load(Ordering::Acquire));
+        handler.on_closed().expect("on_closed must succeed");
+        assert!(closed.load(Ordering::Acquire));
     }
 }

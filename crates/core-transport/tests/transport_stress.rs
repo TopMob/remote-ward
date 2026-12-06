@@ -1,5 +1,5 @@
 use core_protocol::{FramePacketizer, DEFAULT_MAX_PAYLOAD_SIZE};
-use core_transport::{is_newer_frame, FrameReassembler, NackBuffer};
+use core_transport::{is_newer_frame, FrameReassembler, NackBuffer, ReassembledFrame};
 use std::time::{Duration, Instant};
 
 /// Simple deterministic pseudo-random generator (Xorshift32) for reproducible stress testing
@@ -502,4 +502,192 @@ fn test_sequence_number_rollover_stress() {
     }
 
     println!("    60 frames cleanly reassembled across u32::MAX rollover boundary!");
+}
+
+#[test]
+fn test_keyframe_nack_recovery_with_interleaved_newer_pframes() {
+    println!("\n================================================================================");
+    println!(" [REGRESSION #7] Interleaved Keyframe NACK Recovery & Newer Keyframe Eviction");
+    println!("================================================================================");
+
+    let session_id = 0xCAFE_F00D_0007_0001u64;
+    let mut reassembler = FrameReassembler::new(Duration::from_millis(100));
+    reassembler.set_expected_session_id(Some(session_id));
+    let mut nack_buffer = NackBuffer::new();
+
+    // 1. Large IDR keyframe N=100 (~95 KB, ~69 UDP packets) loses 2 packets in transit.
+    let kf_id = 100u32;
+    let kf_data: Vec<u8> = (0..95_000usize)
+        .map(|i| ((i * 7 + 3) & 0xFF) as u8)
+        .collect();
+    let kf_packets = FramePacketizer::packetize_to_datagrams(
+        session_id,
+        kf_id,
+        100_000,
+        true,
+        &kf_data,
+        DEFAULT_MAX_PAYLOAD_SIZE,
+    );
+    assert!(kf_packets.len() > 20);
+
+    nack_buffer.begin_frame(kf_id);
+    for (idx, pkt) in kf_packets.iter().enumerate() {
+        nack_buffer.buffer_packet(kf_id, idx as u16, pkt.clone());
+    }
+
+    let dropped = [12u16, 41u16];
+    for (idx, pkt) in kf_packets.iter().enumerate() {
+        if !dropped.contains(&(idx as u16)) {
+            assert!(reassembler.process_packet(pkt).unwrap().is_none());
+        }
+    }
+    assert_eq!(reassembler.get_missing_packets(kf_id), Some(vec![12, 41]));
+
+    // 2. While NACK is in flight (1 RTT), two smaller P-frames (101, 102) arrive completely.
+    for p_id in [101u32, 102u32] {
+        let p_data = vec![(p_id & 0xFF) as u8; 10_000];
+        let p_packets = FramePacketizer::packetize_to_datagrams(
+            session_id,
+            p_id,
+            (p_id as u64) * 16_666,
+            false,
+            &p_data,
+            DEFAULT_MAX_PAYLOAD_SIZE,
+        );
+        let mut p_done = None;
+        for pkt in &p_packets {
+            if let Some(rf) = reassembler.process_packet(pkt).unwrap() {
+                p_done = Some(rf);
+            }
+        }
+        let rf = p_done.expect("Interleaved P-frame must complete");
+        assert_eq!(rf.frame_id, p_id);
+        assert!(!rf.is_keyframe);
+    }
+
+    // 3. NACK retransmits for keyframe N=100 arrive and MUST complete N=100 bit-exactly.
+    let missing = reassembler
+        .get_missing_packets(kf_id)
+        .expect("Keyframe N must remain tracked for NACK recovery");
+    assert_eq!(missing, vec![12, 41]);
+
+    let retransmits = nack_buffer.get_packets_for_nack(kf_id, &missing);
+    assert_eq!(retransmits.len(), 2);
+
+    let mut kf_done = None;
+    for pkt in &retransmits {
+        if let Some(rf) = reassembler.process_packet(pkt).unwrap() {
+            kf_done = Some(rf);
+        }
+    }
+    let recovered_kf = kf_done.expect("Keyframe N must complete after NACK retransmit");
+    assert_eq!(recovered_kf.frame_id, kf_id);
+    assert!(recovered_kf.is_keyframe);
+    assert_eq!(recovered_kf.data, kf_data);
+
+    // 4. Duplicate packet for already-completed keyframe N=100 must be dropped.
+    assert!(reassembler
+        .process_packet(&kf_packets[0])
+        .unwrap()
+        .is_none());
+    assert_eq!(reassembler.get_missing_packets(kf_id), None);
+
+    // 5. Newer keyframe N+2=202 completing must evict incomplete older keyframe 200 & P-frame 201.
+    let kf200_pkts = FramePacketizer::packetize_to_datagrams(
+        session_id,
+        200,
+        200_000,
+        true,
+        &vec![0xAA; 40_000],
+        DEFAULT_MAX_PAYLOAD_SIZE,
+    );
+    let p201_pkts = FramePacketizer::packetize_to_datagrams(
+        session_id,
+        201,
+        216_666,
+        false,
+        &vec![0xBB; 15_000],
+        DEFAULT_MAX_PAYLOAD_SIZE,
+    );
+    for pkt in &kf200_pkts[..kf200_pkts.len() - 1] {
+        assert!(reassembler.process_packet(pkt).unwrap().is_none());
+    }
+    for pkt in &p201_pkts[..p201_pkts.len() - 1] {
+        assert!(reassembler.process_packet(pkt).unwrap().is_none());
+    }
+    assert!(reassembler.get_missing_packets(200).is_some());
+    assert!(reassembler.get_missing_packets(201).is_some());
+
+    let kf202_data = vec![0xCC; 30_000];
+    let kf202_pkts = FramePacketizer::packetize_to_datagrams(
+        session_id,
+        202,
+        233_333,
+        true,
+        &kf202_data,
+        DEFAULT_MAX_PAYLOAD_SIZE,
+    );
+    let mut kf202_done = None;
+    for pkt in &kf202_pkts {
+        if let Some(rf) = reassembler.process_packet(pkt).unwrap() {
+            kf202_done = Some(rf);
+        }
+    }
+    let rf202 = kf202_done.expect("Newer keyframe 202 must complete");
+    assert_eq!(rf202.frame_id, 202);
+    assert_eq!(rf202.data, kf202_data);
+
+    // Older incomplete frames 200 & 201 must be cleanly evicted (no zombies, no NACKs).
+    assert_eq!(reassembler.get_missing_packets(200), None);
+    assert_eq!(reassembler.get_missing_packets(201), None);
+    assert!(reassembler
+        .process_packet(kf200_pkts.last().unwrap())
+        .unwrap()
+        .is_none());
+    assert!(reassembler
+        .process_packet(p201_pkts.last().unwrap())
+        .unwrap()
+        .is_none());
+    assert_eq!(reassembler.get_missing_packets(200), None);
+    assert_eq!(reassembler.get_missing_packets(201), None);
+}
+
+#[test]
+fn test_process_packet_into_zero_allocation_reuse_stress() {
+    let session_id = 0xBEEF_CAFE_0032_0001u64;
+    let mut reassembler = FrameReassembler::new(Duration::from_millis(100));
+    reassembler.set_expected_session_id(Some(session_id));
+
+    let mut reusable = ReassembledFrame::default();
+    reusable.data.reserve(128 * 1024);
+    let initial_ptr = reusable.data.as_ptr();
+    let initial_cap = reusable.data.capacity();
+
+    let mut pkt_pool: Vec<Vec<u8>> = Vec::new();
+    for frame_id in 0..200u32 {
+        let is_kf = frame_id % 30 == 0;
+        let frame_size = if is_kf { 90_000 } else { 24_000 };
+        let frame_data = vec![(frame_id & 0xFF) as u8; frame_size];
+        let pkt_count = FramePacketizer::packetize_into_pool(
+            session_id,
+            frame_id,
+            (frame_id as u64) * 16_666,
+            is_kf,
+            &frame_data,
+            DEFAULT_MAX_PAYLOAD_SIZE,
+            &mut pkt_pool,
+        );
+
+        let mut completed = false;
+        for pkt in &pkt_pool[..pkt_count] {
+            if reassembler.process_packet_into(pkt, &mut reusable).unwrap() {
+                completed = true;
+            }
+        }
+        assert!(completed, "Frame {} must complete", frame_id);
+        assert_eq!(reusable.frame_id, frame_id);
+        assert_eq!(reusable.data, frame_data);
+        assert_eq!(reusable.data.as_ptr(), initial_ptr);
+        assert_eq!(reusable.data.capacity(), initial_cap);
+    }
 }

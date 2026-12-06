@@ -15,7 +15,8 @@ use std::collections::VecDeque;
 pub const MAX_FRAMES_BUFFERED: usize = 8;
 
 /// Максимальное количество пакетов, которые NACK-буфер хранит на кадр
-pub const MAX_PACKETS_PER_FRAME: usize = 512;
+/// (согласовано с `core_protocol::MAX_PACKETS_PER_FRAME`)
+pub const MAX_PACKETS_PER_FRAME: usize = core_protocol::MAX_PACKETS_PER_FRAME;
 
 // ─── Серверная сторона ───────────────────────────────────────────────────────
 
@@ -30,6 +31,7 @@ pub struct BufferedPacket {
 struct NackFrameSlot {
     frame_id: u32,
     packet_count: usize,
+    overflow_logged: bool,
     packets: Vec<BufferedPacket>,
 }
 
@@ -67,6 +69,7 @@ impl NackBuffer {
             if let Some(mut recycled) = self.frames.pop_front() {
                 recycled.frame_id = frame_id;
                 recycled.packet_count = 0;
+                recycled.overflow_logged = false;
                 self.frames.push_back(recycled);
                 return;
             }
@@ -74,6 +77,7 @@ impl NackBuffer {
         self.frames.push_back(NackFrameSlot {
             frame_id,
             packet_count: 0,
+            overflow_logged: false,
             packets: Vec::with_capacity(32),
         });
     }
@@ -89,7 +93,18 @@ impl NackBuffer {
             return;
         };
 
-        if slot.packet_count >= MAX_PACKETS_PER_FRAME {
+        if slot.packet_count >= MAX_PACKETS_PER_FRAME
+            || (packet_index as usize) >= MAX_PACKETS_PER_FRAME
+        {
+            if !slot.overflow_logged {
+                slot.overflow_logged = true;
+                tracing::warn!(
+                    "[NACK] Кадр #{} превысил лимит {} пакетов (packet_index={}), хвост не сохраняется в NackBuffer",
+                    frame_id,
+                    MAX_PACKETS_PER_FRAME,
+                    packet_index
+                );
+            }
             return;
         }
 
@@ -140,11 +155,7 @@ impl NackBuffer {
         {
             let active = &slot.packets[..slot.packet_count];
             for &idx in missing_indices {
-                if let Some(pkt) = active
-                    .get(idx as usize)
-                    .filter(|p| p.packet_index == idx)
-                    .or_else(|| active.iter().find(|p| p.packet_index == idx))
-                {
+                if let Some(pkt) = active.get(idx as usize).filter(|p| p.packet_index == idx) {
                     result.push(pkt.datagram.clone());
                 }
             }
@@ -153,7 +164,7 @@ impl NackBuffer {
         result
     }
 
-    /// Вызвать замыкание для каждого найденного по NACK пакета без промежуточных аллокаций
+    /// Вызвать замыкание для каждого найденного по NACK пакета без промежуточных аллокаций (O(1) прямой индекс)
     pub fn for_each_packet_for_nack<F>(
         &self,
         frame_id: u32,
@@ -172,11 +183,7 @@ impl NackBuffer {
         {
             let active = &slot.packets[..slot.packet_count];
             for &idx in missing_indices {
-                if let Some(pkt) = active
-                    .get(idx as usize)
-                    .filter(|p| p.packet_index == idx)
-                    .or_else(|| active.iter().find(|p| p.packet_index == idx))
-                {
+                if let Some(pkt) = active.get(idx as usize).filter(|p| p.packet_index == idx) {
                     f(&pkt.datagram);
                     sent += 1;
                 }
@@ -287,5 +294,39 @@ mod tests {
         assert_eq!(found[1], vec![20u8; 8]);
         // Слот сохранил выделенный вектор на 5 пакетов
         assert_eq!(buffer.frames.back().unwrap().packets.len(), 5);
+    }
+
+    #[test]
+    fn test_nack_buffer_protects_tail_up_to_2048_packets() {
+        assert_eq!(MAX_PACKETS_PER_FRAME, core_protocol::MAX_PACKETS_PER_FRAME);
+        let mut buffer = NackBuffer::new();
+        buffer.begin_frame(1);
+
+        for idx in 0..1500u16 {
+            buffer.buffer_packet_slice(1, idx, &idx.to_be_bytes());
+        }
+        // Oversize index beyond 2048 is cleanly rejected without panicking
+        buffer.buffer_packet_slice(1, MAX_PACKETS_PER_FRAME as u16, &[0xFF, 0xFF]);
+
+        let found = buffer.get_packets_for_nack(1, &[0, 511, 512, 1024, 1499]);
+        assert_eq!(found.len(), 5);
+        assert_eq!(found[2], 512u16.to_be_bytes());
+        assert_eq!(found[4], 1499u16.to_be_bytes());
+    }
+
+    #[test]
+    fn test_for_each_packet_for_nack_direct_lookup_ignores_invalid_indices() {
+        let mut buffer = NackBuffer::new();
+        buffer.begin_frame(5);
+        buffer.buffer_packet_slice(5, 0, &[10]);
+        buffer.buffer_packet_slice(5, 1, &[20]);
+        buffer.buffer_packet_slice(5, 2, &[30]);
+
+        let mut collected = Vec::new();
+        let count = buffer.for_each_packet_for_nack(5, &[0, 9999, 2, 2048], |pkt| {
+            collected.push(pkt[0]);
+        });
+        assert_eq!(count, 2);
+        assert_eq!(collected, vec![10, 30]);
     }
 }

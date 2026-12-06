@@ -9,9 +9,9 @@ pub mod timer;
 
 pub use congestion::{CongestionConfig, CongestionController};
 pub use nack::NackBuffer;
-pub use pacer::PacketPacer;
+pub use pacer::{BurstSchedule, PacketPacer};
 pub use reassembler::{is_newer_frame, FrameReassembler, ReassembledFrame};
-pub use sender::PacedSender;
+pub use sender::{NackRateLimitConfig, PacedSender};
 pub use socket::{get_local_ip, optimize_udp_socket};
 pub use stun::{build_binding_request, parse_binding_response, StunError, DEFAULT_STUN_SERVERS};
 pub use timer::ScopedTimerPeriod;

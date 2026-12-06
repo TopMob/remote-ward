@@ -8,14 +8,355 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use windows::core::{GUID, HRESULT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEXTENSIBLE,
+    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX,
+    WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_MULTITHREADED,
 };
+use windows::Win32::System::Threading::WaitForSingleObject;
+
+const TARGET_SAMPLE_RATE: u32 = 48_000;
+/// Максимальный размер полезной нагрузки аудио-чанка (кратен 4 байтам = 340 стерео-сэмплов i16),
+/// гарантированно помещается в MTU 1380 Б (`DatagramHeader` + payload) и в клиентский буфер 2048 Б.
+const MAX_AUDIO_CHUNK_BYTES: usize = 1360;
+const MAX_AUDIO_CHUNK_I16: usize = MAX_AUDIO_CHUNK_BYTES / std::mem::size_of::<i16>();
+
+const WAVE_FORMAT_PCM_TAG: u16 = 1;
+const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
+const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
+const AUDCLNT_BUFFERFLAGS_SILENT_FLAG: u32 = 1;
+
+const KSDATAFORMAT_SUBTYPE_PCM_GUID: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_GUID: GUID =
+    GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+
+const INITIAL_REINIT_BACKOFF_MS: u64 = 100;
+const MAX_REINIT_BACKOFF_MS: u64 = 2000;
+const MAX_CONSECUTIVE_REINIT_FAILURES: u32 = 20;
+const HRESULT_ERROR_NOT_FOUND: HRESULT = HRESULT(0x8007_0490_u32 as i32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SampleFormat {
+    Float32,
+    Pcm16,
+    Pcm24,
+    Pcm32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ValidatedWaveFormat {
+    sample_rate: u32,
+    channels: usize,
+    block_align: usize,
+    bits_per_sample: u16,
+    sample_format: SampleFormat,
+}
+
+struct CoTaskMemGuard(*mut std::ffi::c_void);
+
+impl Drop for CoTaskMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Указатель получен из `IAudioClient::GetMixFormat()` и выделен COM-аллокатором.
+            unsafe {
+                CoTaskMemFree(Some(self.0));
+            }
+        }
+    }
+}
+
+struct ComInitGuard {
+    initialized: bool,
+}
+
+impl ComInitGuard {
+    fn init_mta() -> Self {
+        // SAFETY: Инициализируем MTA-апартамент в выделенном рабочем потоке WASAPI.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self {
+            initialized: hr.is_ok(),
+        }
+    }
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            // SAFETY: Вызываем CoUninitialize строго парно только при успешном CoInitializeEx.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+struct EventHandleGuard(HANDLE);
+
+impl EventHandleGuard {
+    fn create_auto_reset() -> Option<Self> {
+        // Объявляем Win32 `CreateEventW` напрямую (в `windows` crate оно закрыто фичей `Win32_Security`
+        // из-за типа `SECURITY_ATTRIBUTES`, хотя здесь передаётся `NULL`).
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateEventW(
+                lp_event_attributes: *const std::ffi::c_void,
+                b_manual_reset: i32,
+                b_initial_state: i32,
+                lp_name: *const u16,
+            ) -> *mut std::ffi::c_void;
+        }
+
+        // SAFETY: Передаём null-атрибуты безопасности и имя, `bManualReset=0` (auto-reset), `bInitialState=0`.
+        let raw = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        let handle = HANDLE(raw);
+        (!handle.is_invalid()).then_some(Self(handle))
+    }
+}
+
+impl Drop for EventHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` — валидный Win32 event HANDLE, созданный через `CreateEventW`.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Валидация `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` перед разыменованием расширенных полей и декодированием PCM/Float.
+fn validate_wave_format(pwfx_ptr: *const WAVEFORMATEX) -> Result<ValidatedWaveFormat, String> {
+    if pwfx_ptr.is_null() {
+        return Err("GetMixFormat вернул null указатель WAVEFORMATEX".into());
+    }
+
+    // SAFETY: `pwfx_ptr` проверен на null и указывает минимум на заголовок `WAVEFORMATEX`.
+    let wfx = unsafe { std::ptr::read_unaligned(pwfx_ptr) };
+    let format_tag = wfx.wFormatTag;
+    let channels_u16 = wfx.nChannels;
+    let sample_rate = wfx.nSamplesPerSec;
+    let block_align_u16 = wfx.nBlockAlign;
+    let bits_per_sample = wfx.wBitsPerSample;
+    let cb_size = wfx.cbSize;
+
+    if sample_rate == 0 {
+        return Err("Некорректная частота дискретизации nSamplesPerSec == 0".into());
+    }
+    if channels_u16 == 0 {
+        return Err("Некорректное число каналов nChannels == 0".into());
+    }
+    if block_align_u16 == 0 {
+        return Err("Некорректное выравнивание блока nBlockAlign == 0".into());
+    }
+
+    let min_extensible_cb_size =
+        (std::mem::size_of::<WAVEFORMATEXTENSIBLE>() - std::mem::size_of::<WAVEFORMATEX>()) as u16;
+
+    let sample_format = match format_tag {
+        WAVE_FORMAT_PCM_TAG => match bits_per_sample {
+            16 => SampleFormat::Pcm16,
+            24 => SampleFormat::Pcm24,
+            32 => SampleFormat::Pcm32,
+            other => {
+                return Err(format!(
+                    "Неподдерживаемая разрядность PCM: wBitsPerSample={}",
+                    other
+                ));
+            }
+        },
+        WAVE_FORMAT_IEEE_FLOAT_TAG => {
+            if bits_per_sample != 32 {
+                return Err(format!(
+                    "Некорректная разрядность IEEE Float: ожидалось 32, получено {}",
+                    bits_per_sample
+                ));
+            }
+            SampleFormat::Float32
+        }
+        WAVE_FORMAT_EXTENSIBLE_TAG => {
+            if cb_size < min_extensible_cb_size {
+                return Err(format!(
+                    "WAVEFORMATEXTENSIBLE cbSize={} меньше требуемых {} байт",
+                    cb_size, min_extensible_cb_size
+                ));
+            }
+            // SAFETY: `cbSize >= 22` подтверждает, что буфер вмещает полный `WAVEFORMATEXTENSIBLE`.
+            let ext_ptr = pwfx_ptr as *const WAVEFORMATEXTENSIBLE;
+            let sub_format = unsafe { std::ptr::addr_of!((*ext_ptr).SubFormat).read_unaligned() };
+
+            if sub_format == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_GUID {
+                if bits_per_sample != 32 {
+                    return Err(format!(
+                        "Некорректная разрядность EXTENSIBLE IEEE Float: {}",
+                        bits_per_sample
+                    ));
+                }
+                SampleFormat::Float32
+            } else if sub_format == KSDATAFORMAT_SUBTYPE_PCM_GUID {
+                match bits_per_sample {
+                    16 => SampleFormat::Pcm16,
+                    24 => SampleFormat::Pcm24,
+                    32 => SampleFormat::Pcm32,
+                    other => {
+                        return Err(format!(
+                            "Неподдерживаемая разрядность EXTENSIBLE PCM: {}",
+                            other
+                        ));
+                    }
+                }
+            } else {
+                return Err(format!(
+                    "Неподдерживаемый SubFormat WAVEFORMATEXTENSIBLE: {:?}",
+                    sub_format
+                ));
+            }
+        }
+        other => {
+            return Err(format!("Неподдерживаемый wFormatTag: {:#06x}", other));
+        }
+    };
+
+    let channels = usize::from(channels_u16);
+    let bytes_per_sample = usize::from(bits_per_sample) / 8;
+    let expected_block_align = channels.saturating_mul(bytes_per_sample);
+    let block_align = usize::from(block_align_u16);
+    if block_align != expected_block_align {
+        return Err(format!(
+            "Несоответствие nBlockAlign={} ожидаемому размеру кадра {}",
+            block_align, expected_block_align
+        ));
+    }
+
+    Ok(ValidatedWaveFormat {
+        sample_rate,
+        channels,
+        block_align,
+        bits_per_sample,
+        sample_format,
+    })
+}
+
+/// Поточный zero-allocation ресемплер стерео i16 PCM (линейная интерполяция в 48 кГц).
+struct LinearStereoResampler {
+    src_rate: u32,
+    step: f64,
+    pos: f64,
+    prev_frame: [i16; 2],
+    has_prev: bool,
+}
+
+impl LinearStereoResampler {
+    fn new(src_rate: u32) -> Self {
+        let safe_src = src_rate.max(1);
+        Self {
+            src_rate: safe_src,
+            step: f64::from(safe_src) / f64::from(TARGET_SAMPLE_RATE),
+            pos: 0.0,
+            prev_frame: [0, 0],
+            has_prev: false,
+        }
+    }
+
+    #[inline]
+    fn lerp_i16(a: i16, b: i16, frac: f64) -> i16 {
+        let v = f64::from(a) + (f64::from(b) - f64::from(a)) * frac;
+        v.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+    }
+
+    fn resample_into(&mut self, input_stereo: &[i16], out: &mut Vec<i16>) {
+        out.clear();
+        let n = input_stereo.len() / 2;
+        if n == 0 {
+            return;
+        }
+        if self.src_rate == TARGET_SAMPLE_RATE {
+            out.extend_from_slice(&input_stereo[..n * 2]);
+            return;
+        }
+
+        while self.has_prev && self.pos < 0.0 {
+            let frac = (self.pos + 1.0).clamp(0.0, 1.0);
+            out.push(Self::lerp_i16(self.prev_frame[0], input_stereo[0], frac));
+            out.push(Self::lerp_i16(self.prev_frame[1], input_stereo[1], frac));
+            self.pos += self.step;
+        }
+
+        if self.pos < 0.0 {
+            self.pos = 0.0;
+        }
+
+        loop {
+            let idx = self.pos.floor() as usize;
+            if idx + 1 >= n {
+                break;
+            }
+            let frac = self.pos - (idx as f64);
+            let base = idx * 2;
+            out.push(Self::lerp_i16(
+                input_stereo[base],
+                input_stereo[base + 2],
+                frac,
+            ));
+            out.push(Self::lerp_i16(
+                input_stereo[base + 1],
+                input_stereo[base + 3],
+                frac,
+            ));
+            self.pos += self.step;
+        }
+
+        let last_base = (n - 1) * 2;
+        self.prev_frame = [input_stereo[last_base], input_stereo[last_base + 1]];
+        self.has_prev = true;
+        self.pos -= n as f64;
+    }
+}
+
+#[inline]
+fn emit_audio_chunks<F>(pcm_i16: &[i16], base_timestamp_us: u64, callback: &mut F)
+where
+    F: FnMut(&[u8], u64),
+{
+    let total_stereo_samples = pcm_i16.len() / 2;
+    if total_stereo_samples == 0 {
+        return;
+    }
+
+    let even_len = total_stereo_samples * 2;
+    let frames_per_chunk = MAX_AUDIO_CHUNK_I16 / 2;
+    for (chunk_idx, chunk) in pcm_i16[..even_len].chunks(MAX_AUDIO_CHUNK_I16).enumerate() {
+        let frame_offset = (chunk_idx * frames_per_chunk) as u64;
+        let chunk_ts_us =
+            base_timestamp_us + (frame_offset * 1_000_000) / u64::from(TARGET_SAMPLE_RATE);
+
+        // SAFETY: `chunk` — непрерывный выровненный срез `i16`, преобразование в `&[u8]`
+        // на Little-Endian x86_64 безопасно и имеет длину `chunk.len() * 2 <= MAX_AUDIO_CHUNK_BYTES`.
+        let byte_slice = unsafe {
+            std::slice::from_raw_parts(chunk.as_ptr() as *const u8, std::mem::size_of_val(chunk))
+        };
+        callback(byte_slice, chunk_ts_us);
+    }
+}
+
+#[inline]
+fn is_recoverable_wasapi_hresult(hr: HRESULT) -> bool {
+    hr == AUDCLNT_E_DEVICE_INVALIDATED
+        || hr == AUDCLNT_E_SERVICE_NOT_RUNNING
+        || hr == HRESULT_ERROR_NOT_FOUND
+}
+
+enum SessionOutcome {
+    Stopped,
+    Reinitialize { reason: String, had_audio: bool },
+    Fatal(Box<dyn std::error::Error + Send + Sync>),
+}
 
 pub struct WasapiAudioCapture {
     is_running: Arc<AtomicBool>,
@@ -24,8 +365,23 @@ pub struct WasapiAudioCapture {
 
 impl WasapiAudioCapture {
     /// Запуск фонового потока захвата звука Windows
-    pub fn start<F>(mut callback: F) -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
+    pub fn start<F>(callback: F) -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
     where
+        F: FnMut(&[u8], u64) + Send + 'static,
+    {
+        Self::start_with_active_check(|| true, callback)
+    }
+
+    /// Запуск фонового потока захвата звука Windows с проверкой активности клиента.
+    ///
+    /// Когда `is_active()` возвращает `false`, устаревшие WASAPI-пакеты сбрасываются через
+    /// `ReleaseBuffer` без декодирования/ресемплинга PCM.
+    pub fn start_with_active_check<A, F>(
+        mut is_active: A,
+        mut callback: F,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
+    where
+        A: FnMut() -> bool + Send + 'static,
         F: FnMut(&[u8], u64) + Send + 'static,
     {
         let is_running = Arc::new(AtomicBool::new(true));
@@ -34,16 +390,12 @@ impl WasapiAudioCapture {
         let thread_handle = std::thread::Builder::new()
             .name("audio-capture".into())
             .spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
+                let _com_guard = ComInitGuard::init_mta();
 
-                if let Err(e) = Self::run_capture_loop(&is_running_clone, &mut callback) {
+                if let Err(e) =
+                    Self::run_capture_loop(&is_running_clone, &mut is_active, &mut callback)
+                {
                     tracing::warn!("Цикл захвата аудио WASAPI завершен с ошибкой: {:?}", e);
-                }
-
-                unsafe {
-                    CoUninitialize();
                 }
             })?;
 
@@ -53,184 +405,407 @@ impl WasapiAudioCapture {
         })
     }
 
-    fn run_capture_loop<F>(
+    fn run_capture_loop<A, F>(
         is_running: &AtomicBool,
+        is_active: &mut A,
         callback: &mut F,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     where
+        A: FnMut() -> bool,
         F: FnMut(&[u8], u64),
     {
+        let mut stereo_i16_buf: Vec<i16> = Vec::with_capacity(8192);
+        let mut resampled_i16_buf: Vec<i16> = Vec::with_capacity(8192);
+        let start_instant = Instant::now();
+        let mut backoff_ms = INITIAL_REINIT_BACKOFF_MS;
+        let mut consecutive_failures: u32 = 0;
+
+        while is_running.load(Ordering::Relaxed) {
+            match Self::capture_wasapi_session(
+                is_running,
+                start_instant,
+                &mut stereo_i16_buf,
+                &mut resampled_i16_buf,
+                is_active,
+                callback,
+            ) {
+                SessionOutcome::Stopped => break,
+                SessionOutcome::Reinitialize { reason, had_audio } => {
+                    if had_audio {
+                        backoff_ms = INITIAL_REINIT_BACKOFF_MS;
+                        consecutive_failures = 0;
+                    } else {
+                        consecutive_failures += 1;
+                        if consecutive_failures >= MAX_CONSECUTIVE_REINIT_FAILURES {
+                            return Err(format!(
+                                "WASAPI Loopback: превышен лимит повторных инициализаций ({}): {}",
+                                MAX_CONSECUTIVE_REINIT_FAILURES, reason
+                            )
+                            .into());
+                        }
+                    }
+
+                    tracing::warn!(
+                        "WASAPI Loopback переинициализация через {} мс ({})",
+                        backoff_ms,
+                        reason
+                    );
+
+                    let mut slept = 0u64;
+                    while slept < backoff_ms && is_running.load(Ordering::Relaxed) {
+                        let step = (backoff_ms - slept).min(50);
+                        std::thread::sleep(Duration::from_millis(step));
+                        slept += step;
+                    }
+                    backoff_ms = (backoff_ms * 2).min(MAX_REINIT_BACKOFF_MS);
+                }
+                SessionOutcome::Fatal(err) => return Err(err),
+            }
+        }
+
+        Ok(())
+    }
+
+    fn capture_wasapi_session<A, F>(
+        is_running: &AtomicBool,
+        start_instant: Instant,
+        stereo_i16_buf: &mut Vec<i16>,
+        resampled_i16_buf: &mut Vec<i16>,
+        is_active: &mut A,
+        callback: &mut F,
+    ) -> SessionOutcome
+    where
+        A: FnMut() -> bool,
+        F: FnMut(&[u8], u64),
+    {
+        // SAFETY: Все COM/WASAPI вызовы выполняются в потоке с инициализированным MTA-апартаментом.
         unsafe {
-            // 1. Получаем Device Enumerator для аудиоустройств
+            // Объявляем event_guard до audio_client, чтобы IAudioClient освободился раньше CloseHandle.
+            let event_guard = EventHandleGuard::create_auto_reset();
+
             let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+                    Ok(v) => v,
+                    Err(e) => return SessionOutcome::Fatal(Box::new(e)),
+                };
 
-            // 2. Получаем стандартное устройство вывода (Default Audio Render Endpoint)
-            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let device = match enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
+                Ok(d) => d,
+                Err(e) if is_recoverable_wasapi_hresult(e.code()) => {
+                    return SessionOutcome::Reinitialize {
+                        reason: format!("GetDefaultAudioEndpoint: {:?}", e.code()),
+                        had_audio: false,
+                    };
+                }
+                Err(e) => return SessionOutcome::Fatal(Box::new(e)),
+            };
 
-            // 3. Активируем IAudioClient
-            let audio_client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let audio_client: IAudioClient = match device.Activate(CLSCTX_ALL, None) {
+                Ok(c) => c,
+                Err(e) if is_recoverable_wasapi_hresult(e.code()) => {
+                    return SessionOutcome::Reinitialize {
+                        reason: format!("device.Activate: {:?}", e.code()),
+                        had_audio: false,
+                    };
+                }
+                Err(e) => return SessionOutcome::Fatal(Box::new(e)),
+            };
 
-            // 4. Получаем формат микшера Windows
-            let pwfx_ptr = audio_client.GetMixFormat()?;
-            let pwfx = &*pwfx_ptr;
+            let pwfx_ptr = match audio_client.GetMixFormat() {
+                Ok(p) => p,
+                Err(e) if is_recoverable_wasapi_hresult(e.code()) => {
+                    return SessionOutcome::Reinitialize {
+                        reason: format!("GetMixFormat: {:?}", e.code()),
+                        had_audio: false,
+                    };
+                }
+                Err(e) => return SessionOutcome::Fatal(Box::new(e)),
+            };
+            let _wfx_guard = CoTaskMemGuard(pwfx_ptr as *mut std::ffi::c_void);
 
-            let sample_rate = pwfx.nSamplesPerSec;
-            let channels = pwfx.nChannels;
-            let bits_per_sample = pwfx.wBitsPerSample;
+            let fmt = match validate_wave_format(pwfx_ptr) {
+                Ok(f) => f,
+                Err(msg) => return SessionOutcome::Fatal(msg.into()),
+            };
 
             tracing::info!(
-                "WASAPI Loopback: устройство аудио подключено ({} Гц, {} каналов, {} бит)",
-                sample_rate,
-                channels,
-                bits_per_sample
+                "WASAPI Loopback: устройство аудио подключено ({} Гц, {} каналов, {} бит, align={}, {:?})",
+                fmt.sample_rate,
+                fmt.channels,
+                fmt.bits_per_sample,
+                fmt.block_align,
+                fmt.sample_format
             );
 
             // Буфер на 20 мс (200 000 сотен наносекунд = 20 мс)
             let buffer_duration = 200_000i64;
+            let mut event_enabled = event_guard.is_some();
+            let stream_flags = if event_enabled {
+                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+            } else {
+                AUDCLNT_STREAMFLAGS_LOOPBACK
+            };
 
-            let init_res = audio_client.Initialize(
+            if let Err(e) = audio_client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                stream_flags,
                 buffer_duration,
                 0,
                 pwfx_ptr,
                 None,
-            );
+            ) {
+                if is_recoverable_wasapi_hresult(e.code()) {
+                    return SessionOutcome::Reinitialize {
+                        reason: format!("audio_client.Initialize: {:?}", e.code()),
+                        had_audio: false,
+                    };
+                }
+                if event_enabled {
+                    tracing::debug!(
+                        "WASAPI Initialize с AUDCLNT_STREAMFLAGS_EVENTCALLBACK отклонён ({:?}), откат на polling",
+                        e.code()
+                    );
+                    event_enabled = false;
+                    if let Err(e2) = audio_client.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK,
+                        buffer_duration,
+                        0,
+                        pwfx_ptr,
+                        None,
+                    ) {
+                        if is_recoverable_wasapi_hresult(e2.code()) {
+                            return SessionOutcome::Reinitialize {
+                                reason: format!("audio_client.Initialize: {:?}", e2.code()),
+                                had_audio: false,
+                            };
+                        }
+                        return SessionOutcome::Fatal(Box::new(e2));
+                    }
+                } else {
+                    return SessionOutcome::Fatal(Box::new(e));
+                }
+            }
+            drop(_wfx_guard);
 
-            let is_float = if pwfx.wFormatTag == 1 {
-                false // WAVE_FORMAT_PCM
-            } else if pwfx.wFormatTag == 3 {
-                true // WAVE_FORMAT_IEEE_FLOAT
-            } else if pwfx.wFormatTag == 0xFFFE {
-                // WAVE_FORMAT_EXTENSIBLE: data1 == 3 для IEEE_FLOAT
-                let ext = &*(pwfx_ptr as *const WAVEFORMATEXTENSIBLE);
-                ext.SubFormat.data1 == 3
-            } else {
-                false
+            if event_enabled {
+                if let Some(ref ev) = event_guard {
+                    if let Err(e) = audio_client.SetEventHandle(ev.0) {
+                        tracing::warn!(
+                            "WASAPI SetEventHandle не удался ({:?}), переходим на sleep polling",
+                            e
+                        );
+                        event_enabled = false;
+                    }
+                } else {
+                    event_enabled = false;
+                }
+            }
+
+            let capture_client: IAudioCaptureClient = match audio_client.GetService() {
+                Ok(c) => c,
+                Err(e) if is_recoverable_wasapi_hresult(e.code()) => {
+                    return SessionOutcome::Reinitialize {
+                        reason: format!("GetService: {:?}", e.code()),
+                        had_audio: false,
+                    };
+                }
+                Err(e) => return SessionOutcome::Fatal(Box::new(e)),
             };
 
-            // SAFETY: Освобождаем память WAVEFORMATEX в куче COM до проверки возможных ошибок
-            CoTaskMemFree(Some(pwfx_ptr as *const _ as *const _));
-            init_res?;
+            if let Err(e) = audio_client.Start() {
+                if is_recoverable_wasapi_hresult(e.code()) {
+                    return SessionOutcome::Reinitialize {
+                        reason: format!("audio_client.Start: {:?}", e.code()),
+                        had_audio: false,
+                    };
+                }
+                return SessionOutcome::Fatal(Box::new(e));
+            }
 
-            let capture_client: IAudioCaptureClient = audio_client.GetService()?;
-            audio_client.Start()?;
+            tracing::info!(
+                "WASAPI Loopback захват звука успешно запущен (event_driven={})!",
+                event_enabled
+            );
 
-            tracing::info!("WASAPI Loopback захват звука успешно запущен!");
-
-            let mut pcm_i16_buf: Vec<i16> = Vec::with_capacity(4096);
-            let start_instant = Instant::now();
-            let ch_count = channels.max(1) as usize;
+            let mut resampler = LinearStereoResampler::new(fmt.sample_rate);
+            let mut had_audio = false;
+            let ch_count = fmt.channels;
 
             while is_running.load(Ordering::Relaxed) {
-                // Опрашиваем аудио каждые 5 мс для минимальной задержки
-                std::thread::sleep(Duration::from_millis(5));
+                if event_enabled {
+                    if let Some(ref ev) = event_guard {
+                        // Ждём события готовности аудиобуфера WASAPI (таймаут 50 мс для проверки остановки).
+                        let _ = WaitForSingleObject(ev.0, 50);
+                    } else {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
 
-                let mut packet_size = capture_client.GetNextPacketSize()?;
-                while packet_size > 0 {
+                let mut packet_size = match capture_client.GetNextPacketSize() {
+                    Ok(sz) => sz,
+                    Err(e) if is_recoverable_wasapi_hresult(e.code()) => {
+                        let _ = audio_client.Stop();
+                        return SessionOutcome::Reinitialize {
+                            reason: format!("GetNextPacketSize: {:?}", e.code()),
+                            had_audio,
+                        };
+                    }
+                    Err(e) => {
+                        let _ = audio_client.Stop();
+                        return SessionOutcome::Fatal(Box::new(e));
+                    }
+                };
+
+                while packet_size > 0 && is_running.load(Ordering::Relaxed) {
                     let mut data_ptr = std::ptr::null_mut();
                     let mut frames_available = 0u32;
                     let mut flags = 0u32;
 
-                    let hr = capture_client.GetBuffer(
+                    if let Err(e) = capture_client.GetBuffer(
                         &mut data_ptr,
                         &mut frames_available,
                         &mut flags,
                         None,
                         None,
-                    );
-
-                    if hr.is_err() {
-                        break;
+                    ) {
+                        let _ = audio_client.Stop();
+                        if is_recoverable_wasapi_hresult(e.code()) {
+                            return SessionOutcome::Reinitialize {
+                                reason: format!("GetBuffer: {:?}", e.code()),
+                                had_audio,
+                            };
+                        }
+                        return SessionOutcome::Fatal(Box::new(e));
                     }
 
-                    if frames_available > 0 && !data_ptr.is_null() {
-                        let frames = frames_available as usize;
-                        pcm_i16_buf.clear();
+                    if frames_available > 0 {
+                        had_audio = true;
+                        if is_active() {
+                            let frames = frames_available as usize;
+                            stereo_i16_buf.clear();
 
-                        if flags & 1 != 0 {
-                            // AUDCLNT_BUFFERFLAGS_SILENT — тишина (стерео)
-                            pcm_i16_buf.resize(frames * 2, 0);
-                        } else if is_float {
-                            let float_slice = std::slice::from_raw_parts(
-                                data_ptr as *const f32,
-                                frames * ch_count,
-                            );
-                            for frame in float_slice.chunks_exact(ch_count) {
-                                let l = (frame[0].clamp(-1.0, 1.0) * 32767.0) as i16;
-                                let r = if ch_count >= 2 {
-                                    (frame[1].clamp(-1.0, 1.0) * 32767.0) as i16
-                                } else {
-                                    l
-                                };
-                                pcm_i16_buf.push(l);
-                                pcm_i16_buf.push(r);
+                            if (flags & AUDCLNT_BUFFERFLAGS_SILENT_FLAG) != 0 || data_ptr.is_null()
+                            {
+                                // AUDCLNT_BUFFERFLAGS_SILENT — тишина (стерео)
+                                stereo_i16_buf.resize(frames * 2, 0);
+                            } else {
+                                match fmt.sample_format {
+                                    SampleFormat::Float32 => {
+                                        let float_slice = std::slice::from_raw_parts(
+                                            data_ptr as *const f32,
+                                            frames * ch_count,
+                                        );
+                                        for frame in float_slice.chunks_exact(ch_count) {
+                                            let l = (frame[0].clamp(-1.0, 1.0) * 32767.0) as i16;
+                                            let r = if ch_count >= 2 {
+                                                (frame[1].clamp(-1.0, 1.0) * 32767.0) as i16
+                                            } else {
+                                                l
+                                            };
+                                            stereo_i16_buf.push(l);
+                                            stereo_i16_buf.push(r);
+                                        }
+                                    }
+                                    SampleFormat::Pcm16 => {
+                                        let i16_slice = std::slice::from_raw_parts(
+                                            data_ptr as *const i16,
+                                            frames * ch_count,
+                                        );
+                                        for frame in i16_slice.chunks_exact(ch_count) {
+                                            let l = frame[0];
+                                            let r = if ch_count >= 2 { frame[1] } else { l };
+                                            stereo_i16_buf.push(l);
+                                            stereo_i16_buf.push(r);
+                                        }
+                                    }
+                                    SampleFormat::Pcm32 => {
+                                        let i32_slice = std::slice::from_raw_parts(
+                                            data_ptr as *const i32,
+                                            frames * ch_count,
+                                        );
+                                        for frame in i32_slice.chunks_exact(ch_count) {
+                                            let l = (frame[0] >> 16) as i16;
+                                            let r = if ch_count >= 2 {
+                                                (frame[1] >> 16) as i16
+                                            } else {
+                                                l
+                                            };
+                                            stereo_i16_buf.push(l);
+                                            stereo_i16_buf.push(r);
+                                        }
+                                    }
+                                    SampleFormat::Pcm24 => {
+                                        let byte_slice = std::slice::from_raw_parts(
+                                            data_ptr as *const u8,
+                                            frames * fmt.block_align,
+                                        );
+                                        for frame in byte_slice.chunks_exact(fmt.block_align) {
+                                            let l = i16::from_le_bytes([frame[1], frame[2]]);
+                                            let r = if ch_count >= 2 {
+                                                i16::from_le_bytes([frame[4], frame[5]])
+                                            } else {
+                                                l
+                                            };
+                                            stereo_i16_buf.push(l);
+                                            stereo_i16_buf.push(r);
+                                        }
+                                    }
+                                }
                             }
-                        } else if bits_per_sample == 16 {
-                            let i16_slice = std::slice::from_raw_parts(
-                                data_ptr as *const i16,
-                                frames * ch_count,
-                            );
-                            for frame in i16_slice.chunks_exact(ch_count) {
-                                let l = frame[0];
-                                let r = if ch_count >= 2 { frame[1] } else { l };
-                                pcm_i16_buf.push(l);
-                                pcm_i16_buf.push(r);
-                            }
-                        } else if bits_per_sample == 32 {
-                            let i32_slice = std::slice::from_raw_parts(
-                                data_ptr as *const i32,
-                                frames * ch_count,
-                            );
-                            for frame in i32_slice.chunks_exact(ch_count) {
-                                let l = (frame[0] >> 16) as i16;
-                                let r = if ch_count >= 2 {
-                                    (frame[1] >> 16) as i16
-                                } else {
-                                    l
-                                };
-                                pcm_i16_buf.push(l);
-                                pcm_i16_buf.push(r);
-                            }
-                        } else if bits_per_sample == 24 {
-                            let byte_slice = std::slice::from_raw_parts(
-                                data_ptr as *const u8,
-                                frames * ch_count * 3,
-                            );
-                            for frame in byte_slice.chunks_exact(ch_count * 3) {
-                                let l = i16::from_le_bytes([frame[1], frame[2]]);
-                                let r = if ch_count >= 2 {
-                                    i16::from_le_bytes([frame[4], frame[5]])
-                                } else {
-                                    l
-                                };
-                                pcm_i16_buf.push(l);
-                                pcm_i16_buf.push(r);
-                            }
-                        }
 
-                        if !pcm_i16_buf.is_empty() {
-                            let timestamp_us = start_instant.elapsed().as_micros() as u64;
+                            if !stereo_i16_buf.is_empty() {
+                                let timestamp_us = start_instant.elapsed().as_micros() as u64;
 
-                            // SAFETY: pcm_i16_buf — непрерывный вектор i16. Приведение к &[u8] валидно на x86_64 Little-Endian
-                            let byte_slice = std::slice::from_raw_parts(
-                                pcm_i16_buf.as_ptr() as *const u8,
-                                pcm_i16_buf.len() * std::mem::size_of::<i16>(),
-                            );
-                            callback(byte_slice, timestamp_us);
+                                if fmt.sample_rate == TARGET_SAMPLE_RATE {
+                                    emit_audio_chunks(stereo_i16_buf, timestamp_us, callback);
+                                } else {
+                                    resampler.resample_into(stereo_i16_buf, resampled_i16_buf);
+                                    if !resampled_i16_buf.is_empty() {
+                                        emit_audio_chunks(
+                                            resampled_i16_buf,
+                                            timestamp_us,
+                                            callback,
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
 
-                    let _ = capture_client.ReleaseBuffer(frames_available);
-                    packet_size = capture_client.GetNextPacketSize()?;
+                    if let Err(e) = capture_client.ReleaseBuffer(frames_available) {
+                        let _ = audio_client.Stop();
+                        if is_recoverable_wasapi_hresult(e.code()) {
+                            return SessionOutcome::Reinitialize {
+                                reason: format!("ReleaseBuffer: {:?}", e.code()),
+                                had_audio,
+                            };
+                        }
+                        return SessionOutcome::Fatal(Box::new(e));
+                    }
+
+                    packet_size = match capture_client.GetNextPacketSize() {
+                        Ok(sz) => sz,
+                        Err(e) if is_recoverable_wasapi_hresult(e.code()) => {
+                            let _ = audio_client.Stop();
+                            return SessionOutcome::Reinitialize {
+                                reason: format!("GetNextPacketSize(loop): {:?}", e.code()),
+                                had_audio,
+                            };
+                        }
+                        Err(e) => {
+                            let _ = audio_client.Stop();
+                            return SessionOutcome::Fatal(Box::new(e));
+                        }
+                    };
                 }
             }
 
             let _ = audio_client.Stop();
+            SessionOutcome::Stopped
         }
-
-        Ok(())
     }
 }
 
@@ -240,5 +815,82 @@ impl Drop for WasapiAudioCapture {
         if let Some(handle) = self.thread_handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_wave_format_rejects_short_extensible_cb_size() {
+        let mut ext = WAVEFORMATEXTENSIBLE::default();
+        ext.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE_TAG;
+        ext.Format.nChannels = 2;
+        ext.Format.nSamplesPerSec = 48_000;
+        ext.Format.wBitsPerSample = 32;
+        ext.Format.nBlockAlign = 8;
+        ext.Format.cbSize = 10; // < 22
+        ext.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_GUID;
+
+        let res = validate_wave_format(&ext.Format as *const WAVEFORMATEX);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_validate_wave_format_accepts_valid_extensible_and_rejects_bad_subformat() {
+        let mut ext = WAVEFORMATEXTENSIBLE::default();
+        ext.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE_TAG;
+        ext.Format.nChannels = 2;
+        ext.Format.nSamplesPerSec = 44_100;
+        ext.Format.wBitsPerSample = 32;
+        ext.Format.nBlockAlign = 8;
+        ext.Format.cbSize = 22;
+        ext.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_GUID;
+
+        let ok = validate_wave_format(&ext.Format as *const WAVEFORMATEX).expect("valid float");
+        assert_eq!(ok.sample_rate, 44_100);
+        assert_eq!(ok.sample_format, SampleFormat::Float32);
+
+        // Меняем SubFormat на произвольный GUID — должен быть отклонён.
+        ext.SubFormat = GUID::from_u128(0x11111111_2222_3333_4444_555555555555);
+        assert!(validate_wave_format(&ext.Format as *const WAVEFORMATEX).is_err());
+
+        // Проверяем валидный PCM 16-bit и неверный block_align
+        ext.SubFormat = KSDATAFORMAT_SUBTYPE_PCM_GUID;
+        ext.Format.wBitsPerSample = 16;
+        ext.Format.nBlockAlign = 4;
+        assert_eq!(
+            validate_wave_format(&ext.Format as *const WAVEFORMATEX)
+                .expect("valid pcm16")
+                .sample_format,
+            SampleFormat::Pcm16
+        );
+
+        ext.Format.nBlockAlign = 0;
+        assert!(validate_wave_format(&ext.Format as *const WAVEFORMATEX).is_err());
+    }
+
+    #[test]
+    fn test_resampler_and_chunking_limits() {
+        let mut resampler = LinearStereoResampler::new(96_000);
+        // 960 стерео-сэмплов при 96 кГц -> ~480 стерео-сэмплов при 48 кГц (1920 байт)
+        let mut input = Vec::with_capacity(960 * 2);
+        for i in 0..960 {
+            let v = (i * 10) as i16;
+            input.push(v);
+            input.push(-v);
+        }
+        let mut out = Vec::with_capacity(2048);
+        resampler.resample_into(&input, &mut out);
+        assert_eq!(out.len(), 480 * 2);
+
+        let mut chunk_sizes = Vec::new();
+        emit_audio_chunks(&out, 10_000, &mut |bytes, _ts| {
+            assert!(bytes.len() <= MAX_AUDIO_CHUNK_BYTES);
+            assert_eq!(bytes.len() % 4, 0);
+            chunk_sizes.push(bytes.len());
+        });
+        assert_eq!(chunk_sizes, vec![1360, 560]);
     }
 }

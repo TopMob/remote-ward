@@ -1,5 +1,6 @@
 use core_protocol::{ButtonState, InputEvent, InputPacket, MouseButton};
-use host_input::WindowsInputInjector;
+use host_input::{InputError, WindowsInputInjector};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 fn percentile(samples: &mut [Duration], pct: f64) -> Duration {
@@ -177,21 +178,41 @@ fn test_stuck_keys_tracking_and_release_all() {
         (0x5Bu16, true),  // LWin (extended)
     ];
 
+    let mut expected_keys = HashSet::new();
     for (sc, is_ext) in &pressed_keys_spec {
-        let _ = injector.inject(&InputEvent::Keyboard {
+        match injector.inject(&InputEvent::Keyboard {
             scan_code: *sc,
             is_extended: *is_ext,
             state: ButtonState::Pressed,
-        });
+        }) {
+            Ok(()) => {
+                expected_keys.insert((*sc, *is_ext));
+            }
+            Err(InputError::SendInputFailed { .. }) => {
+                // На заблокированной/неинтерактивной станции SendInput может быть отклонён ОС:
+                // при сбое pressed_keys не должен мутировать.
+                assert!(!injector.is_key_pressed(*sc, *is_ext));
+            }
+            Err(e) => panic!("Unexpected keyboard inject error: {e:?}"),
+        }
     }
 
     // 2. Simulate holding Left, Right, and Middle Mouse Buttons
     let mouse_buttons_spec = [MouseButton::Left, MouseButton::Right, MouseButton::Middle];
+    let mut expected_buttons = HashSet::new();
     for btn in &mouse_buttons_spec {
-        let _ = injector.inject(&InputEvent::MouseButton {
+        match injector.inject(&InputEvent::MouseButton {
             button: *btn,
             state: ButtonState::Pressed,
-        });
+        }) {
+            Ok(()) => {
+                expected_buttons.insert(*btn);
+            }
+            Err(InputError::SendInputFailed { .. }) => {
+                assert!(!injector.is_mouse_button_pressed(*btn));
+            }
+            Err(e) => panic!("Unexpected mouse inject error: {e:?}"),
+        }
     }
 
     // Verify all keys and buttons are tracked in the internal state
@@ -207,43 +228,32 @@ fn test_stuck_keys_tracking_and_release_all() {
         held_buttons.len()
     );
 
-    assert_eq!(held_keys.len(), pressed_keys_spec.len());
-    for (sc, is_ext) in &pressed_keys_spec {
-        assert!(
-            injector.is_key_pressed(*sc, *is_ext),
-            "Key (sc={:#x}, ext={}) must be marked pressed",
-            sc,
-            is_ext
-        );
-    }
-
-    assert_eq!(held_buttons.len(), mouse_buttons_spec.len());
-    for btn in &mouse_buttons_spec {
-        assert!(
-            injector.is_mouse_button_pressed(*btn),
-            "Button {:?} must be marked pressed",
-            btn
-        );
-    }
+    assert_eq!(held_keys, expected_keys);
+    assert_eq!(held_buttons, expected_buttons);
 
     // 3. User releases 'A' and 'Left Mouse Button' cleanly before disconnect
-    let _ = injector.inject(&InputEvent::Keyboard {
-        scan_code: 0x1E,
-        is_extended: false,
-        state: ButtonState::Released,
-    });
-    let _ = injector.inject(&InputEvent::MouseButton {
-        button: MouseButton::Left,
-        state: ButtonState::Released,
-    });
+    if injector
+        .inject(&InputEvent::Keyboard {
+            scan_code: 0x1E,
+            is_extended: false,
+            state: ButtonState::Released,
+        })
+        .is_ok()
+    {
+        expected_keys.remove(&(0x1E, false));
+    }
+    if injector
+        .inject(&InputEvent::MouseButton {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+        })
+        .is_ok()
+    {
+        expected_buttons.remove(&MouseButton::Left);
+    }
 
-    assert!(!injector.is_key_pressed(0x1E, false));
-    assert!(!injector.is_mouse_button_pressed(MouseButton::Left));
-    assert_eq!(injector.pressed_keys().len(), pressed_keys_spec.len() - 1);
-    assert_eq!(
-        injector.pressed_mouse_buttons().len(),
-        mouse_buttons_spec.len() - 1
-    );
+    assert_eq!(injector.pressed_keys(), expected_keys);
+    assert_eq!(injector.pressed_mouse_buttons(), expected_buttons);
 
     // 4. Client disconnects abruptly! Call release_all()
     let t0 = Instant::now();
@@ -282,4 +292,80 @@ fn test_stuck_keys_tracking_and_release_all() {
     }
 
     println!("    Stuck Keys Release Verification  : PASSED (Zero remaining stuck keys)");
+}
+
+#[test]
+fn test_scancode_validation_and_cap_regression() {
+    let injector = WindowsInputInjector::with_dimensions(1920, 1080);
+
+    // Невалидные скан-коды отклоняются без изменения pressed_keys
+    for bad in [0u16, 0xE0, 0xE1, 0x0100, 0xFFFF] {
+        let res = injector.inject(&InputEvent::Keyboard {
+            scan_code: bad,
+            is_extended: false,
+            state: ButtonState::Pressed,
+        });
+        assert!(res.is_err(), "scancode {bad:#x} must be rejected");
+    }
+    assert!(injector.pressed_keys().is_empty());
+
+    // Заполнение до лимита 64 клавиш (если SendInput разрешён на текущей станции)
+    let mut accepted = 0usize;
+    for sc in 1u16..=64u16 {
+        if injector
+            .inject(&InputEvent::Keyboard {
+                scan_code: sc,
+                is_extended: false,
+                state: ButtonState::Pressed,
+            })
+            .is_ok()
+        {
+            accepted += 1;
+        }
+    }
+    assert_eq!(injector.pressed_keys().len(), accepted);
+
+    if accepted == 64 {
+        let overflow = injector.inject(&InputEvent::Keyboard {
+            scan_code: 65,
+            is_extended: false,
+            state: ButtonState::Pressed,
+        });
+        assert!(overflow.is_err(), "65th key must be rejected");
+        assert_eq!(injector.pressed_keys().len(), 64);
+    }
+
+    injector.release_all();
+    assert!(injector.pressed_keys().is_empty());
+}
+
+#[test]
+fn test_concurrent_region_switch_never_tears_geometry() {
+    use std::sync::Arc;
+
+    let injector = Arc::new(WindowsInputInjector::with_dimensions(1920, 1080));
+    let profiles = [
+        (0i32, 0i32, 1920u32, 1080u32),
+        (-2560i32, 0i32, 2560u32, 1440u32),
+        (1920i32, -360i32, 3840u32, 2160u32),
+    ];
+
+    let writer_inj = Arc::clone(&injector);
+    let writer = std::thread::spawn(move || {
+        for i in 0..10_000usize {
+            let (ox, oy, w, h) = profiles[i % profiles.len()];
+            writer_inj.update_region(ox, oy, w, h);
+        }
+    });
+
+    for _ in 0..10_000usize {
+        let snap = injector.region_snapshot();
+        assert!(
+            profiles.contains(&snap),
+            "Observed torn monitor geometry snapshot: {:?}",
+            snap
+        );
+    }
+
+    writer.join().expect("writer thread");
 }

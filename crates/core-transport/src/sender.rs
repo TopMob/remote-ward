@@ -6,6 +6,7 @@
 //! Также сохраняет отправленные датаграммы в `NackBuffer` для возможности повторной отправки.
 
 use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -14,21 +15,250 @@ use std::time::{Duration, Instant};
 use crate::nack::NackBuffer;
 use crate::pacer::PacketPacer;
 
+/// Максимальное число уникальных индексов пакетов в одном запросе NACK
+pub const MAX_NACK_INDICES_PER_REQUEST: usize = 32;
+/// Минимальный интервал между повторными NACK для одного и того же кадра
+pub const DEFAULT_NACK_PER_FRAME_COOLDOWN: Duration = Duration::from_millis(4);
+/// Максимальное число повторно отправляемых пакетов на один кадр
+pub const DEFAULT_NACK_MAX_PACKETS_PER_FRAME: usize = 64;
+/// Лимит скорости повторных передач NACK (пакетов в секунду)
+pub const DEFAULT_NACK_RATE_PER_SEC: f64 = 1_200.0;
+/// Начальная/пиковая емкость bucket-а для кратковременного всплеска NACK
+pub const DEFAULT_NACK_BURST_CAPACITY: f64 = 128.0;
+
+#[cfg(windows)]
+mod waitable_timer {
+    use std::cell::RefCell;
+    use std::time::Duration;
+
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateWaitableTimerExW(
+            lp_timer_attributes: *const core::ffi::c_void,
+            lp_timer_name: *const u16,
+            dw_flags: u32,
+            dw_desired_access: u32,
+        ) -> isize;
+        fn SetWaitableTimer(
+            h_timer: isize,
+            lp_due_time: *const i64,
+            l_period: i32,
+            pfn_completion_routine: *const core::ffi::c_void,
+            lp_arg_to_completion_routine: *const core::ffi::c_void,
+            f_resume: i32,
+        ) -> i32;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    struct HighResTimer {
+        handle: isize,
+    }
+
+    impl HighResTimer {
+        fn new() -> Option<Self> {
+            // SAFETY: Передаем нулевые указатели для анонимного таймера с валидными флагами Win32 API.
+            let handle = unsafe {
+                CreateWaitableTimerExW(
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            if handle == 0 {
+                None
+            } else {
+                Some(Self { handle })
+            }
+        }
+
+        fn wait(&self, duration: Duration) -> bool {
+            let ticks_100ns = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+            let due_time = -ticks_100ns;
+            // SAFETY: `self.handle` — валидный дескриптор таймера, `due_time` — валидный указатель на локальный `i64`.
+            let set_ok = unsafe {
+                SetWaitableTimer(
+                    self.handle,
+                    &due_time,
+                    0,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    0,
+                )
+            };
+            if set_ok == 0 {
+                return false;
+            }
+            // SAFETY: `self.handle` — валидный взведенный дескриптор таймера.
+            unsafe { WaitForSingleObject(self.handle, INFINITE) == 0 }
+        }
+    }
+
+    impl Drop for HighResTimer {
+        fn drop(&mut self) {
+            if self.handle != 0 {
+                // SAFETY: `self.handle` создан через `CreateWaitableTimerExW` и закрывается ровно один раз.
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static THREAD_TIMER: RefCell<Option<HighResTimer>> = RefCell::new(HighResTimer::new());
+    }
+
+    pub fn sleep_duration(duration: Duration) -> bool {
+        THREAD_TIMER.with(|cell| {
+            if let Some(timer) = cell.borrow().as_ref() {
+                timer.wait(duration)
+            } else {
+                false
+            }
+        })
+    }
+}
+
+/// Ожидание до абсолютного дедлайна `deadline` без длительного 100% CPU busy-spin
+#[inline]
+pub fn sleep_until(deadline: Instant) {
+    let now = Instant::now();
+    if now >= deadline {
+        return;
+    }
+
+    let remaining = deadline - now;
+    #[cfg(windows)]
+    if remaining >= Duration::from_micros(500) {
+        let wait_dur = remaining.saturating_sub(Duration::from_micros(350));
+        if !wait_dur.is_zero()
+            && !waitable_timer::sleep_duration(wait_dur)
+            && remaining >= Duration::from_millis(2)
+        {
+            std::thread::sleep(remaining.saturating_sub(Duration::from_micros(1_100)));
+        }
+    }
+
+    #[cfg(not(windows))]
+    if remaining >= Duration::from_millis(2) {
+        std::thread::sleep(remaining.saturating_sub(Duration::from_micros(1_100)));
+    }
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let left = deadline - now;
+        if left > Duration::from_micros(100) {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
 /// Высокоточная микросекундная пауза для пейсинга пакетов
 #[inline]
 pub fn accurate_sleep(duration: Duration) {
     if duration.is_zero() {
         return;
     }
-    let start = Instant::now();
-    // При активном Windows 1ms мультимедийном таймере (timeBeginPeriod) std::thread::sleep
-    // безопасно усыпляет поток на кванты >= 1.2 мс, предотвращая 100% CPU burn в спин-лупе
-    if duration >= Duration::from_micros(1200) {
-        std::thread::sleep(duration.saturating_sub(Duration::from_micros(400)));
+    sleep_until(Instant::now() + duration);
+}
+
+/// Максимальное число повторных попыток при временном переполнении буфера сокета (`WouldBlock` / `WSAENOBUFS`)
+const MAX_TRANSIENT_SEND_RETRIES: usize = 4;
+const WSAENOBUFS_ERROR_CODE: i32 = 10055;
+
+#[inline]
+fn is_transient_send_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::WouldBlock
+        || err.raw_os_error() == Some(WSAENOBUFS_ERROR_CODE)
+}
+
+#[inline]
+fn send_packet_with_retry<F>(mut send_fn: F) -> std::io::Result<usize>
+where
+    F: FnMut() -> std::io::Result<usize>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match send_fn() {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) if attempt < MAX_TRANSIENT_SEND_RETRIES && is_transient_send_error(&err) => {
+                attempt += 1;
+                if attempt == 1 {
+                    std::thread::yield_now();
+                } else {
+                    accurate_sleep(Duration::from_micros(50 * (attempt - 1) as u64));
+                }
+            }
+            Err(err) => return Err(err),
+        }
     }
-    // Оставшееся микросекундное время докручиваем спин-лупом для идеальной точности
-    while start.elapsed() < duration {
-        std::hint::spin_loop();
+}
+
+#[inline]
+fn send_to_with_retry(
+    socket: &UdpSocket,
+    packet: &[u8],
+    target_addr: SocketAddr,
+) -> std::io::Result<usize> {
+    send_packet_with_retry(|| socket.send_to(packet, target_addr))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NackRateLimitConfig {
+    pub per_frame_cooldown: Duration,
+    pub max_packets_per_frame: usize,
+    pub rate_per_sec: f64,
+    pub burst_capacity: f64,
+}
+
+impl Default for NackRateLimitConfig {
+    fn default() -> Self {
+        Self {
+            per_frame_cooldown: DEFAULT_NACK_PER_FRAME_COOLDOWN,
+            max_packets_per_frame: DEFAULT_NACK_MAX_PACKETS_PER_FRAME,
+            rate_per_sec: DEFAULT_NACK_RATE_PER_SEC,
+            burst_capacity: DEFAULT_NACK_BURST_CAPACITY,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PerFrameNackRecord {
+    frame_id: u32,
+    last_nack_at: Instant,
+    retransmitted_count: usize,
+}
+
+struct NackRetransmitState {
+    config: NackRateLimitConfig,
+    tokens: f64,
+    last_refill: Instant,
+    frame_history: VecDeque<PerFrameNackRecord>,
+    indices_scratch: Vec<u16>,
+    packets_scratch: Vec<Vec<u8>>,
+}
+
+impl NackRetransmitState {
+    fn new(config: NackRateLimitConfig) -> Self {
+        Self {
+            tokens: config.burst_capacity.max(0.0),
+            last_refill: Instant::now(),
+            frame_history: VecDeque::with_capacity(16),
+            indices_scratch: Vec::with_capacity(MAX_NACK_INDICES_PER_REQUEST),
+            packets_scratch: Vec::with_capacity(MAX_NACK_INDICES_PER_REQUEST),
+            config,
+        }
     }
 }
 
@@ -36,6 +266,7 @@ pub struct PacedSender {
     socket: Arc<UdpSocket>,
     pacer: PacketPacer,
     nack_buffer: Arc<Mutex<NackBuffer>>,
+    nack_state: Mutex<NackRetransmitState>,
     target_fps: AtomicU32,
 }
 
@@ -45,6 +276,7 @@ impl PacedSender {
             socket,
             pacer: PacketPacer::default(),
             nack_buffer: Arc::new(Mutex::new(NackBuffer::new())),
+            nack_state: Mutex::new(NackRetransmitState::new(NackRateLimitConfig::default())),
             target_fps: AtomicU32::new(target_fps),
         }
     }
@@ -59,6 +291,23 @@ impl PacedSender {
             socket,
             pacer,
             nack_buffer,
+            nack_state: Mutex::new(NackRetransmitState::new(NackRateLimitConfig::default())),
+            target_fps: AtomicU32::new(target_fps),
+        }
+    }
+
+    pub fn with_nack_rate_limit(
+        socket: Arc<UdpSocket>,
+        pacer: PacketPacer,
+        nack_buffer: Arc<Mutex<NackBuffer>>,
+        target_fps: u32,
+        nack_config: NackRateLimitConfig,
+    ) -> Self {
+        Self {
+            socket,
+            pacer,
+            nack_buffer,
+            nack_state: Mutex::new(NackRetransmitState::new(nack_config)),
             target_fps: AtomicU32::new(target_fps),
         }
     }
@@ -86,6 +335,18 @@ impl PacedSender {
         if total_packets == 0 {
             return Ok(());
         }
+        if total_packets > core_protocol::MAX_PACKETS_PER_FRAME {
+            tracing::warn!(
+                "[PacedSender] Кадр #{} отброшен: {} пакетов превышает лимит {}",
+                frame_id,
+                total_packets,
+                core_protocol::MAX_PACKETS_PER_FRAME
+            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "frame packet count exceeds MAX_PACKETS_PER_FRAME",
+            ));
+        }
 
         // 1. Инициализируем запись в буфере NACK без аллокаций при повторном использовании слотов
         {
@@ -96,38 +357,280 @@ impl PacedSender {
             }
         }
 
-        // 2. Рассчитываем задержку между пакетами
+        // 2. Рассчитываем наносекундное расписание пачек (bursts) от абсолютного старта кадра
+        let frame_start = Instant::now();
         let effective_fps = self.target_fps.load(Ordering::Relaxed);
-        let per_packet_delay = self
+        let schedule = self
             .pacer
-            .calculate_packet_delay(total_packets, effective_fps);
+            .calculate_burst_schedule(total_packets, effective_fps);
 
-        // 3. Отправляем пакеты с микро-пакетным пейсингом (burst по 2 пакета) для разгрузки CPU
-        let burst_size = 2usize;
-        let burst_delay = per_packet_delay * burst_size as u32;
-
+        // 3. Отправляем пакеты пачками, выдерживая абсолютные дедлайны `frame_start + burst_idx * burst_interval`
         for (idx, packet) in packets.iter().enumerate() {
-            self.socket.send_to(packet, target_addr)?;
+            send_to_with_retry(&self.socket, packet, target_addr)?;
 
-            // После завершения очередной пачки burst_size пакетов делаем точную паузу
-            if (idx + 1) % burst_size == 0 && idx + 1 < total_packets && !burst_delay.is_zero() {
-                accurate_sleep(burst_delay);
+            if schedule.burst_count > 1
+                && (idx + 1) % schedule.burst_size == 0
+                && idx + 1 < total_packets
+            {
+                let burst_idx = (idx + 1) / schedule.burst_size;
+                let deadline = frame_start + schedule.deadline_offset(burst_idx);
+                sleep_until(deadline);
             }
         }
 
         Ok(())
     }
 
-    /// Повторная отправка пакетов по запросу NACK клиента
+    /// Повторная отправка пакетов по запросу NACK клиента с защитой от NACK-шторма.
+    ///
+    /// - Дедуплицирует и ограничивает число индексов (`<= 32`).
+    /// - Применяет покадровый cooldown/бюджет и глобальный token bucket (пакетов/сек).
+    /// - Копирует датаграммы в переиспользуемый scratch-буфер и освобождает `nack_buffer.lock()`
+    ///   ДО выполнения сетевых вызовов `send_to`.
     pub fn handle_nack_retransmit(
         &self,
         frame_id: u32,
         missing_indices: &[u16],
         target_addr: SocketAddr,
     ) -> usize {
-        let nb = self.nack_buffer.lock();
-        nb.for_each_packet_for_nack(frame_id, missing_indices, |pkt| {
-            let _ = self.socket.send_to(pkt, target_addr);
+        if missing_indices.is_empty() {
+            return 0;
+        }
+
+        let mut state = self.nack_state.lock();
+        let now = Instant::now();
+
+        let elapsed_secs = now
+            .saturating_duration_since(state.last_refill)
+            .as_secs_f64();
+        state.last_refill = now;
+        state.tokens = (state.tokens + elapsed_secs * state.config.rate_per_sec)
+            .min(state.config.burst_capacity);
+        if state.tokens < 1.0 {
+            return 0;
+        }
+
+        let mut remaining_frame_budget = state.config.max_packets_per_frame;
+        if let Some(rec) = state.frame_history.iter().find(|r| r.frame_id == frame_id) {
+            if now.saturating_duration_since(rec.last_nack_at) < state.config.per_frame_cooldown {
+                return 0;
+            }
+            remaining_frame_budget = state
+                .config
+                .max_packets_per_frame
+                .saturating_sub(rec.retransmitted_count);
+            if remaining_frame_budget == 0 {
+                return 0;
+            }
+        }
+
+        let allowed_count = MAX_NACK_INDICES_PER_REQUEST
+            .min(remaining_frame_budget)
+            .min(state.tokens.floor() as usize);
+        if allowed_count == 0 {
+            return 0;
+        }
+
+        // Стековый bitset для O(1) дедупликации и отсечения невалидных индексов без аллокаций
+        let mut seen = [0u64; core_protocol::MAX_PACKETS_PER_FRAME.div_ceil(64)];
+        state.indices_scratch.clear();
+        for &idx in missing_indices
+            .iter()
+            .take(core_protocol::MAX_PACKETS_PER_FRAME)
+        {
+            let idx_usize = idx as usize;
+            if idx_usize >= core_protocol::MAX_PACKETS_PER_FRAME {
+                continue;
+            }
+            let word = idx_usize >> 6;
+            let bit = 1u64 << (idx_usize & 63);
+            if (seen[word] & bit) == 0 {
+                seen[word] |= bit;
+                state.indices_scratch.push(idx);
+                if state.indices_scratch.len() >= allowed_count {
+                    break;
+                }
+            }
+        }
+
+        if state.indices_scratch.is_empty() {
+            return 0;
+        }
+
+        // Копируем пакеты под кратковременной блокировкой и освобождаем nack_buffer ДО send_to
+        let copied_count = {
+            let state_ref = &mut *state;
+            let indices = &state_ref.indices_scratch;
+            let scratch = &mut state_ref.packets_scratch;
+            let mut count = 0usize;
+
+            let nb = self.nack_buffer.lock();
+            nb.for_each_packet_for_nack(frame_id, indices, |pkt| {
+                if count == scratch.len() {
+                    scratch.push(Vec::with_capacity(pkt.len().max(1440)));
+                }
+                let dst = &mut scratch[count];
+                dst.clear();
+                dst.extend_from_slice(pkt);
+                count += 1;
+            });
+            count
+        };
+
+        state.tokens = (state.tokens - copied_count as f64).max(0.0);
+        if let Some(rec) = state
+            .frame_history
+            .iter_mut()
+            .find(|r| r.frame_id == frame_id)
+        {
+            rec.last_nack_at = now;
+            rec.retransmitted_count = rec.retransmitted_count.saturating_add(copied_count);
+        } else {
+            if state.frame_history.len() >= 16 {
+                state.frame_history.pop_front();
+            }
+            state.frame_history.push_back(PerFrameNackRecord {
+                frame_id,
+                last_nack_at: now,
+                retransmitted_count: copied_count,
+            });
+        }
+
+        let mut sent = 0usize;
+        for pkt in &state.packets_scratch[..copied_count] {
+            if send_to_with_retry(&self.socket, pkt, target_addr).is_ok() {
+                sent += 1;
+            }
+        }
+        sent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_handle_nack_retransmit_cap_dedup_and_rate_limits() {
+        let sender_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let recv_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target_addr = recv_sock.local_addr().unwrap();
+
+        let nack_buf = Arc::new(Mutex::new(NackBuffer::new()));
+        let config = NackRateLimitConfig {
+            per_frame_cooldown: Duration::from_millis(20),
+            max_packets_per_frame: 40,
+            rate_per_sec: 10.0,
+            burst_capacity: 40.0,
+        };
+        let paced = PacedSender::with_nack_rate_limit(
+            sender_sock,
+            PacketPacer::default(),
+            nack_buf,
+            60,
+            config,
+        );
+
+        // Send 45 packets for frame 1 and 45 packets for frame 2
+        let pkts1: Vec<Vec<u8>> = (0..45u16).map(|i| vec![1u8, i as u8]).collect();
+        let pkts2: Vec<Vec<u8>> = (0..45u16).map(|i| vec![2u8, i as u8]).collect();
+        paced.send_frame_packets(1, &pkts1, target_addr).unwrap();
+        paced.send_frame_packets(2, &pkts2, target_addr).unwrap();
+
+        // Drain initial frame sends
+        recv_sock
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let mut buf = [0u8; 64];
+        for _ in 0..90 {
+            let _ = recv_sock.recv_from(&mut buf);
+        }
+
+        // Request 40 unique indices with duplicates (80 items) -> deduplicated and capped at <= 32
+        let mut req_indices = Vec::new();
+        for idx in 0..40u16 {
+            req_indices.push(idx);
+            req_indices.push(idx);
+        }
+        let sent_first = paced.handle_nack_retransmit(1, &req_indices, target_addr);
+        assert_eq!(sent_first, MAX_NACK_INDICES_PER_REQUEST);
+
+        // Immediate repeat for frame 1 is blocked by per-frame cooldown
+        assert_eq!(paced.handle_nack_retransmit(1, &[0, 1, 2], target_addr), 0);
+
+        // Frame 2 still has ~8 tokens left in burst_capacity (40 - 32 = 8)
+        let sent_second =
+            paced.handle_nack_retransmit(2, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], target_addr);
+        assert_eq!(sent_second, 8);
+
+        // Token bucket is now empty -> frame 3 is throttled
+        paced.send_frame_packets(3, &pkts1, target_addr).unwrap();
+        assert_eq!(paced.handle_nack_retransmit(3, &[0, 1], target_addr), 0);
+    }
+
+    #[test]
+    fn test_send_frame_packets_nanosecond_pacing_bounded_duration() {
+        let sender_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let recv_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target_addr = recv_sock.local_addr().unwrap();
+
+        let paced = PacedSender::new(sender_sock, 120);
+        let pkts: Vec<Vec<u8>> = (0..30u16).map(|i| vec![0xAA, i as u8]).collect();
+
+        let start = Instant::now();
+        paced.send_frame_packets(7, &pkts, target_addr).unwrap();
+        let elapsed = start.elapsed();
+
+        // 120 FPS * 0.25 pacing_factor = ~2.08ms window; should finish promptly without runaway delay
+        assert!(elapsed < Duration::from_millis(25));
+    }
+
+    #[test]
+    fn test_send_packet_with_retry_handles_wouldblock_and_wsaenobufs() {
+        // 1. WouldBlock succeeds on 3rd attempt
+        let mut attempts = 0usize;
+        let res = send_packet_with_retry(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            } else {
+                Ok(128)
+            }
+        });
+        assert_eq!(res.unwrap(), 128);
+        assert_eq!(attempts, 3);
+
+        // 2. Windows WSAENOBUFS (10055) retries and succeeds on final allowed retry
+        let mut nobufs_attempts = 0usize;
+        let res = send_packet_with_retry(|| {
+            nobufs_attempts += 1;
+            if nobufs_attempts <= MAX_TRANSIENT_SEND_RETRIES {
+                Err(std::io::Error::from_raw_os_error(WSAENOBUFS_ERROR_CODE))
+            } else {
+                Ok(256)
+            }
+        });
+        assert_eq!(res.unwrap(), 256);
+        assert_eq!(nobufs_attempts, MAX_TRANSIENT_SEND_RETRIES + 1);
+
+        // 3. Exhausting retries returns the last transient error
+        let mut exhausted_attempts = 0usize;
+        let err = send_packet_with_retry(|| {
+            exhausted_attempts += 1;
+            Err(std::io::Error::from_raw_os_error(WSAENOBUFS_ERROR_CODE))
         })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(WSAENOBUFS_ERROR_CODE));
+        assert_eq!(exhausted_attempts, MAX_TRANSIENT_SEND_RETRIES + 1);
+
+        // 4. Non-transient errors fail immediately without retry
+        let mut fatal_attempts = 0usize;
+        let err = send_packet_with_retry(|| {
+            fatal_attempts += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+        assert_eq!(fatal_attempts, 1);
     }
 }

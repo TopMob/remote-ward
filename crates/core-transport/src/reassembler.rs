@@ -1,8 +1,9 @@
-use core_protocol::{DatagramHeader, PacketError};
+use core_protocol::{ChannelId, DatagramHeader, PacketError};
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ReassembledFrame {
     pub session_id: u64,
     pub frame_id: u32,
@@ -19,6 +20,8 @@ struct PartialFrame {
     timestamp_us: u64,
     is_keyframe: bool,
     created_at: Instant,
+    last_activity_at: Instant,
+    insertion_seq: u64,
     chunks: Vec<Option<Vec<u8>>>,
 }
 
@@ -38,49 +41,129 @@ pub struct FrameReassembler {
     last_cleanup: Instant,
     max_pending_frames: usize,
     expected_session_id: Option<u64>,
+    next_insertion_seq: u64,
     chunk_pool: Vec<Vec<u8>>,
+    slot_vec_pool: Vec<Vec<Option<Vec<u8>>>>,
+    frame_data_pool: Vec<Vec<u8>>,
+    evict_ids: Vec<u32>,
+    nack_scratch: Vec<u16>,
 }
 
 impl FrameReassembler {
-    pub const MAX_PACKETS_PER_FRAME: u16 = 1024; // 1024 * 1380 байт = ~1.4 МБ на один кадр
+    /// Максимальное количество пакетов на кадр, согласованное с `core_protocol::MAX_PACKETS_PER_FRAME`
+    pub const MAX_PACKETS_PER_FRAME: u16 = core_protocol::MAX_PACKETS_PER_FRAME as u16;
+    /// Максимально допустимый скачок `frame_id` вперед относительно последнего завершенного кадра
+    pub const MAX_FRAME_ID_JUMP: u32 = 1024;
     const MAX_CHUNK_POOL_SIZE: usize = 256;
+    /// Верхний порог емкости чанка для возврата в пул (более крупные буферы освобождаются)
+    const MAX_RECYCLED_CHUNK_CAPACITY: usize = 2048;
+    const MAX_SLOT_VEC_POOL_SIZE: usize = 16;
+    const MAX_RECYCLED_SLOT_CAPACITY: usize = core_protocol::MAX_PACKETS_PER_FRAME;
+    const MAX_FRAME_DATA_POOL_SIZE: usize = 4;
+    const MAX_RECYCLED_FRAME_DATA_CAPACITY: usize = 4 * 1024 * 1024;
 
     pub fn new(max_frame_age: Duration) -> Self {
+        let max_pending_frames = 8; // Не более 8 неполных кадров одновременно
         Self {
             pending_frames: BTreeMap::new(),
             max_frame_age,
             latest_completed_frame_id: 0,
             has_completed_any: false,
             last_cleanup: Instant::now(),
-            max_pending_frames: 8, // Не более 8 неполных кадров одновременно
+            max_pending_frames,
             expected_session_id: None,
+            next_insertion_seq: 0,
             chunk_pool: Vec::with_capacity(Self::MAX_CHUNK_POOL_SIZE),
+            slot_vec_pool: Vec::with_capacity(Self::MAX_SLOT_VEC_POOL_SIZE),
+            frame_data_pool: Vec::with_capacity(Self::MAX_FRAME_DATA_POOL_SIZE),
+            evict_ids: Vec::with_capacity(max_pending_frames),
+            nack_scratch: Vec::with_capacity(32),
         }
     }
 
-    fn alloc_chunk(&mut self, payload: &[u8]) -> Vec<u8> {
-        let mut buf = self
-            .chunk_pool
-            .pop()
-            .unwrap_or_else(|| Vec::with_capacity(1400));
+    fn alloc_chunk_from_pool(chunk_pool: &mut Vec<Vec<u8>>, payload: &[u8]) -> Vec<u8> {
+        if payload.len() > Self::MAX_RECYCLED_CHUNK_CAPACITY {
+            let mut buf = Vec::with_capacity(payload.len());
+            buf.extend_from_slice(payload);
+            return buf;
+        }
+        let mut buf = chunk_pool.pop().unwrap_or_else(|| Vec::with_capacity(1400));
         buf.clear();
         buf.extend_from_slice(payload);
         buf
     }
 
-    fn recycle_frame_chunks(&mut self, mut frame: PartialFrame) {
-        for mut chunk in frame.chunks.drain(..).flatten() {
-            if self.chunk_pool.len() < Self::MAX_CHUNK_POOL_SIZE {
-                chunk.clear();
-                self.chunk_pool.push(chunk);
+    fn recycle_chunk_to_pool(chunk_pool: &mut Vec<Vec<u8>>, mut chunk: Vec<u8>) {
+        if chunk.capacity() <= Self::MAX_RECYCLED_CHUNK_CAPACITY
+            && chunk_pool.len() < Self::MAX_CHUNK_POOL_SIZE
+        {
+            chunk.clear();
+            chunk_pool.push(chunk);
+        }
+    }
+
+    fn alloc_slot_vec_from_pool(
+        slot_vec_pool: &mut Vec<Vec<Option<Vec<u8>>>>,
+        total_packets: usize,
+    ) -> Vec<Option<Vec<u8>>> {
+        let mut slots = if let Some(idx) = slot_vec_pool
+            .iter()
+            .position(|v| v.capacity() >= total_packets)
+        {
+            slot_vec_pool.swap_remove(idx)
+        } else {
+            slot_vec_pool
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(total_packets))
+        };
+        slots.clear();
+        if slots.capacity() < total_packets {
+            slots.reserve_exact(total_packets);
+        }
+        slots.resize_with(total_packets, || None);
+        slots
+    }
+
+    fn recycle_slot_vec_to_pool(
+        chunk_pool: &mut Vec<Vec<u8>>,
+        slot_vec_pool: &mut Vec<Vec<Option<Vec<u8>>>>,
+        mut slots: Vec<Option<Vec<u8>>>,
+    ) {
+        for slot in slots.iter_mut() {
+            if let Some(chunk) = slot.take() {
+                Self::recycle_chunk_to_pool(chunk_pool, chunk);
             }
+        }
+        slots.clear();
+        if slots.capacity() <= Self::MAX_RECYCLED_SLOT_CAPACITY
+            && slot_vec_pool.len() < Self::MAX_SLOT_VEC_POOL_SIZE
+        {
+            slot_vec_pool.push(slots);
+        }
+    }
+
+    fn recycle_frame_chunks(&mut self, frame: PartialFrame) {
+        Self::recycle_slot_vec_to_pool(&mut self.chunk_pool, &mut self.slot_vec_pool, frame.chunks);
+    }
+
+    /// Вернуть буфер данных завершенного кадра обратно в пул для повторного использования
+    pub fn recycle_frame_buffer(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() <= Self::MAX_RECYCLED_FRAME_DATA_CAPACITY
+            && self.frame_data_pool.len() < Self::MAX_FRAME_DATA_POOL_SIZE
+        {
+            buf.clear();
+            self.frame_data_pool.push(buf);
         }
     }
 
     /// Привязка сборщика к конкретному идентификатору сессии
     pub fn set_expected_session_id(&mut self, session_id: Option<u64>) {
         self.expected_session_id = session_id;
-        self.pending_frames.clear();
+        let old_frames = std::mem::take(&mut self.pending_frames);
+        for (_, frame) in old_frames {
+            self.recycle_frame_chunks(frame);
+        }
+        self.evict_ids.clear();
         self.has_completed_any = false;
     }
 
@@ -89,156 +172,284 @@ impl FrameReassembler {
         &mut self,
         packet_bytes: &[u8],
     ) -> Result<Option<ReassembledFrame>, PacketError> {
+        let mut frame = ReassembledFrame::default();
+        if self.process_packet_core(packet_bytes, &mut frame, true)? {
+            Ok(Some(frame))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Обработка входящего пакета с записью завершенного кадра в переиспользуемый `out_frame` (Zero-Allocation)
+    pub fn process_packet_into(
+        &mut self,
+        packet_bytes: &[u8],
+        out_frame: &mut ReassembledFrame,
+    ) -> Result<bool, PacketError> {
+        self.process_packet_core(packet_bytes, out_frame, false)
+    }
+
+    fn evict_for_capacity(&mut self) {
+        self.cleanup_stale_frames();
+        if self.pending_frames.len() >= self.max_pending_frames {
+            // При переполнении сначала вытесняем самый старый по времени вставки P-кадр
+            // (строгий полный порядок `(created_at, insertion_seq)`), сохраняя
+            // восстанавливающиеся ключевые кадры.
+            let oldest_id_opt = self
+                .pending_frames
+                .iter()
+                .filter(|(_, frame)| !frame.is_keyframe)
+                .min_by_key(|(_, frame)| (frame.created_at, frame.insertion_seq))
+                .map(|(&id, _)| id)
+                .or_else(|| {
+                    self.pending_frames
+                        .iter()
+                        .min_by_key(|(_, frame)| (frame.created_at, frame.insertion_seq))
+                        .map(|(&id, _)| id)
+                });
+            if let Some(oldest_id) = oldest_id_opt {
+                if let Some(evicted) = self.pending_frames.remove(&oldest_id) {
+                    self.recycle_frame_chunks(evicted);
+                }
+            }
+        }
+    }
+
+    fn finalize_completed_frame(&mut self, frame_id: u32, is_keyframe: bool) {
+        if !self.has_completed_any || is_newer_frame(frame_id, self.latest_completed_frame_id) {
+            self.latest_completed_frame_id = frame_id;
+            self.has_completed_any = true;
+        }
+
+        // После завершения кадра очищаем устаревшие записи без оставления зомби:
+        // - Ключевой кадр сбрасывает ВСЕ более старые неполные кадры (и P, и IDR).
+        // - P-кадр сбрасывает более старые неполные P-кадры (прекращая бесполезные NACK),
+        //   но сохраняет более старые неполные ключевые кадры, чтобы NACK-ретрансмит
+        //   мог завершить IDR и восстановить цепочку декодирования.
+        self.evict_ids.clear();
+        for (&id, frame) in &self.pending_frames {
+            if !is_newer_frame(id, frame_id) && (is_keyframe || !frame.is_keyframe) {
+                self.evict_ids.push(id);
+            }
+        }
+        while let Some(id) = self.evict_ids.pop() {
+            if let Some(evicted) = self.pending_frames.remove(&id) {
+                self.recycle_frame_chunks(evicted);
+            }
+        }
+    }
+
+    fn process_packet_core(
+        &mut self,
+        packet_bytes: &[u8],
+        out_frame: &mut ReassembledFrame,
+        take_pooled_data: bool,
+    ) -> Result<bool, PacketError> {
         let (header, payload) = DatagramHeader::parse(packet_bytes)?;
+
+        // Отсекаем не-видео каналы сразу после разбора заголовка, не затрагивая состояние сборщика
+        if header.get_channel()? != ChannelId::Video {
+            return Ok(false);
+        }
+
+        let session_id = header.get_session_id();
 
         // Фильтрация чужих пакетов при наличии активной сессии
         if let Some(expected_sid) = self.expected_session_id {
-            if header.get_session_id() != expected_sid {
-                return Ok(None);
+            if session_id != expected_sid {
+                return Ok(false);
             }
         }
 
         // Пакеты Hole Punch не содержат видеоданных
         if header.is_hole_punch() {
-            return Ok(None);
+            return Ok(false);
         }
 
         let frame_id = header.get_frame_id();
         let packet_idx = header.get_packet_index() as usize;
         let total_packets = header.get_total_packets();
+        let timestamp_us = header.get_timestamp_us();
+        let is_keyframe = header.is_keyframe();
 
         // Защита от поврежденных или вредоносных пакетов
         if total_packets == 0
             || total_packets > Self::MAX_PACKETS_PER_FRAME
             || packet_idx >= total_packets as usize
         {
-            return Ok(None);
+            return Ok(false);
         }
 
-        // Отбрасываем пакеты уже завершенных или устаревших кадров
-        if self.has_completed_any && !is_newer_frame(frame_id, self.latest_completed_frame_id) {
-            return Ok(None);
-        }
-
-        // Периодическая очистка устаревших кадров раз в 25 мс
+        // Периодическая очистка устаревших кадров раз в 25 мс.
+        // Выполняем до проверки pending_frames, чтобы просроченный старый кадр
+        // не мог «воскреснуть» при приходе запоздалого пакета.
         if self.last_cleanup.elapsed() >= Duration::from_millis(25) {
             self.cleanup_stale_frames();
             self.last_cleanup = Instant::now();
         }
 
-        // Защита от переполнения очереди ожидания
-        if self.pending_frames.len() >= self.max_pending_frames
-            && !self.pending_frames.contains_key(&frame_id)
-        {
-            self.cleanup_stale_frames();
-            if self.pending_frames.len() >= self.max_pending_frames {
-                // Находим самый старый кадр с учетом циклического переполнения u32 (Sequence Rollover)
-                if let Some(&oldest_id) = self.pending_frames.keys().min_by(|&&a, &&b| {
-                    if a == b {
-                        std::cmp::Ordering::Equal
-                    } else if is_newer_frame(b, a) {
-                        std::cmp::Ordering::Less
-                    } else {
-                        std::cmp::Ordering::Greater
-                    }
-                }) {
-                    if let Some(evicted) = self.pending_frames.remove(&oldest_id) {
-                        self.recycle_frame_chunks(evicted);
-                    }
+        let now = Instant::now();
+        let pending_len = self.pending_frames.len();
+
+        let completed_partial = match self.pending_frames.entry(frame_id) {
+            Entry::Occupied(mut occupied) => {
+                let partial = occupied.get_mut();
+
+                // Проверяем согласованность метаданных фрагмента с уже собираемым кадром
+                if partial.total_packets != total_packets
+                    || partial.session_id != session_id
+                    || partial.is_keyframe != is_keyframe
+                    || partial.timestamp_us != timestamp_us
+                {
+                    return Ok(false);
                 }
-            }
-        }
 
-        let mut new_chunk_opt = None;
-        if let Some(partial) = self.pending_frames.get(&frame_id) {
-            if partial.total_packets != total_packets {
-                return Ok(None);
-            }
-            if packet_idx < partial.chunks.len() && partial.chunks[packet_idx].is_none() {
-                new_chunk_opt = Some(self.alloc_chunk(payload));
-            }
-        } else {
-            new_chunk_opt = Some(self.alloc_chunk(payload));
-        }
+                partial.max_packet_idx_seen = partial.max_packet_idx_seen.max(packet_idx as u16);
 
-        let partial = self
-            .pending_frames
-            .entry(frame_id)
-            .or_insert_with(|| PartialFrame {
-                session_id: header.get_session_id(),
-                total_packets,
-                received_packets: 0,
-                max_packet_idx_seen: 0,
-                timestamp_us: header.get_timestamp_us(),
-                is_keyframe: header.is_keyframe(),
-                created_at: Instant::now(),
-                chunks: vec![None; total_packets as usize],
-            });
+                // Проверяем, не был ли этот фрагмент уже получен (дедупликация)
+                if packet_idx >= partial.chunks.len() || partial.chunks[packet_idx].is_some() {
+                    return Ok(false);
+                }
 
-        partial.max_packet_idx_seen = partial.max_packet_idx_seen.max(packet_idx as u16);
-
-        // Проверяем, не был ли этот фрагмент уже получен (дедупликация)
-        if let Some(chunk_buf) = new_chunk_opt {
-            if packet_idx < partial.chunks.len() && partial.chunks[packet_idx].is_none() {
+                let chunk_buf = Self::alloc_chunk_from_pool(&mut self.chunk_pool, payload);
                 partial.chunks[packet_idx] = Some(chunk_buf);
                 partial.received_packets += 1;
+                partial.last_activity_at = now;
 
                 if partial.received_packets == partial.total_packets {
-                    // Все фрагменты получены — собираем целый кадр
-                    let total_size: usize = partial
-                        .chunks
-                        .iter()
-                        .map(|c| c.as_ref().map_or(0, |b| b.len()))
-                        .sum();
-
-                    let mut full_data = Vec::with_capacity(total_size);
-                    for mut chunk in partial.chunks.drain(..).flatten() {
-                        full_data.extend_from_slice(&chunk);
-                        if self.chunk_pool.len() < Self::MAX_CHUNK_POOL_SIZE {
-                            chunk.clear();
-                            self.chunk_pool.push(chunk);
-                        }
-                    }
-
-                    let completed = ReassembledFrame {
-                        session_id: partial.session_id,
-                        frame_id,
-                        timestamp_us: partial.timestamp_us,
-                        is_keyframe: partial.is_keyframe,
-                        data: full_data,
-                    };
-
-                    let is_keyframe = partial.is_keyframe;
-                    self.pending_frames.remove(&frame_id);
-
-                    if !self.has_completed_any
-                        || is_newer_frame(frame_id, self.latest_completed_frame_id)
-                    {
-                        self.latest_completed_frame_id = frame_id;
-                        self.has_completed_any = true;
-                    }
-
-                    // При получении ключевого кадра сбрасываем более старые неполные P-кадры
-                    if is_keyframe {
-                        let stale_ids: Vec<u32> = self
-                            .pending_frames
-                            .keys()
-                            .copied()
-                            .filter(|&id| !is_newer_frame(id, frame_id))
-                            .collect();
-                        for id in stale_ids {
-                            if let Some(evicted) = self.pending_frames.remove(&id) {
-                                self.recycle_frame_chunks(evicted);
-                            }
-                        }
-                    }
-
-                    return Ok(Some(completed));
+                    Some(occupied.remove())
+                } else {
+                    None
                 }
             }
+            Entry::Vacant(vacant) => {
+                // Отбрасываем пакеты уже завершенных или устаревших кадров, а также аномальные
+                // скачки `frame_id` за пределы окна переупорядочивания `MAX_FRAME_ID_JUMP`.
+                if self.has_completed_any {
+                    if !is_newer_frame(frame_id, self.latest_completed_frame_id) {
+                        return Ok(false);
+                    }
+                    if frame_id.wrapping_sub(self.latest_completed_frame_id)
+                        > Self::MAX_FRAME_ID_JUMP
+                    {
+                        return Ok(false);
+                    }
+                }
+
+                // Быстрый путь для однопакетного кадра без вставки в BTreeMap и пулы
+                if total_packets == 1 {
+                    out_frame.session_id = session_id;
+                    out_frame.frame_id = frame_id;
+                    out_frame.timestamp_us = timestamp_us;
+                    out_frame.is_keyframe = is_keyframe;
+                    if take_pooled_data {
+                        if let Some(pooled) = self.frame_data_pool.pop() {
+                            out_frame.data = pooled;
+                        }
+                    }
+                    out_frame.data.clear();
+                    if out_frame.data.capacity() < payload.len() {
+                        out_frame.data.reserve(payload.len());
+                    }
+                    out_frame.data.extend_from_slice(payload);
+
+                    self.finalize_completed_frame(frame_id, is_keyframe);
+                    return Ok(true);
+                }
+
+                let seq = self.next_insertion_seq;
+                self.next_insertion_seq = self.next_insertion_seq.wrapping_add(1);
+
+                if pending_len < self.max_pending_frames {
+                    let mut chunks = Self::alloc_slot_vec_from_pool(
+                        &mut self.slot_vec_pool,
+                        total_packets as usize,
+                    );
+                    let chunk_buf = Self::alloc_chunk_from_pool(&mut self.chunk_pool, payload);
+                    chunks[packet_idx] = Some(chunk_buf);
+
+                    vacant.insert(PartialFrame {
+                        session_id,
+                        total_packets,
+                        received_packets: 1,
+                        max_packet_idx_seen: packet_idx as u16,
+                        timestamp_us,
+                        is_keyframe,
+                        created_at: now,
+                        last_activity_at: now,
+                        insertion_seq: seq,
+                        chunks,
+                    });
+                    return Ok(false);
+                } else {
+                    self.evict_for_capacity();
+
+                    let mut chunks = Self::alloc_slot_vec_from_pool(
+                        &mut self.slot_vec_pool,
+                        total_packets as usize,
+                    );
+                    let chunk_buf = Self::alloc_chunk_from_pool(&mut self.chunk_pool, payload);
+                    chunks[packet_idx] = Some(chunk_buf);
+
+                    self.pending_frames.insert(
+                        frame_id,
+                        PartialFrame {
+                            session_id,
+                            total_packets,
+                            received_packets: 1,
+                            max_packet_idx_seen: packet_idx as u16,
+                            timestamp_us,
+                            is_keyframe,
+                            created_at: now,
+                            last_activity_at: now,
+                            insertion_seq: seq,
+                            chunks,
+                        },
+                    );
+                    return Ok(false);
+                }
+            }
+        };
+
+        if let Some(mut partial) = completed_partial {
+            // Все фрагменты получены — собираем целый кадр
+            let total_size: usize = partial
+                .chunks
+                .iter()
+                .map(|c| c.as_ref().map_or(0, |b| b.len()))
+                .sum();
+
+            out_frame.session_id = partial.session_id;
+            out_frame.frame_id = frame_id;
+            out_frame.timestamp_us = partial.timestamp_us;
+            out_frame.is_keyframe = partial.is_keyframe;
+            if take_pooled_data {
+                if let Some(pooled) = self.frame_data_pool.pop() {
+                    out_frame.data = pooled;
+                }
+            }
+            out_frame.data.clear();
+            if out_frame.data.capacity() < total_size {
+                out_frame.data.reserve(total_size);
+            }
+
+            for slot in partial.chunks.iter_mut() {
+                if let Some(chunk) = slot.take() {
+                    out_frame.data.extend_from_slice(&chunk);
+                    Self::recycle_chunk_to_pool(&mut self.chunk_pool, chunk);
+                }
+            }
+            Self::recycle_slot_vec_to_pool(
+                &mut self.chunk_pool,
+                &mut self.slot_vec_pool,
+                partial.chunks,
+            );
+
+            self.finalize_completed_frame(frame_id, is_keyframe);
+            return Ok(true);
         }
 
-        Ok(None)
+        Ok(false)
     }
 
     /// Получить список номеров недостающих пакетов для указанного кадра среди всех фрагментов (0..total_packets).
@@ -289,16 +500,107 @@ impl FrameReassembler {
         }
     }
 
+    /// Собрать список отсутствующих пакетов для всех неполных кадров, которые либо строго старше
+    /// `current_frame_id`, либо не получали новых фрагментов дольше `min_age`.
+    ///
+    /// Очищает `out` и добавляет `(frame_id, missing_indices)` (не более `max_indices_per_frame`
+    /// индексов на кадр), что позволяет выявлять в том числе потерянные хвостовые пакеты и малые кадры.
+    pub fn collect_pending_nacks(
+        &self,
+        min_age: Duration,
+        current_frame_id: Option<u32>,
+        max_indices_per_frame: usize,
+        out: &mut Vec<(u32, Vec<u16>)>,
+    ) {
+        out.clear();
+        if max_indices_per_frame == 0 {
+            return;
+        }
+
+        let now = Instant::now();
+        for (&frame_id, partial) in &self.pending_frames {
+            let is_older = current_frame_id.is_some_and(|cur| is_newer_frame(cur, frame_id));
+            let is_inactive = now.duration_since(partial.last_activity_at) >= min_age;
+            if !is_older && !is_inactive {
+                continue;
+            }
+
+            let remaining_missing =
+                (partial.total_packets as usize).saturating_sub(partial.received_packets as usize);
+            if remaining_missing == 0 {
+                continue;
+            }
+
+            let mut missing = Vec::with_capacity(remaining_missing.min(max_indices_per_frame));
+            for (idx, chunk) in partial.chunks.iter().enumerate() {
+                if chunk.is_none() {
+                    missing.push(idx as u16);
+                    if missing.len() >= max_indices_per_frame {
+                        break;
+                    }
+                }
+            }
+
+            if !missing.is_empty() {
+                out.push((frame_id, missing));
+            }
+        }
+    }
+
+    /// Обойти все кадры с недостающими пакетами без выделения `Vec<u16>` на каждом вызове (использует `nack_scratch`)
+    pub fn for_each_pending_nack<F>(
+        &mut self,
+        min_age: Duration,
+        current_frame_id: Option<u32>,
+        max_indices_per_frame: usize,
+        mut f: F,
+    ) where
+        F: FnMut(u32, &[u16]),
+    {
+        if max_indices_per_frame == 0 {
+            return;
+        }
+
+        let now = Instant::now();
+        for (&frame_id, partial) in &self.pending_frames {
+            let is_older = current_frame_id.is_some_and(|cur| is_newer_frame(cur, frame_id));
+            let is_inactive = now.duration_since(partial.last_activity_at) >= min_age;
+            if !is_older && !is_inactive {
+                continue;
+            }
+
+            let remaining_missing =
+                (partial.total_packets as usize).saturating_sub(partial.received_packets as usize);
+            if remaining_missing == 0 {
+                continue;
+            }
+
+            self.nack_scratch.clear();
+            for (idx, chunk) in partial.chunks.iter().enumerate() {
+                if chunk.is_none() {
+                    self.nack_scratch.push(idx as u16);
+                    if self.nack_scratch.len() >= max_indices_per_frame {
+                        break;
+                    }
+                }
+            }
+
+            if !self.nack_scratch.is_empty() {
+                f(frame_id, &self.nack_scratch);
+            }
+        }
+    }
+
     fn cleanup_stale_frames(&mut self) {
         let now = Instant::now();
         let max_age = self.max_frame_age;
-        let stale_ids: Vec<u32> = self
-            .pending_frames
-            .iter()
-            .filter(|(_, frame)| now.duration_since(frame.created_at) >= max_age)
-            .map(|(&id, _)| id)
-            .collect();
-        for id in stale_ids {
+        self.evict_ids.clear();
+        for (&id, frame) in &self.pending_frames {
+            if now.duration_since(frame.created_at) >= max_age {
+                self.evict_ids.push(id);
+            }
+        }
+        while let Some(id) = self.evict_ids.pop() {
             if let Some(evicted) = self.pending_frames.remove(&id) {
                 self.recycle_frame_chunks(evicted);
             }
@@ -366,5 +668,631 @@ mod tests {
         assert!(is_newer_frame(0, u32::MAX));
         assert!(!is_newer_frame(u32::MAX, 0));
         assert!(!is_newer_frame(10, 15));
+    }
+
+    fn make_datagrams(
+        session_id: u64,
+        frame_id: u32,
+        timestamp_us: u64,
+        is_keyframe: bool,
+        payload: &[u8],
+        max_payload: usize,
+    ) -> Vec<Vec<u8>> {
+        FramePacketizer::packetize_to_datagrams(
+            session_id,
+            frame_id,
+            timestamp_us,
+            is_keyframe,
+            payload,
+            max_payload,
+        )
+    }
+
+    #[test]
+    fn test_keyframe_nack_completes_after_newer_pframe_completes() {
+        let mut reassembler = FrameReassembler::new(Duration::from_millis(100));
+        let session_id = 0xCAFE_BABE;
+
+        // Keyframe N=10 split into 4 packets; drop packet #1 to simulate loss awaiting NACK.
+        let kf_payload: Vec<u8> = (0u8..16).collect();
+        let kf_pkts = make_datagrams(session_id, 10, 1000, true, &kf_payload, 4);
+        assert_eq!(kf_pkts.len(), 4);
+
+        for (idx, pkt) in kf_pkts.iter().enumerate() {
+            if idx != 1 {
+                assert!(reassembler.process_packet(pkt).unwrap().is_none());
+            }
+        }
+        assert_eq!(reassembler.get_missing_packets(10), Some(vec![1]));
+
+        // Newer P-frame N+1=11 arrives completely before N's NACK retransmit arrives.
+        let p_payload: Vec<u8> = (100u8..108).collect();
+        let p_pkts = make_datagrams(session_id, 11, 2000, false, &p_payload, 4);
+        assert_eq!(p_pkts.len(), 2);
+
+        let mut p_completed = None;
+        for pkt in &p_pkts {
+            if let Some(f) = reassembler.process_packet(pkt).unwrap() {
+                p_completed = Some(f);
+            }
+        }
+        let p_frame = p_completed.expect("P-frame N+1 must complete");
+        assert_eq!(p_frame.frame_id, 11);
+        assert!(!p_frame.is_keyframe);
+        assert_eq!(p_frame.data, p_payload);
+        assert_eq!(reassembler.latest_completed_frame_id, 11);
+
+        // Keyframe N=10 must remain tracked in pending_frames so its NACK can recover it.
+        assert!(reassembler.pending_frames.contains_key(&10));
+        assert_eq!(reassembler.get_missing_packets(10), Some(vec![1]));
+
+        // NACK retransmit for packet #1 of keyframe N=10 arrives and completes N cleanly!
+        let kf_frame = reassembler
+            .process_packet(&kf_pkts[1])
+            .unwrap()
+            .expect("Keyframe N must complete when its NACK retransmit arrives");
+        assert_eq!(kf_frame.frame_id, 10);
+        assert!(kf_frame.is_keyframe);
+        assert_eq!(kf_frame.data, kf_payload);
+        assert!(reassembler.pending_frames.is_empty());
+        assert_eq!(reassembler.latest_completed_frame_id, 11);
+
+        // Duplicate packet of now-completed keyframe N=10 must be dropped cleanly.
+        assert!(reassembler.process_packet(&kf_pkts[0]).unwrap().is_none());
+        assert!(reassembler.pending_frames.is_empty());
+    }
+
+    #[test]
+    fn test_newer_keyframe_evicts_older_incomplete_frames_and_recycles_chunks() {
+        let mut reassembler = FrameReassembler::new(Duration::from_millis(100));
+        let session_id = 0xDEAD_BEEF;
+
+        // Incomplete keyframe N=20 (3 of 4 packets received -> 3 chunks allocated)
+        let kf1_pkts = make_datagrams(session_id, 20, 1000, true, &[0x11; 16], 4);
+        for pkt in &kf1_pkts[..3] {
+            assert!(reassembler.process_packet(pkt).unwrap().is_none());
+        }
+
+        // Incomplete P-frame N+1=21 (2 of 3 packets received -> 2 chunks allocated)
+        let p_pkts = make_datagrams(session_id, 21, 2000, false, &[0x22; 12], 4);
+        for pkt in &p_pkts[..2] {
+            assert!(reassembler.process_packet(pkt).unwrap().is_none());
+        }
+
+        assert_eq!(reassembler.pending_frames.len(), 2);
+        assert_eq!(reassembler.chunk_pool.len(), 0);
+        assert_eq!(reassembler.get_missing_packets(20), Some(vec![3]));
+        assert_eq!(reassembler.get_missing_packets(21), Some(vec![2]));
+
+        // Newer keyframe N+2=22 (2 packets) arrives and completes.
+        let kf2_payload = vec![0x33; 8];
+        let kf2_pkts = make_datagrams(session_id, 22, 3000, true, &kf2_payload, 4);
+        assert!(reassembler.process_packet(&kf2_pkts[0]).unwrap().is_none());
+        let kf2 = reassembler
+            .process_packet(&kf2_pkts[1])
+            .unwrap()
+            .expect("Newer keyframe N+2 must complete");
+        assert_eq!(kf2.frame_id, 22);
+        assert!(kf2.is_keyframe);
+        assert_eq!(kf2.data, kf2_payload);
+
+        // No zombies left in pending_frames; no further NACKs emitted for N or N+1.
+        assert!(reassembler.pending_frames.is_empty());
+        assert_eq!(reassembler.get_missing_packets(20), None);
+        assert_eq!(reassembler.get_missing_packets(21), None);
+        assert_eq!(reassembler.get_missing_packets_in_flight(20), None);
+        assert_eq!(reassembler.get_missing_packets_in_flight(21), None);
+
+        // Chunks from N (3), N+1 (2), and N+2 (2) are all recycled into chunk_pool.
+        assert_eq!(reassembler.chunk_pool.len(), 7);
+
+        // Late retransmits for evicted frames N and N+1 are ignored and do not recreate zombies.
+        assert!(reassembler.process_packet(&kf1_pkts[3]).unwrap().is_none());
+        assert!(reassembler.process_packet(&p_pkts[2]).unwrap().is_none());
+        assert!(reassembler.pending_frames.is_empty());
+    }
+
+    #[test]
+    fn test_duplicate_packets_for_already_completed_frames_are_dropped() {
+        let mut reassembler = FrameReassembler::new(Duration::from_millis(100));
+        let session_id = 0x5555;
+
+        // Complete multi-packet keyframe 50
+        let kf50_pkts = make_datagrams(session_id, 50, 1000, true, &[0xAA; 12], 4);
+        let mut completed = None;
+        for pkt in &kf50_pkts {
+            if let Some(f) = reassembler.process_packet(pkt).unwrap() {
+                completed = Some(f);
+            }
+        }
+        assert_eq!(completed.unwrap().frame_id, 50);
+
+        // Duplicate packets of already-completed keyframe 50 must be dropped
+        for pkt in &kf50_pkts {
+            assert!(reassembler.process_packet(pkt).unwrap().is_none());
+        }
+        assert!(reassembler.pending_frames.is_empty());
+
+        // Complete single-packet P-frame 51
+        let p51_pkts = make_datagrams(session_id, 51, 2000, false, &[0xBB; 4], 4);
+        assert_eq!(p51_pkts.len(), 1);
+        assert_eq!(
+            reassembler
+                .process_packet(&p51_pkts[0])
+                .unwrap()
+                .unwrap()
+                .frame_id,
+            51
+        );
+
+        // Duplicates of frame 51 (== latest), frame 50 (< latest), and unseen older frame 49 (< latest)
+        assert!(reassembler.process_packet(&p51_pkts[0]).unwrap().is_none());
+        assert!(reassembler.process_packet(&kf50_pkts[0]).unwrap().is_none());
+        let old49_pkts = make_datagrams(session_id, 49, 500, true, &[0xCC; 4], 4);
+        assert!(reassembler
+            .process_packet(&old49_pkts[0])
+            .unwrap()
+            .is_none());
+        assert!(reassembler.pending_frames.is_empty());
+
+        // Single-packet keyframe 52 completes; immediate duplicate must also be dropped
+        let kf52_pkts = make_datagrams(session_id, 52, 3000, true, &[0xDD; 4], 4);
+        assert_eq!(kf52_pkts.len(), 1);
+        assert_eq!(
+            reassembler
+                .process_packet(&kf52_pkts[0])
+                .unwrap()
+                .unwrap()
+                .frame_id,
+            52
+        );
+        assert!(reassembler.process_packet(&kf52_pkts[0]).unwrap().is_none());
+        assert!(reassembler.pending_frames.is_empty());
+    }
+
+    #[test]
+    fn test_newer_pframe_evicts_older_incomplete_pframe_without_zombies() {
+        let mut reassembler = FrameReassembler::new(Duration::from_millis(100));
+        let session_id = 0x7777;
+
+        // Incomplete P-frame 100 (2 of 3 packets received)
+        let p100_pkts = make_datagrams(session_id, 100, 1000, false, &[0x10; 12], 4);
+        assert!(reassembler.process_packet(&p100_pkts[0]).unwrap().is_none());
+        assert!(reassembler.process_packet(&p100_pkts[2]).unwrap().is_none());
+        assert_eq!(reassembler.get_missing_packets(100), Some(vec![1]));
+
+        // Newer P-frame 101 completes
+        let p101_pkts = make_datagrams(session_id, 101, 2000, false, &[0x20; 8], 4);
+        assert!(reassembler.process_packet(&p101_pkts[0]).unwrap().is_none());
+        let f101 = reassembler
+            .process_packet(&p101_pkts[1])
+            .unwrap()
+            .expect("P-frame 101 must complete");
+        assert_eq!(f101.frame_id, 101);
+
+        // Older incomplete P-frame 100 must be evicted cleanly (no zombie, chunks recycled)
+        assert!(reassembler.pending_frames.is_empty());
+        assert_eq!(reassembler.get_missing_packets(100), None);
+        assert_eq!(reassembler.chunk_pool.len(), 4);
+
+        // Late packet for evicted P-frame 100 must be dropped
+        assert!(reassembler.process_packet(&p100_pkts[1]).unwrap().is_none());
+        assert!(reassembler.pending_frames.is_empty());
+    }
+
+    #[test]
+    fn test_expired_pending_keyframe_is_not_resurrected_by_late_packet() {
+        let mut reassembler = FrameReassembler::new(Duration::from_millis(30));
+        let session_id = 0x8888;
+
+        let kf_pkts = make_datagrams(session_id, 10, 1000, true, &[0x44; 12], 4);
+        assert!(reassembler.process_packet(&kf_pkts[0]).unwrap().is_none());
+        assert!(reassembler.process_packet(&kf_pkts[2]).unwrap().is_none());
+
+        // Newer P-frame 11 completes; keyframe 10 stays pending for recovery.
+        let p_pkts = make_datagrams(session_id, 11, 2000, false, &[0x55; 4], 4);
+        assert!(reassembler.process_packet(&p_pkts[0]).unwrap().is_some());
+        assert!(reassembler.pending_frames.contains_key(&10));
+
+        // Wait past both max_frame_age (30ms) and cleanup interval (25ms).
+        std::thread::sleep(Duration::from_millis(45));
+
+        // Late packet for expired keyframe 10 triggers cleanup first and is dropped without resurrection.
+        assert!(reassembler.process_packet(&kf_pkts[1]).unwrap().is_none());
+        assert!(reassembler.pending_frames.is_empty());
+    }
+
+    #[test]
+    fn test_rollover_keyframe_nack_recovery_and_eviction() {
+        let mut reassembler = FrameReassembler::new(Duration::from_millis(100));
+        let session_id = 0x9999;
+
+        // Keyframe at u32::MAX missing packet #1
+        let kf_payload = vec![0xAB; 12];
+        let kf_pkts = make_datagrams(session_id, u32::MAX, 1000, true, &kf_payload, 4);
+        assert!(reassembler.process_packet(&kf_pkts[0]).unwrap().is_none());
+        assert!(reassembler.process_packet(&kf_pkts[2]).unwrap().is_none());
+
+        // P-frame 0 (wrapped newer than u32::MAX) completes
+        let p0_pkts = make_datagrams(session_id, 0, 2000, false, &[0xCD; 4], 4);
+        assert_eq!(
+            reassembler
+                .process_packet(&p0_pkts[0])
+                .unwrap()
+                .unwrap()
+                .frame_id,
+            0
+        );
+
+        // Retransmit for u32::MAX completes it cleanly across rollover boundary
+        let recovered = reassembler
+            .process_packet(&kf_pkts[1])
+            .unwrap()
+            .expect("Keyframe u32::MAX must complete after P-frame 0");
+        assert_eq!(recovered.frame_id, u32::MAX);
+        assert_eq!(recovered.data, kf_payload);
+        assert!(reassembler.pending_frames.is_empty());
+
+        // Now test newer keyframe 2 evicting older incomplete frames u32::MAX+1 (0) and 1
+        // Reset session to start fresh across rollover
+        reassembler.set_expected_session_id(Some(session_id));
+        let old_kf = make_datagrams(session_id, u32::MAX, 3000, true, &[0x11; 8], 4);
+        let old_p = make_datagrams(session_id, 0, 4000, false, &[0x22; 8], 4);
+        assert!(reassembler.process_packet(&old_kf[0]).unwrap().is_none());
+        assert!(reassembler.process_packet(&old_p[0]).unwrap().is_none());
+        assert_eq!(reassembler.pending_frames.len(), 2);
+
+        let new_kf = make_datagrams(session_id, 1, 5000, true, &[0x33; 4], 4);
+        assert_eq!(
+            reassembler
+                .process_packet(&new_kf[0])
+                .unwrap()
+                .unwrap()
+                .frame_id,
+            1
+        );
+        assert!(reassembler.pending_frames.is_empty());
+    }
+
+    #[test]
+    fn test_overflow_prefers_evicting_pframe_over_pending_keyframe() {
+        let mut reassembler = FrameReassembler::new(Duration::from_millis(100));
+        let session_id = 0xABCD;
+
+        // Pending keyframe 10 (missing pkt 1)
+        let kf_payload = vec![0x77; 8];
+        let kf_pkts = make_datagrams(session_id, 10, 1000, true, &kf_payload, 4);
+        assert!(reassembler.process_packet(&kf_pkts[0]).unwrap().is_none());
+
+        // Fill remaining 7 slots with incomplete P-frames 11..=17
+        for fid in 11..=17u32 {
+            let pkts = make_datagrams(session_id, fid, (fid as u64) * 1000, false, &[0x11; 8], 4);
+            assert!(reassembler.process_packet(&pkts[0]).unwrap().is_none());
+        }
+        assert_eq!(reassembler.pending_frames.len(), 8);
+
+        // Arriving P-frame 18 forces overflow eviction -> must evict oldest P-frame 11, NOT keyframe 10
+        let p18_pkts = make_datagrams(session_id, 18, 18_000, false, &[0x22; 8], 4);
+        assert!(reassembler.process_packet(&p18_pkts[0]).unwrap().is_none());
+        assert!(reassembler.pending_frames.contains_key(&10));
+        assert!(!reassembler.pending_frames.contains_key(&11));
+
+        // Keyframe 10 can still complete when its missing packet arrives
+        let kf = reassembler
+            .process_packet(&kf_pkts[1])
+            .unwrap()
+            .expect("Pending keyframe must survive P-frame overflow eviction");
+        assert_eq!(kf.frame_id, 10);
+        assert_eq!(kf.data, kf_payload);
+    }
+
+    #[test]
+    fn test_rejects_excessive_frame_id_jump() {
+        let mut reassembler = FrameReassembler::new(Duration::from_millis(100));
+        let session_id = 0x1234;
+
+        // Fresh session establishes baseline at frame 50_000
+        let first = make_datagrams(session_id, 50_000, 1000, true, &[1, 2, 3, 4], 4);
+        assert_eq!(
+            reassembler
+                .process_packet(&first[0])
+                .unwrap()
+                .unwrap()
+                .frame_id,
+            50_000
+        );
+
+        // Jump of MAX_FRAME_ID_JUMP + 1 must be rejected without touching pending_frames
+        let too_far = make_datagrams(
+            session_id,
+            50_000 + FrameReassembler::MAX_FRAME_ID_JUMP + 1,
+            2000,
+            false,
+            &[5, 6, 7, 8],
+            4,
+        );
+        assert!(reassembler.process_packet(&too_far[0]).unwrap().is_none());
+        assert!(reassembler.pending_frames.is_empty());
+
+        // Huge jump must also be rejected
+        let huge_jump = make_datagrams(session_id, 50_000 + 500_000, 2500, true, &[9, 9], 4);
+        assert!(reassembler.process_packet(&huge_jump[0]).unwrap().is_none());
+        assert!(reassembler.pending_frames.is_empty());
+
+        // Jump right at MAX_FRAME_ID_JUMP is accepted
+        let boundary = make_datagrams(
+            session_id,
+            50_000 + FrameReassembler::MAX_FRAME_ID_JUMP,
+            3000,
+            false,
+            &[7, 8, 9, 10],
+            4,
+        );
+        let done = reassembler
+            .process_packet(&boundary[0])
+            .unwrap()
+            .expect("Jump at MAX_FRAME_ID_JUMP must be accepted");
+        assert_eq!(done.frame_id, 50_000 + FrameReassembler::MAX_FRAME_ID_JUMP);
+    }
+
+    #[test]
+    fn test_overflow_eviction_across_u32_rollover_order() {
+        let mut reassembler = FrameReassembler::new(Duration::from_millis(100));
+        let session_id = 0xDEAD_C0DE;
+
+        // Pending keyframe at u32::MAX - 3
+        let kf_pkts = make_datagrams(session_id, u32::MAX - 3, 1000, true, &[0x11; 8], 4);
+        assert!(reassembler.process_packet(&kf_pkts[0]).unwrap().is_none());
+
+        // Fill remaining 7 slots with P-frames crossing u32::MAX rollover
+        let p_ids = [u32::MAX - 2, u32::MAX - 1, u32::MAX, 0, 1, 2, 3];
+        for (i, &fid) in p_ids.iter().enumerate() {
+            let pkts = make_datagrams(session_id, fid, (i as u64 + 2) * 1000, false, &[0x22; 8], 4);
+            assert!(reassembler.process_packet(&pkts[0]).unwrap().is_none());
+        }
+        assert_eq!(reassembler.pending_frames.len(), 8);
+
+        // Arriving P-frame 4 evicts the earliest-inserted P-frame (u32::MAX - 2), keeping keyframe
+        let p4 = make_datagrams(session_id, 4, 10_000, false, &[0x33; 8], 4);
+        assert!(reassembler.process_packet(&p4[0]).unwrap().is_none());
+        assert!(reassembler.pending_frames.contains_key(&(u32::MAX - 3)));
+        assert!(!reassembler.pending_frames.contains_key(&(u32::MAX - 2)));
+        assert!(reassembler.pending_frames.contains_key(&0));
+        assert!(reassembler.pending_frames.contains_key(&4));
+    }
+
+    #[test]
+    fn test_reassembler_accepts_up_to_2048_packets() {
+        assert_eq!(
+            FrameReassembler::MAX_PACKETS_PER_FRAME as usize,
+            core_protocol::MAX_PACKETS_PER_FRAME
+        );
+        let mut reassembler = FrameReassembler::new(Duration::from_millis(200));
+        let session_id = 0x4242;
+        let payload = vec![0x5Eu8; 1500 * 4]; // 1500 packets (> old 1024 limit)
+        let pkts = make_datagrams(session_id, 1, 1000, true, &payload, 4);
+        assert_eq!(pkts.len(), 1500);
+
+        let mut completed = None;
+        for pkt in &pkts {
+            if let Some(frame) = reassembler.process_packet(pkt).unwrap() {
+                completed = Some(frame);
+            }
+        }
+        let frame = completed.expect("1500-packet frame must reassemble");
+        assert_eq!(frame.data, payload);
+    }
+
+    #[test]
+    fn test_collect_pending_nacks_older_and_aged_tail_packets() {
+        let mut reassembler = FrameReassembler::new(Duration::from_millis(200));
+        let session_id = 0xBEEF;
+
+        // Frame 10 has 5 packets, but tail packets 2, 3, 4 are lost
+        let pkts = make_datagrams(session_id, 10, 1000, true, &[0xAA; 20], 4);
+        assert_eq!(pkts.len(), 5);
+        assert!(reassembler.process_packet(&pkts[0]).unwrap().is_none());
+        assert!(reassembler.process_packet(&pkts[1]).unwrap().is_none());
+
+        let mut out = Vec::new();
+        // While frame 10 is still current and fresh, no NACK is emitted yet
+        reassembler.collect_pending_nacks(Duration::from_millis(40), Some(10), 32, &mut out);
+        assert!(out.is_empty());
+
+        // When newer frame_id 11 arrives, frame 10 is strictly older -> tail packets collected immediately
+        reassembler.collect_pending_nacks(Duration::from_millis(40), Some(11), 32, &mut out);
+        assert_eq!(out, vec![(10, vec![2, 3, 4])]);
+
+        // Cap per-frame indices at 2
+        reassembler.collect_pending_nacks(Duration::from_millis(40), Some(11), 2, &mut out);
+        assert_eq!(out, vec![(10, vec![2, 3])]);
+
+        // After inactivity >= min_age, current_frame_id=None (timeout path) also collects tail packets
+        std::thread::sleep(Duration::from_millis(12));
+        reassembler.collect_pending_nacks(Duration::from_millis(5), None, 32, &mut out);
+        assert_eq!(out, vec![(10, vec![2, 3, 4])]);
+
+        // Zero-alloc scratch path matches collect_pending_nacks output
+        let mut scratch_collected = Vec::new();
+        reassembler.for_each_pending_nack(Duration::from_millis(5), None, 32, |fid, indices| {
+            scratch_collected.push((fid, indices.to_vec()));
+        });
+        assert_eq!(scratch_collected, vec![(10, vec![2, 3, 4])]);
+    }
+
+    #[test]
+    fn test_non_video_channel_ignored_without_state_mutation() {
+        let mut reassembler = FrameReassembler::new(Duration::from_millis(100));
+        let session_id = 0x1111_2222;
+        reassembler.set_expected_session_id(Some(session_id));
+
+        for channel in [ChannelId::AudioHostToClient, ChannelId::Input] {
+            let hdr = DatagramHeader::new(
+                session_id,
+                channel,
+                core_protocol::flags::LAST_PACKET_IN_FRAME,
+                99,
+                0,
+                1,
+                12345,
+                4,
+            );
+            let mut pkt = Vec::with_capacity(DatagramHeader::SIZE + 4);
+            pkt.extend_from_slice(hdr.as_bytes());
+            pkt.extend_from_slice(&[1, 2, 3, 4]);
+
+            assert!(reassembler.process_packet(&pkt).unwrap().is_none());
+            assert!(reassembler.pending_frames.is_empty());
+            assert!(!reassembler.has_completed_any);
+            assert_eq!(reassembler.latest_completed_frame_id, 0);
+        }
+
+        // Also ensure multi-packet non-video datagram doesn't enter pending_frames
+        let multi_audio = DatagramHeader::new(
+            session_id,
+            ChannelId::AudioHostToClient,
+            0,
+            100,
+            0,
+            2,
+            20000,
+            4,
+        );
+        let mut pkt = Vec::with_capacity(DatagramHeader::SIZE + 4);
+        pkt.extend_from_slice(multi_audio.as_bytes());
+        pkt.extend_from_slice(&[5, 6, 7, 8]);
+        assert!(reassembler.process_packet(&pkt).unwrap().is_none());
+        assert!(reassembler.pending_frames.is_empty());
+        assert!(!reassembler.has_completed_any);
+    }
+
+    #[test]
+    fn test_rejects_mismatched_fragment_metadata() {
+        let mut reassembler = FrameReassembler::new(Duration::from_millis(100));
+        let session_id = 0x5050;
+        let payload = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11, 0x22, 0x33];
+        let pkts = make_datagrams(session_id, 50, 5000, true, &payload, 3);
+        assert_eq!(pkts.len(), 3);
+
+        // First fragment establishes frame 50 metadata
+        assert!(reassembler.process_packet(&pkts[0]).unwrap().is_none());
+
+        // Helper to build a single corrupted fragment #1 for frame 50
+        let make_bad_frag1 = |sid: u64, is_kf: bool, ts: u64, total: u16| -> Vec<u8> {
+            let flags = if is_kf {
+                core_protocol::flags::KEYFRAME
+            } else {
+                0
+            };
+            let hdr = DatagramHeader::new(sid, ChannelId::Video, flags, 50, 1, total, ts, 3);
+            let mut buf = Vec::with_capacity(DatagramHeader::SIZE + 3);
+            buf.extend_from_slice(hdr.as_bytes());
+            buf.extend_from_slice(&[0x99, 0x99, 0x99]);
+            buf
+        };
+
+        // Mismatched session_id (when expected_session_id is None)
+        assert!(reassembler
+            .process_packet(&make_bad_frag1(session_id + 1, true, 5000, 3))
+            .unwrap()
+            .is_none());
+        // Mismatched is_keyframe
+        assert!(reassembler
+            .process_packet(&make_bad_frag1(session_id, false, 5000, 3))
+            .unwrap()
+            .is_none());
+        // Mismatched timestamp_us
+        assert!(reassembler
+            .process_packet(&make_bad_frag1(session_id, true, 5001, 3))
+            .unwrap()
+            .is_none());
+        // Mismatched total_packets
+        assert!(reassembler
+            .process_packet(&make_bad_frag1(session_id, true, 5000, 4))
+            .unwrap()
+            .is_none());
+
+        // Fragment #1 slot must remain empty after all rejected packets
+        assert_eq!(reassembler.get_missing_packets(50), Some(vec![1, 2]));
+
+        // Real fragments #1 and #2 complete the frame cleanly
+        assert!(reassembler.process_packet(&pkts[1]).unwrap().is_none());
+        let completed = reassembler
+            .process_packet(&pkts[2])
+            .unwrap()
+            .expect("Valid fragments must complete frame");
+        assert_eq!(completed.data, payload);
+    }
+
+    #[test]
+    fn test_pooling_process_packet_into_and_oversized_chunk_cap() {
+        let mut reassembler = FrameReassembler::new(Duration::from_millis(100));
+        let session_id = 0x7788;
+        let mut reusable = ReassembledFrame::default();
+        reusable.data.reserve(64);
+        let initial_ptr = reusable.data.as_ptr();
+        let initial_cap = reusable.data.capacity();
+
+        // Multi-packet frame 1 via process_packet_into
+        let payload1 = vec![0x11u8; 12];
+        let pkts1 = make_datagrams(session_id, 1, 1000, true, &payload1, 4);
+        for pkt in &pkts1[..pkts1.len() - 1] {
+            assert!(!reassembler.process_packet_into(pkt, &mut reusable).unwrap());
+        }
+        assert!(reassembler
+            .process_packet_into(pkts1.last().unwrap(), &mut reusable)
+            .unwrap());
+        assert_eq!(reusable.frame_id, 1);
+        assert_eq!(reusable.data, payload1);
+        assert_eq!(reusable.data.as_ptr(), initial_ptr);
+        assert_eq!(reusable.data.capacity(), initial_cap);
+        assert_eq!(reassembler.slot_vec_pool.len(), 1);
+        let slot_pool_ptr = reassembler.slot_vec_pool[0].as_ptr();
+
+        // Multi-packet frame 2 reuses pooled slot vec and reusable output buffer
+        let payload2 = vec![0x22u8; 12];
+        let pkts2 = make_datagrams(session_id, 2, 2000, false, &payload2, 4);
+        for pkt in &pkts2[..pkts2.len() - 1] {
+            assert!(!reassembler.process_packet_into(pkt, &mut reusable).unwrap());
+        }
+        // While frame 2 is pending, its slot vec came from slot_vec_pool
+        assert_eq!(reassembler.slot_vec_pool.len(), 0);
+        assert_eq!(
+            reassembler.pending_frames.get(&2).unwrap().chunks.as_ptr(),
+            slot_pool_ptr
+        );
+        assert!(reassembler
+            .process_packet_into(pkts2.last().unwrap(), &mut reusable)
+            .unwrap());
+        assert_eq!(reusable.data, payload2);
+        assert_eq!(reusable.data.as_ptr(), initial_ptr);
+        assert_eq!(reassembler.slot_vec_pool.len(), 1);
+
+        // Oversized chunk (> MAX_RECYCLED_CHUNK_CAPACITY = 2048) must NOT bloat chunk_pool
+        reassembler.chunk_pool.clear();
+        let big_payload = vec![0x5Au8; 3000 * 2];
+        let big_pkts = make_datagrams(session_id, 3, 3000, false, &big_payload, 3000);
+        assert_eq!(big_pkts.len(), 2);
+        assert!(!reassembler
+            .process_packet_into(&big_pkts[0], &mut reusable)
+            .unwrap());
+        assert!(reassembler
+            .process_packet_into(&big_pkts[1], &mut reusable)
+            .unwrap());
+        assert_eq!(reusable.data, big_payload);
+        assert!(
+            reassembler.chunk_pool.is_empty(),
+            "Oversized chunks > 2048 bytes must be dropped instead of cached in chunk_pool"
+        );
+
+        // Frame data pool reuse via recycle_frame_buffer + process_packet
+        let mut pooled_buf = Vec::with_capacity(128);
+        let pooled_ptr = pooled_buf.as_ptr();
+        pooled_buf.extend_from_slice(&[1, 2, 3]);
+        reassembler.recycle_frame_buffer(pooled_buf);
+        let single_pkt = make_datagrams(session_id, 4, 4000, false, &[0xAB; 16], 16);
+        let out = reassembler.process_packet(&single_pkt[0]).unwrap().unwrap();
+        assert_eq!(out.data, vec![0xAB; 16]);
+        assert_eq!(out.data.as_ptr(), pooled_ptr);
     }
 }

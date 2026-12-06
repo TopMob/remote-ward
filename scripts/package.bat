@@ -6,6 +6,7 @@ title Remote-Ward Production Packaging Script
 cd /d "%~dp0\.."
 set "ROOT_DIR=%CD%"
 set "DIST_DIR=%ROOT_DIR%\dist\remote-ward-win64"
+set "ZIP_PATH=%ROOT_DIR%\dist\remote-ward-win64.zip"
 
 echo ===================================================
 echo     Remote-Ward Production Release Packaging
@@ -21,6 +22,7 @@ if %ERRORLEVEL% neq 0 (
 echo [2/5] Preparing distribution folder: %DIST_DIR%
 if exist "%DIST_DIR%" rd /s /q "%DIST_DIR%"
 mkdir "%DIST_DIR%"
+if errorlevel 1 exit /b 1
 
 echo [3/5] Copying binaries and runtime assets...
 set "SRC_BIN_DIR=%ROOT_DIR%\target\x86_64-pc-windows-msvc\release"
@@ -29,24 +31,35 @@ if not exist "%SRC_BIN_DIR%\client-app.exe" (
 )
 
 copy /y "%SRC_BIN_DIR%\client-app.exe" "%DIST_DIR%\" >nul
+if errorlevel 1 exit /b 1
 copy /y "%SRC_BIN_DIR%\host-server.exe" "%DIST_DIR%\" >nul
+if errorlevel 1 exit /b 1
 copy /y "%ROOT_DIR%\launcher.bat" "%DIST_DIR%\" >nul
+if errorlevel 1 exit /b 1
 copy /y "%ROOT_DIR%\host.bat" "%DIST_DIR%\" >nul
+if errorlevel 1 exit /b 1
 copy /y "%ROOT_DIR%\readme.md" "%DIST_DIR%\" >nul
+if errorlevel 1 exit /b 1
 
 echo [4/5] Verifying packaged binaries...
 powershell -NoProfile -Command ^
-    "$c = (Get-Item '%DIST_DIR%\client-app.exe').Length / 1MB; " ^
-    "$h = (Get-Item '%DIST_DIR%\host-server.exe').Length / 1MB; " ^
-    "$c_hash = (Get-FileHash '%DIST_DIR%\client-app.exe' -Algorithm SHA256).Hash; " ^
-    "$h_hash = (Get-FileHash '%DIST_DIR%\host-server.exe' -Algorithm SHA256).Hash; " ^
+    "$ErrorActionPreference = 'Stop'; " ^
+    "$clientExe = Join-Path $env:DIST_DIR 'client-app.exe'; " ^
+    "$hostExe = Join-Path $env:DIST_DIR 'host-server.exe'; " ^
+    "$c = (Get-Item -LiteralPath $clientExe).Length / 1MB; " ^
+    "$h = (Get-Item -LiteralPath $hostExe).Length / 1MB; " ^
+    "$c_hash = (Get-FileHash -LiteralPath $clientExe -Algorithm SHA256).Hash; " ^
+    "$h_hash = (Get-FileHash -LiteralPath $hostExe -Algorithm SHA256).Hash; " ^
     "Write-Host ('client-app.exe:  {0:N2} MB  [SHA256: {1}]' -f $c, $c_hash); " ^
     "Write-Host ('host-server.exe: {0:N2} MB  [SHA256: {1}]' -f $h, $h_hash);"
+if errorlevel 1 exit /b 1
 
 echo [5/5] Creating release zip archive...
 powershell -NoProfile -Command ^
-    "Compress-Archive -Path '%DIST_DIR%\*' -DestinationPath '%ROOT_DIR%\dist\remote-ward-win64.zip' -Force; " ^
+    "$ErrorActionPreference = 'Stop'; " ^
+    "Get-ChildItem -LiteralPath $env:DIST_DIR | Compress-Archive -DestinationPath $env:ZIP_PATH -Force; " ^
     "Write-Host 'Created: dist\remote-ward-win64.zip'"
+if errorlevel 1 exit /b 1
 
 echo ===================================================
 echo Release packaging completed successfully!

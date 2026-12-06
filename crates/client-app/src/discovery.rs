@@ -9,11 +9,45 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub const MAX_DISCOVERED_HOSTS: usize = 64;
+const HOST_TTL: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Debug)]
 pub struct DiscoveredHost {
     pub beacon: HostBeacon,
     pub sender_addr: SocketAddr,
     pub last_seen: Instant,
+}
+
+fn upsert_discovered_host(
+    map: &mut HashMap<String, DiscoveredHost>,
+    beacon: HostBeacon,
+    sender_addr: SocketAddr,
+    now: Instant,
+) -> bool {
+    map.retain(|_, host| now.duration_since(host.last_seen) < HOST_TTL);
+
+    let key = format!("{}:{}", beacon.host_ip, beacon.control_port);
+    if let Some(existing) = map.get_mut(&key) {
+        existing.beacon = beacon;
+        existing.sender_addr = sender_addr;
+        existing.last_seen = now;
+        return true;
+    }
+
+    if map.len() >= MAX_DISCOVERED_HOSTS {
+        return false;
+    }
+
+    map.insert(
+        key,
+        DiscoveredHost {
+            beacon,
+            sender_addr,
+            last_seen: now,
+        },
+    );
+    true
 }
 
 #[derive(Clone)]
@@ -68,16 +102,15 @@ impl LanDiscovery {
                             if !src.ip().is_loopback() && !src.ip().is_unspecified() {
                                 beacon.host_ip = src.ip().to_string();
                             }
-                            let key = format!("{}:{}", beacon.host_ip, beacon.control_port);
+                            let now = Instant::now();
                             let mut map = hosts_clone.lock();
-                            map.insert(
-                                key,
-                                DiscoveredHost {
-                                    beacon,
-                                    sender_addr: src,
-                                    last_seen: Instant::now(),
-                                },
-                            );
+                            if !upsert_discovered_host(&mut map, beacon, src, now) {
+                                tracing::trace!(
+                                    "Достигнут лимит LAN Discovery ({} хостов), маяк от {} отброшен",
+                                    MAX_DISCOVERED_HOSTS,
+                                    src
+                                );
+                            }
                         }
                     }
                     Err(_) => {
@@ -94,7 +127,7 @@ impl LanDiscovery {
     pub fn get_active_hosts(&self) -> Vec<DiscoveredHost> {
         let mut map = self.hosts.lock();
         let now = Instant::now();
-        map.retain(|_, host| now.duration_since(host.last_seen) < Duration::from_secs(5));
+        map.retain(|_, host| now.duration_since(host.last_seen) < HOST_TTL);
         let mut list: Vec<_> = map.values().cloned().collect();
         list.sort_by(|a, b| a.beacon.server_name.cmp(&b.beacon.server_name));
         list
@@ -104,5 +137,71 @@ impl LanDiscovery {
 impl Default for LanDiscovery {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_beacon(ip: &str, port: u16, name: &str) -> HostBeacon {
+        HostBeacon {
+            server_name: name.to_string(),
+            host_ip: ip.to_string(),
+            control_port: port,
+            video_port: 48000,
+            display_width: 1920,
+            display_height: 1080,
+            max_fps: 60,
+            gpu_name: "TestGPU".to_string(),
+        }
+    }
+
+    #[test]
+    fn discovery_enforces_cap_and_prunes_expired() {
+        let mut map = HashMap::new();
+        let start = Instant::now();
+
+        for i in 0..MAX_DISCOVERED_HOSTS {
+            let ip = format!("192.168.1.{}", i + 1);
+            let addr: SocketAddr = format!("{ip}:48001").parse().unwrap();
+            assert!(upsert_discovered_host(
+                &mut map,
+                make_beacon(&ip, 48001, "host"),
+                addr,
+                start,
+            ));
+        }
+        assert_eq!(map.len(), MAX_DISCOVERED_HOSTS);
+
+        // New host while all 64 are fresh must be rejected.
+        let overflow_addr: SocketAddr = "10.0.0.1:48001".parse().unwrap();
+        assert!(!upsert_discovered_host(
+            &mut map,
+            make_beacon("10.0.0.1", 48001, "overflow"),
+            overflow_addr,
+            start + Duration::from_secs(1),
+        ));
+        assert_eq!(map.len(), MAX_DISCOVERED_HOSTS);
+
+        // Updating an existing host when at cap must still succeed.
+        let existing_addr: SocketAddr = "192.168.1.1:48001".parse().unwrap();
+        assert!(upsert_discovered_host(
+            &mut map,
+            make_beacon("192.168.1.1", 48001, "updated"),
+            existing_addr,
+            start + Duration::from_secs(2),
+        ));
+        assert_eq!(map.len(), MAX_DISCOVERED_HOSTS);
+
+        // After HOST_TTL expires for the first 63 hosts, new hosts can be inserted again.
+        let after_ttl = start + HOST_TTL + Duration::from_millis(1);
+        assert!(upsert_discovered_host(
+            &mut map,
+            make_beacon("10.0.0.2", 48001, "fresh"),
+            "10.0.0.2:48001".parse().unwrap(),
+            after_ttl,
+        ));
+        assert_eq!(map.len(), 2);
     }
 }

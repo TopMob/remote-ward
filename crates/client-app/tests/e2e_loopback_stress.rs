@@ -4,7 +4,7 @@ use core_protocol::{
     MSG_TYPE_INPUT, PROTOCOL_VERSION,
 };
 use core_transport::{optimize_udp_socket, FrameReassembler, PacedSender};
-use host_server::host_input::WindowsInputInjector;
+use host_server::host_input::{InputError, WindowsInputInjector};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -24,6 +24,10 @@ struct TestHostState {
     target_bitrate_kbps: Arc<AtomicU32>,
     target_fps: u32,
     input_injector: Arc<WindowsInputInjector>,
+    received_input_packets: Arc<AtomicU32>,
+    accepted_key_presses: Arc<AtomicU32>,
+    accepted_mouse_presses: Arc<AtomicU32>,
+    send_input_blocked: Arc<AtomicBool>,
 }
 
 impl TestHostState {
@@ -39,6 +43,10 @@ impl TestHostState {
             target_bitrate_kbps: Arc::new(AtomicU32::new(initial_bitrate)),
             target_fps: fps,
             input_injector: Arc::new(WindowsInputInjector::with_dimensions(2560, 1440)),
+            received_input_packets: Arc::new(AtomicU32::new(0)),
+            accepted_key_presses: Arc::new(AtomicU32::new(0)),
+            accepted_mouse_presses: Arc::new(AtomicU32::new(0)),
+            send_input_blocked: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -95,7 +103,38 @@ async fn spawn_test_host(
                         if let Ok(input_pkt) = InputPacket::from_packet(data) {
                             if input_pkt.session_id == state_ctrl.session_id.load(Ordering::Relaxed)
                             {
-                                let _ = state_ctrl.input_injector.inject(&input_pkt.event);
+                                state_ctrl
+                                    .received_input_packets
+                                    .fetch_add(1, Ordering::Relaxed);
+                                match state_ctrl.input_injector.inject(&input_pkt.event) {
+                                    Ok(()) => match &input_pkt.event {
+                                        InputEvent::Keyboard {
+                                            state: ButtonState::Pressed,
+                                            ..
+                                        } => {
+                                            state_ctrl
+                                                .accepted_key_presses
+                                                .fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        InputEvent::MouseButton {
+                                            state: ButtonState::Pressed,
+                                            ..
+                                        } => {
+                                            state_ctrl
+                                                .accepted_mouse_presses
+                                                .fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        _ => {}
+                                    },
+                                    Err(InputError::SendInputFailed { .. }) => {
+                                        // On locked/non-interactive sessions OS rejects SendInput;
+                                        // #19 requires preserving tracking invariants without false insertion.
+                                        state_ctrl
+                                            .send_input_blocked
+                                            .store(true, Ordering::Relaxed);
+                                    }
+                                    Err(e) => panic!("Unexpected inject error: {e:?}"),
+                                }
                             }
                         }
                         continue;
@@ -665,19 +704,39 @@ async fn test_dual_instance_input_injection_and_watchdog_timeout() {
         .await
         .unwrap();
 
-    // Give host control task a moment to process
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    // Give host control task a moment to process all 1005 input packets
+    let wait_deadline = Instant::now() + Duration::from_millis(500);
+    while host_state.received_input_packets.load(Ordering::Relaxed) < 1005
+        && Instant::now() < wait_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        host_state.received_input_packets.load(Ordering::Relaxed) >= 1005,
+        "Host must receive all 1005 UDP input packets"
+    );
 
-    assert_eq!(
-        injector.pressed_keys().len(),
-        4,
-        "Host injector must track 4 pressed keys"
-    );
-    assert_eq!(
-        injector.pressed_mouse_buttons().len(),
-        1,
-        "Host injector must track 1 pressed mouse button"
-    );
+    if !host_state.send_input_blocked.load(Ordering::Relaxed) {
+        assert_eq!(
+            injector.pressed_keys().len(),
+            4,
+            "Host injector must track 4 pressed keys"
+        );
+        assert_eq!(
+            injector.pressed_mouse_buttons().len(),
+            1,
+            "Host injector must track 1 pressed mouse button"
+        );
+    } else {
+        assert_eq!(
+            injector.pressed_keys().len(),
+            host_state.accepted_key_presses.load(Ordering::Relaxed) as usize
+        );
+        assert_eq!(
+            injector.pressed_mouse_buttons().len(),
+            host_state.accepted_mouse_presses.load(Ordering::Relaxed) as usize
+        );
+    }
 
     // Scenario A: Clean Disconnect Message
     println!("    --> Scenario A: Clean Disconnect Message Verification");
@@ -703,6 +762,14 @@ async fn test_dual_instance_input_injection_and_watchdog_timeout() {
 
     // Scenario B: Sudden Network Disconnection / Client Crash
     println!("    --> Scenario B: Sudden Client Disappearance & Host Watchdog Trigger");
+    host_state
+        .received_input_packets
+        .store(0, Ordering::Relaxed);
+    host_state.accepted_key_presses.store(0, Ordering::Relaxed);
+    host_state
+        .accepted_mouse_presses
+        .store(0, Ordering::Relaxed);
+
     // Re-establish session
     client_ctrl
         .send_to(&hello.to_packet().unwrap(), host_ctrl_addr)
@@ -747,9 +814,30 @@ async fn test_dual_instance_input_injection_and_watchdog_timeout() {
         .await
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert_eq!(injector.pressed_keys().len(), 2);
-    assert_eq!(injector.pressed_mouse_buttons().len(), 1);
+    let wait_deadline_b = Instant::now() + Duration::from_millis(500);
+    while host_state.received_input_packets.load(Ordering::Relaxed) < 3
+        && Instant::now() < wait_deadline_b
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        host_state.received_input_packets.load(Ordering::Relaxed) >= 3,
+        "Host must receive all 3 Scenario B UDP input packets"
+    );
+
+    if !host_state.send_input_blocked.load(Ordering::Relaxed) {
+        assert_eq!(injector.pressed_keys().len(), 2);
+        assert_eq!(injector.pressed_mouse_buttons().len(), 1);
+    } else {
+        assert_eq!(
+            injector.pressed_keys().len(),
+            host_state.accepted_key_presses.load(Ordering::Relaxed) as usize
+        );
+        assert_eq!(
+            injector.pressed_mouse_buttons().len(),
+            host_state.accepted_mouse_presses.load(Ordering::Relaxed) as usize
+        );
+    }
 
     // Client completely stops sending! Sleep for 2.2 seconds to allow host watchdog to fire (>2000ms)
     println!("    Sleeping 2200ms to test host inactivity watchdog (>2000ms)...");

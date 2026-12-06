@@ -1,4 +1,16 @@
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Единый максимальный лимит UDP-фрагментов на один видеокадр для всех компонентов
+/// (`FramePacketizer`, `NackBuffer`, `FrameReassembler`).
+/// 2048 * 1380 байт ≈ 2.82 МБ на кадр.
+pub const MAX_PACKETS_PER_FRAME: usize = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum FramePacketizeError {
+    #[error("Размер кадра превышает лимит фрагментов: требуется {required}, максимум {max}")]
+    TooManyPackets { required: usize, max: usize },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -11,7 +23,45 @@ pub enum VideoCodec {
 pub struct FramePacketizer;
 
 impl FramePacketizer {
-    /// Потоковый итератор по датаграммам без промежуточных выделений памяти
+    /// Рассчитать количество пакетов для заданного размера кадра без ограничения сверху
+    #[inline]
+    pub fn required_packet_count(frame_len: usize, max_payload_size: usize) -> usize {
+        if frame_len == 0 {
+            return 0;
+        }
+        let effective_max = max_payload_size.clamp(1, u16::MAX as usize);
+        frame_len.div_ceil(effective_max)
+    }
+
+    /// Потоковый итератор по датаграммам с проверкой лимита `MAX_PACKETS_PER_FRAME`
+    pub fn try_packetize(
+        session_id: u64,
+        frame_id: u32,
+        timestamp_us: u64,
+        is_keyframe: bool,
+        frame_data: &[u8],
+        max_payload_size: usize,
+    ) -> Result<impl Iterator<Item = (super::packet::DatagramHeader, &'_ [u8])>, FramePacketizeError>
+    {
+        let required = Self::required_packet_count(frame_data.len(), max_payload_size);
+        if required > MAX_PACKETS_PER_FRAME {
+            return Err(FramePacketizeError::TooManyPackets {
+                required,
+                max: MAX_PACKETS_PER_FRAME,
+            });
+        }
+        Ok(Self::packetize(
+            session_id,
+            frame_id,
+            timestamp_us,
+            is_keyframe,
+            frame_data,
+            max_payload_size,
+        ))
+    }
+
+    /// Потоковый итератор по датаграммам без промежуточных выделений памяти.
+    /// Кадры крупнее `MAX_PACKETS_PER_FRAME` фрагментов обрезаются до `MAX_PACKETS_PER_FRAME`.
     pub fn packetize(
         session_id: u64,
         frame_id: u32,
@@ -27,7 +77,7 @@ impl FramePacketizer {
             frame_data
                 .len()
                 .div_ceil(effective_max)
-                .min(u16::MAX as usize)
+                .min(MAX_PACKETS_PER_FRAME)
         } as u16;
 
         let mut flags_base = 0u8;
@@ -35,7 +85,7 @@ impl FramePacketizer {
             flags_base |= super::packet::flags::KEYFRAME;
         }
 
-        let chunks = frame_data.chunks(effective_max).take(u16::MAX as usize);
+        let chunks = frame_data.chunks(effective_max).take(MAX_PACKETS_PER_FRAME);
         let total = total_packets;
 
         chunks.enumerate().map(move |(idx, chunk)| {
@@ -198,5 +248,39 @@ mod tests {
             assert!(!hdr.is_keyframe());
             assert_eq!(payload, &[0xCD; 100]);
         }
+    }
+
+    #[test]
+    fn test_max_packets_per_frame_limit_and_try_packetize() {
+        assert_eq!(MAX_PACKETS_PER_FRAME, 2048);
+
+        let payload_size = 100;
+        let max_frame = vec![0x5Au8; MAX_PACKETS_PER_FRAME * payload_size];
+        let exact_res = FramePacketizer::try_packetize(1, 10, 500, true, &max_frame, payload_size);
+        assert!(exact_res.is_ok());
+        assert_eq!(exact_res.unwrap().count(), MAX_PACKETS_PER_FRAME);
+
+        let oversize_frame = vec![0x5Au8; MAX_PACKETS_PER_FRAME * payload_size + 1];
+        let err =
+            match FramePacketizer::try_packetize(1, 11, 600, true, &oversize_frame, payload_size) {
+                Ok(_) => panic!("Expected TooManyPackets error"),
+                Err(e) => e,
+            };
+        assert_eq!(
+            err,
+            FramePacketizeError::TooManyPackets {
+                required: MAX_PACKETS_PER_FRAME + 1,
+                max: MAX_PACKETS_PER_FRAME,
+            }
+        );
+
+        let capped: Vec<_> =
+            FramePacketizer::packetize(1, 12, 700, true, &oversize_frame, payload_size).collect();
+        assert_eq!(capped.len(), MAX_PACKETS_PER_FRAME);
+        assert_eq!(
+            capped[0].0.get_total_packets() as usize,
+            MAX_PACKETS_PER_FRAME
+        );
+        assert!(capped.last().unwrap().0.is_last_packet());
     }
 }

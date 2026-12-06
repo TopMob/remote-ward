@@ -10,7 +10,7 @@ use crate::config::AppConfig;
 use crate::decoder::MftVideoDecoder;
 use crate::discovery::{DiscoveredHost, LanDiscovery};
 use egui::{Color32, RichText, Rounding, Stroke};
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,7 +24,7 @@ pub enum LauncherTab {
 #[derive(Debug, Clone)]
 pub enum LauncherAction {
     None,
-    Connect(SocketAddr),
+    Connect(String),
     Disconnect,
     SwitchMonitor,
     ToggleHostServer,
@@ -45,7 +45,7 @@ pub struct LauncherUI {
     pub error_message: Option<String>,
     pub host_server_info: Option<HostLiveInfo>,
     pub show_overlay: bool,
-    pub connecting_addr: Option<SocketAddr>,
+    pub connecting_addr: Option<String>,
     pub copied_ip_at: Option<Instant>,
     pub copied_wan_at: Option<Instant>,
     pub cached_local_ip: String,
@@ -300,7 +300,7 @@ impl LauncherUI {
         let mut action = LauncherAction::None;
 
         // Показ активного баннера подключения
-        if let Some(target) = self.connecting_addr {
+        if let Some(ref target) = self.connecting_addr {
             egui::Frame::none()
                 .fill(Color32::from_rgb(30, 22, 54))
                 .stroke(Stroke::new(1.0f32, Color32::from_rgb(139, 92, 246)))
@@ -452,10 +452,10 @@ impl LauncherUI {
                         }
                     });
 
-                    // Валидация в реальном времени (строго без блокирующего DNS на UI-потоке)
+                    // Валидация синтаксиса в реальном времени (строго без блокирующего DNS на UI-потоке)
                     let trimmed_input = self.manual_ip_input.trim();
                     if !trimmed_input.is_empty() {
-                        if let Some(resolved) = self.parse_manual_endpoint_fast() {
+                        if let Some(resolved) = self.parse_manual_endpoint() {
                             ui.add_space(2.0);
                             ui.label(
                                 RichText::new(format!("✓ Валидный адрес для подключения: {}", resolved))
@@ -624,7 +624,7 @@ impl LauncherUI {
         }
     }
 
-    fn draw_host_card(&self, ui: &mut egui::Ui, host: &DiscoveredHost) -> Option<SocketAddr> {
+    fn draw_host_card(&self, ui: &mut egui::Ui, host: &DiscoveredHost) -> Option<String> {
         let mut clicked_addr = None;
 
         egui::Frame::none()
@@ -684,10 +684,13 @@ impl LauncherUI {
                             .fill(Color32::from_rgb(124, 58, 237)),
                         );
                         if btn.clicked() {
-                            let target =
-                                format!("{}:{}", host.beacon.host_ip, host.beacon.control_port);
-                            if let Ok(addr) = target.parse::<SocketAddr>() {
-                                clicked_addr = Some(addr);
+                            if let Ok(ip) = host.beacon.host_ip.parse::<IpAddr>() {
+                                clicked_addr =
+                                    Some(SocketAddr::new(ip, host.beacon.control_port).to_string());
+                            } else {
+                                let target =
+                                    format!("{}:{}", host.beacon.host_ip, host.beacon.control_port);
+                                clicked_addr = normalize_endpoint(&target);
                             }
                         }
                     });
@@ -1080,14 +1083,14 @@ impl LauncherUI {
 
                             ui.horizontal(|ui| {
                                 ui.label("Битрейт:");
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut config.bitrate_mbps, 5..=100)
-                                            .suffix(" Мбит/с"),
-                                    )
-                                    .changed()
-                                {
+                                let resp = ui.add(
+                                    egui::Slider::new(&mut config.bitrate_mbps, 5..=100)
+                                        .suffix(" Мбит/с"),
+                                );
+                                if resp.changed() {
                                     Self::mark_custom_if_needed(config);
+                                }
+                                if resp.drag_stopped() || resp.lost_focus() {
                                     config.save();
                                 }
                             });
@@ -1147,13 +1150,11 @@ impl LauncherUI {
 
                             ui.horizontal(|ui| {
                                 ui.label("CAS резкость:");
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut config.cas_sharpening, 0.0..=1.0)
-                                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                                    )
-                                    .changed()
-                                {
+                                let resp = ui.add(
+                                    egui::Slider::new(&mut config.cas_sharpening, 0.0..=1.0)
+                                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                                );
+                                if resp.drag_stopped() || resp.lost_focus() {
                                     config.save();
                                 }
                             });
@@ -1416,60 +1417,111 @@ impl LauncherUI {
         action
     }
 
-    /// Быстрый неблокирующий парсинг адреса без DNS-запросов (для валидации в UI-цикле)
-    pub fn parse_manual_endpoint_fast(&self) -> Option<SocketAddr> {
-        let input = self.manual_ip_input.trim();
-        if input.is_empty() {
-            return None;
-        }
+    /// Неблокирующая проверка синтаксиса и нормализация адреса (`ip`, `ip:port`, `[ipv6]:port`, `hostname[:port]`)
+    pub fn parse_manual_endpoint(&self) -> Option<String> {
+        normalize_endpoint(&self.manual_ip_input)
+    }
+}
 
-        let normalized = if input.eq_ignore_ascii_case("localhost") {
-            "127.0.0.1:48001".to_string()
-        } else if input.to_ascii_lowercase().starts_with("localhost:") {
-            format!("127.0.0.1:{}", &input[10..])
-        } else {
-            input.to_string()
-        };
+fn is_valid_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if !host.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
 
-        if let Ok(addr) = normalized.parse::<SocketAddr>() {
-            return Some(addr);
-        }
-
-        let with_port = format!("{}:48001", normalized);
-        if let Ok(addr) = with_port.parse::<SocketAddr>() {
-            return Some(addr);
-        }
-
-        None
+/// Проверяет синтаксис адреса и нормализует его к виду `host:port` без блокирующего DNS-запроса.
+pub fn normalize_endpoint(raw: &str) -> Option<String> {
+    let input = raw.trim();
+    if input.is_empty() || input.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
     }
 
-    /// Парсинг введенного вручную адреса (поддержка IP, IP:порт, localhost и DNS-имен)
-    pub fn parse_manual_endpoint(&self) -> Option<SocketAddr> {
-        if let Some(addr) = self.parse_manual_endpoint_fast() {
-            return Some(addr);
-        }
+    if let Ok(addr) = input.parse::<SocketAddr>() {
+        return (addr.port() != 0).then(|| addr.to_string());
+    }
 
-        let input = self.manual_ip_input.trim();
-        if input.is_empty() {
-            return None;
-        }
-        let with_port = if input.contains(':') {
-            input.to_string()
-        } else {
-            format!("{}:48001", input)
-        };
-        if let Ok(mut iter) = with_port.to_socket_addrs() {
-            if let Some(addr) = iter.next() {
-                return Some(addr);
+    if let Ok(ip) = input.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, 48001).to_string());
+    }
+
+    if let Some(inner) = input.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let ipv6 = inner.parse::<Ipv6Addr>().ok()?;
+        return Some(SocketAddr::new(IpAddr::V6(ipv6), 48001).to_string());
+    }
+    if input.starts_with('[') {
+        return None;
+    }
+
+    let (host, port) = match input.split_once(':') {
+        Some((h, port_str)) => {
+            if port_str.contains(':') {
+                return None;
             }
+            let port: u16 = port_str.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+            (h, port)
         }
+        None => (input, 48001),
+    };
 
-        None
-    }
+    is_valid_hostname(host).then(|| format!("{}:{}", host, port))
 }
 
 fn get_local_ip_string() -> String {
     core_transport::get_local_ip()
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| "127.0.0.1".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_endpoint;
+
+    #[test]
+    fn normalize_endpoint_handles_ip_ipv6_and_hostnames() {
+        assert_eq!(
+            normalize_endpoint("192.168.1.4"),
+            Some("192.168.1.4:48001".to_string())
+        );
+        assert_eq!(
+            normalize_endpoint("192.168.1.4:49000"),
+            Some("192.168.1.4:49000".to_string())
+        );
+        assert_eq!(normalize_endpoint("::1"), Some("[::1]:48001".to_string()));
+        assert_eq!(normalize_endpoint("[::1]"), Some("[::1]:48001".to_string()));
+        assert_eq!(
+            normalize_endpoint("[::1]:48005"),
+            Some("[::1]:48005".to_string())
+        );
+        assert_eq!(
+            normalize_endpoint("localhost"),
+            Some("localhost:48001".to_string())
+        );
+        assert_eq!(
+            normalize_endpoint("gaming-pc.local:48002"),
+            Some("gaming-pc.local:48002".to_string())
+        );
+
+        assert_eq!(normalize_endpoint(""), None);
+        assert_eq!(normalize_endpoint("192.168.1"), None);
+        assert_eq!(normalize_endpoint("192.168.1.4:0"), None);
+        assert_eq!(normalize_endpoint("[::1]:0"), None);
+        assert_eq!(normalize_endpoint("bad host"), None);
+        assert_eq!(normalize_endpoint("http://host"), None);
+        assert_eq!(normalize_endpoint("-invalid.host"), None);
+    }
 }

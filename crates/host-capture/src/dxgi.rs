@@ -25,28 +25,35 @@ pub struct AdapterInfo {
     pub dedicated_video_memory: usize,
 }
 
+/// Внутренний RAII-guard для вызова `IDXGIOutputDuplication::ReleaseFrame()`.
+/// Объявляется последним полем в `AcquiredFrame`, гарантируя, что COM-ссылка `ID3D11Texture2D`
+/// будет освобождена строго ДО вызова `ReleaseFrame()` согласно контракту DXGI Desktop Duplication.
+struct ReleaseFrameGuard<'a>(&'a IDXGIOutputDuplication);
+
+impl Drop for ReleaseFrameGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` валиден в течение `'a` и владеет захваченным кадром.
+        // Все COM-ссылки на поверхность кадра внутри `AcquiredFrame` освобождаются до этого Drop.
+        unsafe {
+            let _ = self.0.ReleaseFrame();
+        }
+    }
+}
+
 /// RAII-обёртка над захваченным кадром.
-/// При выходе из области видимости автоматически освобождает кадр в DXGI.
+/// При выходе из области видимости сначала освобождает COM-ссылку `texture`,
+/// а затем автоматически освобождает кадр в DXGI через `ReleaseFrame()`.
 pub struct AcquiredFrame<'a> {
-    duplication: &'a IDXGIOutputDuplication,
     pub texture: ID3D11Texture2D,
     pub info: DXGI_OUTDUPL_FRAME_INFO,
     pub acquired_at: Instant,
-}
-
-impl<'a> Drop for AcquiredFrame<'a> {
-    fn drop(&mut self) {
-        // SAFETY: `self.duplication` валиден в течение `'a` и владеет захваченным кадром до ReleaseFrame.
-        unsafe {
-            let _ = self.duplication.ReleaseFrame();
-        }
-    }
+    _release_guard: ReleaseFrameGuard<'a>,
 }
 
 pub struct DxgiCapturer {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
-    pub duplication: IDXGIOutputDuplication,
+    pub duplication: Option<IDXGIOutputDuplication>,
     pub width: u32,
     pub height: u32,
     pub adapter_index: u32,
@@ -54,6 +61,39 @@ pub struct DxgiCapturer {
 }
 
 impl DxgiCapturer {
+    fn create_d3d11_device(
+        adapter: &IDXGIAdapter1,
+    ) -> Result<(ID3D11Device, ID3D11DeviceContext), CaptureError> {
+        let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let mut device_opt: Option<ID3D11Device> = None;
+        let mut context_opt: Option<ID3D11DeviceContext> = None;
+
+        // SAFETY: `adapter` — валидный COM-объект IDXGIAdapter1, выходные указатели привязаны к локальным Option.
+        unsafe {
+            D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&feature_levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device_opt),
+                None,
+                Some(&mut context_opt),
+            )?;
+        }
+
+        let device = device_opt.ok_or_else(|| {
+            CaptureError::InitializationFailed("D3D11 device creation returned null".into())
+        })?;
+        let context = context_opt.ok_or_else(|| {
+            CaptureError::InitializationFailed(
+                "D3D11 immediate context creation returned null".into(),
+            )
+        })?;
+
+        Ok((device, context))
+    }
     /// Получить список всех доступных GPU-адаптеров
     pub fn enumerate_adapters() -> Result<Vec<AdapterInfo>, CaptureError> {
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
@@ -104,34 +144,10 @@ impl DxgiCapturer {
         let height = (output_desc.DesktopCoordinates.bottom - output_desc.DesktopCoordinates.top)
             .unsigned_abs();
 
-        let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-        let mut device_opt: Option<ID3D11Device> = None;
-        let mut context_opt: Option<ID3D11DeviceContext> = None;
-
-        unsafe {
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                None,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&feature_levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device_opt),
-                None,
-                Some(&mut context_opt),
-            )?;
-        }
-
-        let device = device_opt.ok_or_else(|| {
-            CaptureError::InitializationFailed("D3D11 device creation returned null".into())
-        })?;
-        let context = context_opt.ok_or_else(|| {
-            CaptureError::InitializationFailed(
-                "D3D11 immediate context creation returned null".into(),
-            )
-        })?;
+        let (device, context) = Self::create_d3d11_device(&adapter)?;
 
         let output1: IDXGIOutput1 = output.cast()?;
+        // SAFETY: `output1` и `device` принадлежат одному адаптеру и валидны.
         let duplication = unsafe { output1.DuplicateOutput(&device)? };
 
         tracing::info!(
@@ -145,7 +161,7 @@ impl DxgiCapturer {
         Ok(Self {
             device,
             context,
-            duplication,
+            duplication: Some(duplication),
             width,
             height,
             adapter_index,
@@ -153,9 +169,14 @@ impl DxgiCapturer {
         })
     }
 
-    /// Попытка пересоздать дубликатор при потере контекста (DXGI_ERROR_ACCESS_LOST)
+    /// Попытка пересоздать дубликатор при потере контекста (DXGI_ERROR_ACCESS_LOST / TDR)
     pub fn recreate(&mut self) -> Result<(), CaptureError> {
         tracing::warn!("Пересоздание DXGI Desktop Duplication...");
+        // Обязательно освобождаем старый IDXGIOutputDuplication ДО вызова DuplicateOutput,
+        // иначе DXGI отклонит повторное дублирование того же выхода.
+        self.duplication = None;
+
+        // SAFETY: `CreateDXGIFactory1` и перебор адаптеров/выходов безопасны.
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
         let adapter: IDXGIAdapter1 = unsafe {
             factory
@@ -175,8 +196,24 @@ impl DxgiCapturer {
                 - output_desc.DesktopCoordinates.top)
                 .unsigned_abs();
         }
+
+        // Проверяем потерю D3D11 устройства (TDR / DXGI_ERROR_DEVICE_REMOVED) и при необходимости пересоздаём его.
+        // SAFETY: `self.device` — валидный COM-интерфейс ID3D11Device.
+        if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+            tracing::warn!(
+                "Обнаружен сброс D3D11 устройства (GetDeviceRemovedReason: {:?}), пересоздаём ID3D11Device/Context...",
+                reason
+            );
+            let (new_device, new_context) = Self::create_d3d11_device(&adapter)?;
+            self.device = new_device;
+            self.context = new_context;
+        }
+
         let output1: IDXGIOutput1 = output.cast()?;
-        self.duplication = unsafe { output1.DuplicateOutput(&self.device)? };
+        // SAFETY: Прежний `self.duplication` уже сброшен в `None`, устройство `self.device` валидно.
+        let duplication = unsafe { output1.DuplicateOutput(&self.device)? };
+        self.duplication = Some(duplication);
+
         tracing::info!(
             "DXGI Desktop Duplication успешно пересоздан ({}x{})",
             self.width,
@@ -187,13 +224,13 @@ impl DxgiCapturer {
 
     /// Захват следующего кадра с таймаутом
     pub fn acquire_frame(&self, timeout_ms: u32) -> Result<AcquiredFrame<'_>, CaptureError> {
+        let duplication = self.duplication.as_ref().ok_or(CaptureError::AccessLost)?;
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource_opt: Option<IDXGIResource> = None;
 
-        let res = unsafe {
-            self.duplication
-                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource_opt)
-        };
+        // SAFETY: `duplication` валиден, передаём указатели на локальные out-параметры.
+        let res =
+            unsafe { duplication.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource_opt) };
 
         if let Err(e) = res {
             let hr = e.code();
@@ -208,16 +245,21 @@ impl DxgiCapturer {
             }
         }
 
-        let resource = resource_opt.ok_or_else(|| {
-            CaptureError::AcquireFailed("Desktop resource was null on acquire".into())
-        })?;
-        let texture: ID3D11Texture2D = resource.cast()?;
+        // Guard создаётся сразу после успешного AcquireNextFrame, чтобы гарантировать вызов
+        // ReleaseFrame() на ЛЮБОМ пути возврата Err (null resource или ошибка cast).
+        let release_guard = ReleaseFrameGuard(duplication);
+        let texture: ID3D11Texture2D = {
+            let resource = resource_opt.ok_or_else(|| {
+                CaptureError::AcquireFailed("Desktop resource was null on acquire".into())
+            })?;
+            resource.cast()?
+        };
 
         Ok(AcquiredFrame {
-            duplication: &self.duplication,
             texture,
             info: frame_info,
             acquired_at: Instant::now(),
+            _release_guard: release_guard,
         })
     }
 }

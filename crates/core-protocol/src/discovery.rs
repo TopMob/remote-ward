@@ -14,6 +14,8 @@ pub enum DiscoveryError {
     InvalidMagic,
     #[error("Ошибка десериализации маяка обнаружения: {0}")]
     Deserialize(#[from] bincode::Error),
+    #[error("Некорректные поля маяка обнаружения: {0}")]
+    InvalidFields(&'static str),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -46,6 +48,70 @@ impl HostBeacon {
             .allow_trailing_bytes()
             .with_limit(2048)
             .deserialize(&bytes[4..])?;
+        if beacon.control_port == 0 {
+            return Err(DiscoveryError::InvalidFields("control_port == 0"));
+        }
+        if beacon.video_port == 0 {
+            return Err(DiscoveryError::InvalidFields("video_port == 0"));
+        }
+        if beacon.host_ip.parse::<std::net::IpAddr>().is_err() {
+            return Err(DiscoveryError::InvalidFields("invalid host_ip"));
+        }
         Ok(beacon)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_beacon() -> HostBeacon {
+        HostBeacon {
+            server_name: "desk-host".to_string(),
+            host_ip: "192.168.1.42".to_string(),
+            control_port: 48001,
+            video_port: 48000,
+            display_width: 2560,
+            display_height: 1440,
+            max_fps: 120,
+            gpu_name: "RTX 4090".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_host_beacon_validation() {
+        let ok_v4 = valid_beacon();
+        let bytes = ok_v4.to_bytes().unwrap();
+        assert_eq!(HostBeacon::from_bytes(&bytes).unwrap(), ok_v4);
+
+        let mut ok_v6 = valid_beacon();
+        ok_v6.host_ip = "fe80::1".to_string();
+        assert_eq!(
+            HostBeacon::from_bytes(&ok_v6.to_bytes().unwrap()).unwrap(),
+            ok_v6
+        );
+
+        let mut zero_ctrl = valid_beacon();
+        zero_ctrl.control_port = 0;
+        assert!(matches!(
+            HostBeacon::from_bytes(&zero_ctrl.to_bytes().unwrap()),
+            Err(DiscoveryError::InvalidFields("control_port == 0"))
+        ));
+
+        let mut zero_vid = valid_beacon();
+        zero_vid.video_port = 0;
+        assert!(matches!(
+            HostBeacon::from_bytes(&zero_vid.to_bytes().unwrap()),
+            Err(DiscoveryError::InvalidFields("video_port == 0"))
+        ));
+
+        for bad_ip in ["", "not-an-ip", "192.168.1.999", "host.local:48001"] {
+            let mut bad = valid_beacon();
+            bad.host_ip = bad_ip.to_string();
+            assert!(matches!(
+                HostBeacon::from_bytes(&bad.to_bytes().unwrap()),
+                Err(DiscoveryError::InvalidFields("invalid host_ip"))
+            ));
+        }
     }
 }

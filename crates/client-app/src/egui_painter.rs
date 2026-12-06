@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use windows::core::s;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, RECT};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
@@ -365,39 +365,49 @@ impl D3D11EguiPainter {
         }
 
         // Подсчет требуемого размера буферов
-        let mut total_vertices = 0;
-        let mut total_indices = 0;
-        for clipped in clipped_primitives {
-            if let egui::epaint::Primitive::Mesh(ref mesh) = clipped.primitive {
-                total_vertices += mesh.vertices.len();
-                total_indices += mesh.indices.len();
-            }
-        }
+        let (total_vertices, total_indices) = count_drawable_mesh_elements(clipped_primitives);
 
         if total_vertices == 0 || total_indices == 0 {
             return Ok(());
         }
 
-        // Автоматическое расширение буферов при необходимости
+        // Автоматическое расширение буферов при необходимости.
+        // Обновляем буфер и capacity только ПОСЛЕ успешного создания GPU-буфера,
+        // чтобы при ошибке CreateBuffer capacity не рассинхронизировалась с реальным размером.
         if total_vertices > self.vb_capacity {
-            self.vb_capacity = (total_vertices * 2).max(16384);
-            self.vertex_buffer = create_dynamic_buffer(
-                &self.device,
-                D3D11_BIND_VERTEX_BUFFER.0 as u32,
-                self.vb_capacity * std::mem::size_of::<egui::epaint::Vertex>(),
-            )?;
+            let new_vb_capacity = total_vertices
+                .checked_mul(2)
+                .unwrap_or(total_vertices)
+                .max(16384);
+            let byte_size = new_vb_capacity
+                .checked_mul(std::mem::size_of::<egui::epaint::Vertex>())
+                .ok_or_else(|| windows::core::Error::from(E_OUTOFMEMORY))?;
+            let new_vb =
+                create_dynamic_buffer(&self.device, D3D11_BIND_VERTEX_BUFFER.0 as u32, byte_size)?;
+            self.vertex_buffer = new_vb;
+            self.vb_capacity = new_vb_capacity;
         }
 
         if total_indices > self.ib_capacity {
-            self.ib_capacity = (total_indices * 2).max(32768);
-            self.index_buffer = create_dynamic_buffer(
-                &self.device,
-                D3D11_BIND_INDEX_BUFFER.0 as u32,
-                self.ib_capacity * std::mem::size_of::<u32>(),
-            )?;
+            let new_ib_capacity = total_indices
+                .checked_mul(2)
+                .unwrap_or(total_indices)
+                .max(32768);
+            let byte_size = new_ib_capacity
+                .checked_mul(std::mem::size_of::<u32>())
+                .ok_or_else(|| windows::core::Error::from(E_OUTOFMEMORY))?;
+            let new_ib =
+                create_dynamic_buffer(&self.device, D3D11_BIND_INDEX_BUFFER.0 as u32, byte_size)?;
+            self.index_buffer = new_ib;
+            self.ib_capacity = new_ib_capacity;
+        }
+
+        if total_vertices > self.vb_capacity || total_indices > self.ib_capacity {
+            return Err(windows::core::Error::from(E_INVALIDARG));
         }
 
         // 1. Копирование вершин в динамический GPU буфер
+        // SAFETY: total_vertices <= self.vb_capacity проверено выше; буферы D3D11 валидны и Unmap вызывается до выхода.
         unsafe {
             let mut mapped_vb = D3D11_MAPPED_SUBRESOURCE::default();
             self.context.Map(
@@ -407,15 +417,23 @@ impl D3D11EguiPainter {
                 0,
                 Some(&mut mapped_vb),
             )?;
+            if mapped_vb.pData.is_null() {
+                self.context.Unmap(&self.vertex_buffer, 0);
+                return Err(windows::core::Error::from(E_POINTER));
+            }
             let mut vb_dst = mapped_vb.pData as *mut egui::epaint::Vertex;
+            let mut vb_written = 0usize;
             for clipped in clipped_primitives {
-                if let egui::epaint::Primitive::Mesh(ref mesh) = clipped.primitive {
-                    std::ptr::copy_nonoverlapping(
-                        mesh.vertices.as_ptr(),
-                        vb_dst,
-                        mesh.vertices.len(),
-                    );
-                    vb_dst = vb_dst.add(mesh.vertices.len());
+                if let Some(mesh) = drawable_mesh(clipped) {
+                    let count = mesh.vertices.len();
+                    if vb_written.saturating_add(count) > self.vb_capacity {
+                        self.context.Unmap(&self.vertex_buffer, 0);
+                        return Err(windows::core::Error::from(E_INVALIDARG));
+                    }
+                    // SAFETY: vb_dst указывает в отображенный буфер на >= self.vb_capacity вершин, и vb_written + count <= self.vb_capacity.
+                    std::ptr::copy_nonoverlapping(mesh.vertices.as_ptr(), vb_dst, count);
+                    vb_dst = vb_dst.add(count);
+                    vb_written += count;
                 }
             }
             self.context.Unmap(&self.vertex_buffer, 0);
@@ -429,15 +447,23 @@ impl D3D11EguiPainter {
                 0,
                 Some(&mut mapped_ib),
             )?;
+            if mapped_ib.pData.is_null() {
+                self.context.Unmap(&self.index_buffer, 0);
+                return Err(windows::core::Error::from(E_POINTER));
+            }
             let mut ib_dst = mapped_ib.pData as *mut u32;
+            let mut ib_written = 0usize;
             for clipped in clipped_primitives {
-                if let egui::epaint::Primitive::Mesh(ref mesh) = clipped.primitive {
-                    std::ptr::copy_nonoverlapping(
-                        mesh.indices.as_ptr(),
-                        ib_dst,
-                        mesh.indices.len(),
-                    );
-                    ib_dst = ib_dst.add(mesh.indices.len());
+                if let Some(mesh) = drawable_mesh(clipped) {
+                    let count = mesh.indices.len();
+                    if ib_written.saturating_add(count) > self.ib_capacity {
+                        self.context.Unmap(&self.index_buffer, 0);
+                        return Err(windows::core::Error::from(E_INVALIDARG));
+                    }
+                    // SAFETY: ib_dst указывает в отображенный буфер на >= self.ib_capacity индексов, и ib_written + count <= self.ib_capacity.
+                    std::ptr::copy_nonoverlapping(mesh.indices.as_ptr(), ib_dst, count);
+                    ib_dst = ib_dst.add(count);
+                    ib_written += count;
                 }
             }
             self.context.Unmap(&self.index_buffer, 0);
@@ -451,12 +477,17 @@ impl D3D11EguiPainter {
                 0,
                 Some(&mut mapped_cb),
             )?;
+            if mapped_cb.pData.is_null() {
+                self.context.Unmap(&self.constant_buffer, 0);
+                return Err(windows::core::Error::from(E_POINTER));
+            }
             let screen_size_data = [
                 screen_width as f32 / pixels_per_point,
                 screen_height as f32 / pixels_per_point,
                 0.0f32,
                 0.0f32,
             ];
+            // SAFETY: constant_buffer создан размером 16 байт (4 * f32), mapped_cb.pData не-null.
             std::ptr::copy_nonoverlapping(
                 screen_size_data.as_ptr(),
                 mapped_cb.pData as *mut f32,
@@ -511,11 +542,7 @@ impl D3D11EguiPainter {
             let mut index_offset = 0u32;
 
             for clipped in clipped_primitives {
-                if let egui::epaint::Primitive::Mesh(ref mesh) = clipped.primitive {
-                    if mesh.vertices.is_empty() || mesh.indices.is_empty() {
-                        continue;
-                    }
-
+                if let Some(mesh) = drawable_mesh(clipped) {
                     // Переводим логические координаты egui в физические пиксели D3D11
                     let min_x = (clipped.clip_rect.min.x * pixels_per_point)
                         .round()
@@ -565,23 +592,51 @@ impl D3D11EguiPainter {
     }
 }
 
+/// Единый фильтр рисуемых мешей для подсчета размера, загрузки буферов и отрисовки:
+/// меши с пустыми вершинами или пустыми индексами пропускаются синхронно во всех проходах.
+#[inline]
+fn drawable_mesh(clipped: &egui::ClippedPrimitive) -> Option<&egui::epaint::Mesh> {
+    if let egui::epaint::Primitive::Mesh(ref mesh) = clipped.primitive {
+        if !mesh.vertices.is_empty() && !mesh.indices.is_empty() {
+            return Some(mesh);
+        }
+    }
+    None
+}
+
+#[inline]
+fn count_drawable_mesh_elements(clipped_primitives: &[egui::ClippedPrimitive]) -> (usize, usize) {
+    let mut total_vertices = 0usize;
+    let mut total_indices = 0usize;
+    for clipped in clipped_primitives {
+        if let Some(mesh) = drawable_mesh(clipped) {
+            total_vertices += mesh.vertices.len();
+            total_indices += mesh.indices.len();
+        }
+    }
+    (total_vertices, total_indices)
+}
+
 fn create_dynamic_buffer(
     device: &ID3D11Device,
     bind_flags: u32,
     size_bytes: usize,
 ) -> Result<ID3D11Buffer, windows::core::Error> {
+    let byte_width =
+        u32::try_from(size_bytes).map_err(|_| windows::core::Error::from(E_OUTOFMEMORY))?;
     let desc = D3D11_BUFFER_DESC {
-        ByteWidth: size_bytes as u32,
+        ByteWidth: byte_width,
         Usage: D3D11_USAGE_DYNAMIC,
         BindFlags: bind_flags,
         CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
         ..Default::default()
     };
     let mut buffer = None;
+    // SAFETY: desc валиден и описывает динамический буфер D3D11 размером byte_width.
     unsafe {
         device.CreateBuffer(&desc, None, Some(&mut buffer))?;
     }
-    Ok(buffer.unwrap())
+    buffer.ok_or_else(windows::core::Error::from_win32)
 }
 
 pub(crate) fn compile_hlsl_shader(
@@ -659,4 +714,91 @@ fn compile_pixel_shader(
         )?;
     }
     ps.ok_or_else(windows::core::Error::from_win32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_vertex(x: f32) -> egui::epaint::Vertex {
+        egui::epaint::Vertex {
+            pos: egui::pos2(x, 0.0),
+            uv: egui::pos2(0.0, 0.0),
+            color: egui::Color32::WHITE,
+        }
+    }
+
+    #[test]
+    fn degenerate_meshes_stay_in_lockstep_across_count_upload_and_draw() {
+        let clip_rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0));
+
+        // 1. Вершины есть, индексов нет (должен пропускаться во всех трех проходах)
+        let mut mesh_no_indices = egui::epaint::Mesh::default();
+        mesh_no_indices
+            .vertices
+            .extend([dummy_vertex(1.0), dummy_vertex(2.0), dummy_vertex(3.0)]);
+
+        // 2. Индексы есть, вершин нет (должен пропускаться во всех трех проходах)
+        let mut mesh_no_vertices = egui::epaint::Mesh::default();
+        mesh_no_vertices.indices.extend([0, 1, 2]);
+
+        // 3. Валидный треугольник #1
+        let mut mesh_a = egui::epaint::Mesh::default();
+        mesh_a
+            .vertices
+            .extend([dummy_vertex(10.0), dummy_vertex(11.0), dummy_vertex(12.0)]);
+        mesh_a.indices.extend([0, 1, 2]);
+
+        // 4. Валидный квадрат #2
+        let mut mesh_b = egui::epaint::Mesh::default();
+        mesh_b.vertices.extend([
+            dummy_vertex(20.0),
+            dummy_vertex(21.0),
+            dummy_vertex(22.0),
+            dummy_vertex(23.0),
+        ]);
+        mesh_b.indices.extend([0, 1, 2, 0, 2, 3]);
+
+        let primitives = vec![
+            egui::ClippedPrimitive {
+                clip_rect,
+                primitive: egui::epaint::Primitive::Mesh(mesh_no_indices),
+            },
+            egui::ClippedPrimitive {
+                clip_rect,
+                primitive: egui::epaint::Primitive::Mesh(mesh_no_vertices),
+            },
+            egui::ClippedPrimitive {
+                clip_rect,
+                primitive: egui::epaint::Primitive::Mesh(mesh_a),
+            },
+            egui::ClippedPrimitive {
+                clip_rect,
+                primitive: egui::epaint::Primitive::Mesh(mesh_b),
+            },
+        ];
+
+        let (total_v, total_i) = count_drawable_mesh_elements(&primitives);
+        assert_eq!(total_v, 7);
+        assert_eq!(total_i, 9);
+
+        let mut vb_written = 0usize;
+        let mut ib_written = 0usize;
+        let mut draw_offsets = Vec::new();
+        for clipped in &primitives {
+            if let Some(mesh) = drawable_mesh(clipped) {
+                draw_offsets.push((
+                    vb_written,
+                    ib_written,
+                    mesh.vertices.len(),
+                    mesh.indices.len(),
+                ));
+                vb_written += mesh.vertices.len();
+                ib_written += mesh.indices.len();
+            }
+        }
+        assert_eq!(vb_written, total_v);
+        assert_eq!(ib_written, total_i);
+        assert_eq!(draw_offsets, vec![(0, 0, 3, 3), (3, 3, 4, 6)]);
+    }
 }

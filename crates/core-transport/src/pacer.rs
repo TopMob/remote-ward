@@ -1,8 +1,31 @@
 use std::time::Duration;
 
+/// Минимальный интервал между пачками (burst) для предотвращения busy-spin на 60–120 FPS
+const MIN_BURST_INTERVAL_NS: u128 = 750_000; // 0.75 мс
+
+/// План отправки кадра пачками с наносекундными абсолютными смещениями
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BurstSchedule {
+    pub burst_size: usize,
+    pub burst_count: usize,
+    pub burst_interval: Duration,
+}
+
+impl BurstSchedule {
+    /// Абсолютное смещение дедлайна от `frame_start` для пачки с индексом `burst_index`
+    #[inline]
+    pub fn deadline_offset(&self, burst_index: usize) -> Duration {
+        let nanos = self
+            .burst_interval
+            .as_nanos()
+            .saturating_mul(burst_index as u128);
+        Duration::from_nanos(nanos.min(u64::MAX as u128) as u64)
+    }
+}
+
 /// Калькулятор интервалов пейсинга для плавной отправки датаграмм видеокадра
 pub struct PacketPacer {
-    /// Доля времени кадра, на которую растягивается отправка (например, 0.6 = 60% от интервала кадра)
+    /// Доля времени кадра, на которую растягивается отправка (например, 0.25 = 25% от интервала кадра)
     pacing_factor: f32,
 }
 
@@ -21,17 +44,67 @@ impl PacketPacer {
         }
     }
 
-    /// Рассчитать рекомендуемую задержку между отправками фрагментов кадра
+    /// Полное окно пейсинга для одного кадра с наносекундной точностью
+    #[inline]
+    pub fn pacing_window(&self, target_fps: u32) -> Duration {
+        if target_fps == 0 {
+            return Duration::ZERO;
+        }
+        let pacing_window_ns = (1_000_000_000.0 / target_fps as f64) * (self.pacing_factor as f64);
+        Duration::from_nanos(pacing_window_ns.round().max(0.0) as u64)
+    }
+
+    /// Рассчитать рекомендуемую задержку между отправками фрагментов кадра (в наносекундах)
     pub fn calculate_packet_delay(&self, total_packets: usize, target_fps: u32) -> Duration {
         if total_packets <= 1 || target_fps == 0 {
             return Duration::ZERO;
         }
 
-        let frame_interval_us = 1_000_000.0 / target_fps as f64;
-        let pacing_window_us = frame_interval_us * self.pacing_factor as f64;
-        let per_packet_delay_us = (pacing_window_us / total_packets as f64) as u64;
+        let window_ns = self.pacing_window(target_fps).as_nanos();
+        let per_packet_ns = (window_ns / total_packets as u128) as u64;
 
-        Duration::from_micros(per_packet_delay_us)
+        Duration::from_nanos(per_packet_ns)
+    }
+
+    /// Рассчитать укрупненное расписание пачек (bursts) с наносекундным интервалом.
+    ///
+    /// Объединяет пакеты в пачки так, чтобы интервал между снами был достаточен для
+    /// системного waitable timer / sleep без 100% загрузки CPU в busy-spin.
+    pub fn calculate_burst_schedule(&self, total_packets: usize, target_fps: u32) -> BurstSchedule {
+        if total_packets <= 2 || target_fps == 0 {
+            return BurstSchedule {
+                burst_size: total_packets.max(1),
+                burst_count: 1,
+                burst_interval: Duration::ZERO,
+            };
+        }
+
+        let window_ns = self.pacing_window(target_fps).as_nanos();
+        if window_ns < MIN_BURST_INTERVAL_NS {
+            return BurstSchedule {
+                burst_size: total_packets,
+                burst_count: 1,
+                burst_interval: Duration::ZERO,
+            };
+        }
+
+        let max_bursts = (window_ns / MIN_BURST_INTERVAL_NS).max(1) as usize;
+        let burst_size = total_packets.div_ceil(max_bursts).max(2).min(total_packets);
+        let burst_count = total_packets.div_ceil(burst_size);
+        if burst_count <= 1 {
+            return BurstSchedule {
+                burst_size: total_packets,
+                burst_count: 1,
+                burst_interval: Duration::ZERO,
+            };
+        }
+
+        let burst_interval_ns = (window_ns / burst_count as u128) as u64;
+        BurstSchedule {
+            burst_size,
+            burst_count,
+            burst_interval: Duration::from_nanos(burst_interval_ns),
+        }
     }
 }
 
@@ -53,5 +126,23 @@ mod tests {
         let pacer = PacketPacer::default();
         let delay = pacer.calculate_packet_delay(1, 60);
         assert_eq!(delay, Duration::ZERO);
+    }
+
+    #[test]
+    fn test_nanosecond_precision_and_burst_coalescing() {
+        let pacer = PacketPacer::default(); // 25% of frame interval
+                                            // Even 2000 packets at 120 FPS keeps non-zero nanosecond per-packet delay
+        let delay = pacer.calculate_packet_delay(2000, 120);
+        assert!(delay > Duration::ZERO);
+        assert!(delay.as_nanos() >= 1_000);
+
+        // Coalesced bursts at 60 FPS and 120 FPS avoid sub-500us busy-spin sleeps
+        for fps in [60u32, 120u32] {
+            let sched = pacer.calculate_burst_schedule(60, fps);
+            assert!(sched.burst_count >= 2);
+            assert!(sched.burst_interval >= Duration::from_micros(500));
+            let total_span = sched.deadline_offset(sched.burst_count);
+            assert!(total_span <= pacer.pacing_window(fps) + Duration::from_micros(1));
+        }
     }
 }

@@ -1,12 +1,16 @@
+/// Проверка на адреса CGNAT / overlay VPN диапазона 100.64.0.0/10 (включая Tailscale)
+pub fn is_cgnat_overlay_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (o[1] & 0b1100_0000) == 64
+}
+
 /// Проверка на виртуальные / VPN / служебные IPv4-адреса, которые не являются физическим LAN NIC
 pub fn is_vpn_or_special_ipv4(ip: std::net::Ipv4Addr) -> bool {
     let o = ip.octets();
     // 198.18.0.0/15 — Fake-IP диапазон TUN-адаптеров Clash / FlClashX / Sing-Box
     let is_benchmark_fake_ip = o[0] == 198 && (o[1] == 18 || o[1] == 19);
-    // 100.64.0.0/10 — CGNAT / Tailscale / overlay VPN
-    let is_cgnat_overlay = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
     is_benchmark_fake_ip
-        || is_cgnat_overlay
+        || is_cgnat_overlay_ipv4(ip)
         || ip.is_link_local()
         || ip.is_loopback()
         || ip.is_unspecified()
@@ -67,6 +71,26 @@ where
 /// Определение реального локального LAN IPv4-адреса в обход VPN TUN-маршрутов (например, FlClashX 198.18.0.1)
 pub fn get_local_ip() -> Option<std::net::IpAddr> {
     select_local_ipv4(probe_udp_local_ip)
+}
+
+fn select_vpn_ipv4<F>(mut probe: F) -> Option<std::net::IpAddr>
+where
+    F: FnMut(&str) -> Option<std::net::Ipv4Addr>,
+{
+    const VPN_PROBE_TARGETS: [&str; 2] = ["100.100.100.100:80", "100.64.0.1:80"];
+    for target in VPN_PROBE_TARGETS {
+        if let Some(ip) = probe(target) {
+            if is_cgnat_overlay_ipv4(ip) && !ip.is_unspecified() {
+                return Some(std::net::IpAddr::V4(ip));
+            }
+        }
+    }
+    None
+}
+
+/// Определение локального overlay VPN IPv4-адреса (Tailscale 100.64.0.0/10) без отправки сетевых пакетов
+pub fn get_vpn_ip() -> Option<std::net::IpAddr> {
+    select_vpn_ipv4(probe_udp_local_ip)
 }
 
 #[cfg(windows)]
@@ -231,6 +255,48 @@ mod tests {
         assert_eq!(
             public_fallback,
             Some(std::net::IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)))
+        );
+    }
+
+    #[test]
+    fn test_is_cgnat_overlay_ipv4() {
+        assert!(!is_cgnat_overlay_ipv4(Ipv4Addr::new(100, 63, 255, 255)));
+        assert!(is_cgnat_overlay_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(is_cgnat_overlay_ipv4(Ipv4Addr::new(100, 127, 255, 254)));
+        assert!(!is_cgnat_overlay_ipv4(Ipv4Addr::new(100, 128, 0, 1)));
+        assert!(!is_cgnat_overlay_ipv4(Ipv4Addr::new(192, 168, 1, 4)));
+        assert!(!is_cgnat_overlay_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+    }
+
+    #[test]
+    fn test_select_vpn_ipv4() {
+        // Tailscale MagicDNS probe returns Tailscale NIC IP
+        let tailscale_ip = select_vpn_ipv4(|target| match target {
+            "100.100.100.100:80" => Some(Ipv4Addr::new(100, 88, 12, 34)),
+            _ => None,
+        });
+        assert_eq!(
+            tailscale_ip,
+            Some(std::net::IpAddr::V4(Ipv4Addr::new(100, 88, 12, 34)))
+        );
+
+        // LAN NIC IP is rejected
+        let lan_only = select_vpn_ipv4(|_| Some(Ipv4Addr::new(192, 168, 1, 10)));
+        assert_eq!(lan_only, None);
+
+        // Clash fake-IP is rejected
+        let clash_only = select_vpn_ipv4(|_| Some(Ipv4Addr::new(198, 18, 0, 1)));
+        assert_eq!(clash_only, None);
+
+        // Fallback to 100.64.0.1:80 when MagicDNS probe returns non-overlay/None
+        let fallback_ip = select_vpn_ipv4(|target| match target {
+            "100.100.100.100:80" => Some(Ipv4Addr::new(192, 168, 1, 10)),
+            "100.64.0.1:80" => Some(Ipv4Addr::new(100, 72, 5, 9)),
+            _ => None,
+        });
+        assert_eq!(
+            fallback_ip,
+            Some(std::net::IpAddr::V4(Ipv4Addr::new(100, 72, 5, 9)))
         );
     }
 

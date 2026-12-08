@@ -1074,11 +1074,13 @@ impl ApplicationHandler for RemoteWardClientApp {
                 let client = *state.client_endpoint.read();
                 let public_addr = *state.public_endpoint.read();
                 let frames = state.frame_counter.load(Ordering::Relaxed);
+                let auth_token = h.host.config().auth_token;
                 self.launcher_ui.host_server_info = Some(crate::launcher::HostLiveInfo {
                     is_running,
                     client_addr: client,
                     public_addr,
                     frames_streamed: frames,
+                    auth_token,
                 });
             } else {
                 self.launcher_ui.host_server_info = None;
@@ -1351,7 +1353,7 @@ async fn spawn_streaming_pipeline(
             .await
             .map_err(|e| format!("{:?}", e))?;
 
-        let deadline = Instant::now() + Duration::from_millis(600);
+        let deadline = Instant::now() + Duration::from_millis(1000);
         while Instant::now() < deadline {
             let rem = deadline.saturating_duration_since(Instant::now());
             let recv_res = tokio::select! {
@@ -1392,7 +1394,7 @@ async fn spawn_streaming_pipeline(
         Some(h) => h,
         None => {
             is_running.store(false, Ordering::SeqCst);
-            return Err("Хост не ответил на рукопожатие (таймаут ServerHello)".to_string());
+            return Err("Хост не ответил на рукопожатие (таймаут ServerHello). Проверьте IP/Tailscale, фаервол (UDP 48001) и совпадение Auth Token.".to_string());
         }
     };
 

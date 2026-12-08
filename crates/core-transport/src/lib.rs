@@ -12,6 +12,6 @@ pub use nack::NackBuffer;
 pub use pacer::{BurstSchedule, PacketPacer};
 pub use reassembler::{is_newer_frame, FrameReassembler, ReassembledFrame};
 pub use sender::{NackRateLimitConfig, PacedSender};
-pub use socket::{get_local_ip, optimize_udp_socket};
+pub use socket::{get_local_ip, get_vpn_ip, is_cgnat_overlay_ipv4, optimize_udp_socket};
 pub use stun::{build_binding_request, parse_binding_response, StunError, DEFAULT_STUN_SERVERS};
 pub use timer::ScopedTimerPeriod;

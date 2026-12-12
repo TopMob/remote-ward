@@ -1,5 +1,6 @@
 use crate::input_mapper::keycode_to_scancode;
 use core_protocol::{ButtonState, InputEvent};
+use host_server::host_input::injector::REMOTE_WARD_KEYBOARD_TAG;
 use std::{
     cell::RefCell,
     sync::{
@@ -21,6 +22,7 @@ pub(crate) struct Report {
     pub win: u32,
     pub alt_tab: u32,
     pub missed: u32,
+    pub remapped: u32,
     pub error: Option<String>,
     pub installed: bool,
 }
@@ -44,6 +46,31 @@ const KEYS: [(VIRTUAL_KEY, KeyCode); 5] = [
 ];
 
 impl Route {
+    fn handle(&mut self, foreground: HWND, key: &KBDLLHOOKSTRUCT) -> bool {
+        if !self.running.load(Ordering::Acquire)
+            || foreground != self.window
+            || key.flags.contains(LLKHF_LOWER_IL_INJECTED)
+            || key.dwExtraInfo == REMOTE_WARD_KEYBOARD_TAG
+        {
+            return false;
+        }
+        let vk = if key.vkCode == u32::from(VK_MENU.0) {
+            if key.flags.contains(LLKHF_EXTENDED) {
+                VK_RMENU.0.into()
+            } else {
+                VK_LMENU.0.into()
+            }
+        } else {
+            key.vkCode
+        };
+        let up = key.flags.contains(LLKHF_UP);
+        let handled = self.forward(vk, up);
+        if handled && !up && key.flags.contains(LLKHF_INJECTED) {
+            self.report.remapped += 1;
+        }
+        handled
+    }
+
     fn forward(&mut self, vk: u32, up: bool) -> bool {
         let Some(i) = KEYS.iter().position(|(key, _)| u32::from(key.0) == vk) else {
             return false;
@@ -94,6 +121,36 @@ impl Route {
     }
 }
 
+/// Explicit HUD commands use the same session queue, without injecting laptop input.
+pub(super) fn hud_shortcut(tx: &UnboundedSender<InputEvent>, switch: bool) -> bool {
+    use KeyCode::{AltLeft, SuperLeft, Tab};
+    let chord: &[KeyCode] = if switch {
+        &[AltLeft, Tab]
+    } else {
+        &[SuperLeft]
+    };
+    for (key, state) in chord
+        .iter()
+        .map(|k| (k, ButtonState::Pressed))
+        .chain(chord.iter().rev().map(|k| (k, ButtonState::Released)))
+    {
+        let Some((scan_code, is_extended)) = keycode_to_scancode(*key) else {
+            return false;
+        };
+        if tx
+            .send(InputEvent::Keyboard {
+                scan_code,
+                is_extended,
+                state,
+            })
+            .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 thread_local! {
     static ROUTE: RefCell<Option<Route>> = const { RefCell::new(None) };
 }
@@ -102,23 +159,18 @@ unsafe extern "system" fn callback(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && l.0 != 0 {
         // SAFETY: HC_ACTION provides a KBDLLHOOKSTRUCT valid only during this callback.
         let key = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
-        if !key.flags.contains(LLKHF_INJECTED)
-            && ROUTE
-                .try_with(|slot| {
-                    let Ok(mut slot) = slot.try_borrow_mut() else {
-                        return false;
-                    };
-                    let Some(route) = slot.as_mut() else {
-                        return false;
-                    };
-                    if !route.running.load(Ordering::Acquire) {
-                        return false;
-                    }
-                    // SAFETY: no arguments, the handle is compared only, never dereferenced.
-                    (unsafe { GetForegroundWindow() }) == route.window
-                        && route.forward(key.vkCode, key.flags.contains(LLKHF_UP))
-                })
-                .unwrap_or(false)
+        if ROUTE
+            .try_with(|slot| {
+                let Ok(mut slot) = slot.try_borrow_mut() else {
+                    return false;
+                };
+                let Some(route) = slot.as_mut() else {
+                    return false;
+                };
+                // SAFETY: compare the foreground window handle without dereferencing it.
+                route.handle(unsafe { GetForegroundWindow() }, key)
+            })
+            .unwrap_or(false)
         {
             return LRESULT(1);
         }
@@ -267,6 +319,68 @@ mod tests {
             down: [false; KEYS.len()],
         };
         (route, rx)
+    }
+
+    #[test]
+    fn scoped_callback_handles_physical_and_remapped_input() {
+        let (mut route, mut rx) = test_route();
+        let mut key = KBDLLHOOKSTRUCT {
+            vkCode: VK_LWIN.0.into(),
+            flags: LLKHF_EXTENDED,
+            ..Default::default()
+        };
+        let win = route.window;
+        assert!(!route.handle(HWND(std::ptr::dangling_mut()), &key));
+        key.dwExtraInfo = REMOTE_WARD_KEYBOARD_TAG;
+        key.flags |= LLKHF_INJECTED;
+        assert!(!route.handle(win, &key));
+        key.dwExtraInfo = 0;
+        key.flags |= LLKHF_LOWER_IL_INJECTED;
+        assert!(!route.handle(win, &key));
+        assert!(rx.try_recv().is_err());
+        key.flags = LLKHF_EXTENDED;
+        assert!(route.handle(win, &key));
+        key.flags |= LLKHF_UP;
+        assert!(route.handle(win, &key));
+        key.flags = LLKHF_INJECTED;
+        key.vkCode = VK_MENU.0.into();
+        assert!(route.handle(win, &key));
+        key.vkCode = VK_TAB.0.into();
+        key.flags = LLKHF_ALTDOWN;
+        assert!(route.handle(win, &key));
+        assert_eq!(
+            (
+                route.report.win,
+                route.report.alt_tab,
+                route.report.remapped
+            ),
+            (1, 1, 1)
+        );
+        route.running.store(false, Ordering::Release);
+        assert!(!route.handle(win, &key));
+        route.release();
+        assert!(!route.down.contains(&true));
+    }
+
+    #[test]
+    fn hud_commands_are_balanced() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(hud_shortcut(&tx, false));
+        assert!(hud_shortcut(&tx, true));
+        use ButtonState::{Pressed, Released};
+        for (code, expected) in [
+            (0x5b, Pressed),
+            (0x5b, Released),
+            (0x38, Pressed),
+            (0x0f, Pressed),
+            (0x0f, Released),
+            (0x38, Released),
+        ] {
+            assert!(
+                matches!(rx.try_recv(),Ok(InputEvent::Keyboard{scan_code,state,is_extended}) if scan_code==code && state==expected && is_extended==(code==0x5b))
+            );
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

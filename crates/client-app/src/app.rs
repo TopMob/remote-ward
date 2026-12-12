@@ -305,6 +305,7 @@ impl RemoteWardClientApp {
     fn stop_shortcuts(&mut self) {
         if let Some(mut hook) = self.shortcuts.take() {
             let report = hook.stop();
+            self.shortcut_report.remapped += report.remapped;
             self.shortcut_report.win += report.win;
             self.shortcut_report.alt_tab += report.alt_tab;
             self.shortcut_report.installed = report.installed;
@@ -850,17 +851,14 @@ impl ApplicationHandler for RemoteWardClientApp {
                     // Если мы находимся в активном стриме, обрабатываем управление и транслируем на хост
                     if let Some(ref session) = self.session {
                         if !is_overlay && self.window.as_ref().is_some_and(Window::has_focus) {
-                            // A physical Win/Alt press normally never reaches winit while captured.
-                            if is_pressed
-                                && !key_event.repeat
-                                && matches!(
-                                    key_code,
-                                    KeyCode::SuperLeft
-                                        | KeyCode::SuperRight
-                                        | KeyCode::AltLeft
-                                        | KeyCode::AltRight
-                                )
-                            {
+                            let system_modifier = matches!(
+                                key_code,
+                                KeyCode::SuperLeft
+                                    | KeyCode::SuperRight
+                                    | KeyCode::AltLeft
+                                    | KeyCode::AltRight
+                            );
+                            if system_modifier && is_pressed && !key_event.repeat {
                                 self.shortcut_report.missed += 1;
                             }
                             // F8: Переключение активного монитора хоста
@@ -908,6 +906,16 @@ impl ApplicationHandler for RemoteWardClientApp {
                                     is_extended,
                                     state,
                                 });
+                                // A removed hook can leave its worker alive. Reinstall only after
+                                // the window has forwarded the matching release, never mid-chord.
+                                if system_modifier
+                                    && !is_pressed
+                                    && self.held_keys.is_empty()
+                                    && self.shortcuts.is_some()
+                                {
+                                    self.stop_shortcuts();
+                                    self.sync_stream_input();
+                                }
                             }
                         }
                     }
@@ -1065,6 +1073,17 @@ impl ApplicationHandler for RemoteWardClientApp {
                     LauncherAction::Disconnect => {
                         app.disconnect_to_launcher();
                         true
+                    }
+                    LauncherAction::HostStartMenu | LauncherAction::HostTaskSwitch => {
+                        if let Some(session) = &app.session {
+                            if !shortcuts::hud_shortcut(
+                                &session.input_tx,
+                                matches!(action, LauncherAction::HostTaskSwitch),
+                            ) {
+                                app.shortcut_report.error = Some("Очередь ввода недоступна".into());
+                            }
+                        }
+                        false
                     }
                     LauncherAction::SwitchMonitor => {
                         if let Some(ref session) = app.session {

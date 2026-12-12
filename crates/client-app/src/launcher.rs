@@ -28,6 +28,8 @@ pub enum LauncherAction {
     Disconnect,
     SwitchMonitor,
     ToggleHostServer,
+    HostStartMenu,
+    HostTaskSwitch,
 }
 
 #[derive(Debug, Clone)]
@@ -1676,12 +1678,19 @@ impl LauncherUI {
                                 action = LauncherAction::Disconnect;
                             }
                         });
-                        ui.label("Клавиатура на ноутбуке, пока открыт HUD");
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(if report.installed { "До HUD: перехват установлен" } else { "До HUD: установка не подтверждена" });
+                            ui.label("Клавиатура на ноутбуке, пока открыт HUD");
+                            if ui.button("Пуск на ПК").clicked() {action=LauncherAction::HostStartMenu;}
+                            if ui.button("Alt+Tab на ПК").clicked() {action=LauncherAction::HostTaskSwitch;}
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(if report.win + report.alt_tab > 0 { "Есть перехваченные команды" } else if report.installed { "Установлен, команд пока нет" } else { "Перехват не подтверждён" });
                             ui.separator();
                             ui.label(format!("За сеанс в очередь ПК: Win {}  ·  Alt+Tab {}  ·  Win/Alt через окно {}",report.win,report.alt_tab,report.missed));
                         });
+                        if report.remapped > 0 {
+                            ui.label(format!("Перехвачено программных нажатий: {}",report.remapped));
+                        }
                         if let Some(error) = &report.error {
                             ui.colored_label(Color32::LIGHT_RED, format!("Последняя ошибка перехвата: {error}"));
                         }

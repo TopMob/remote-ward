@@ -8,6 +8,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY,
 };
 
+/// Local Win32 event marker only. Never serialized or used for authentication.
+pub const REMOTE_WARD_KEYBOARD_TAG: usize = usize::from_le_bytes(*b"RWKey001");
+
 const XBUTTON1: u32 = 0x0001;
 const XBUTTON2: u32 = 0x0002;
 const MAX_PRESSED_KEYS: usize = 64;
@@ -349,7 +352,7 @@ impl WindowsInputInjector {
                             wScan: *scan_code,
                             dwFlags: flags,
                             time: 0,
-                            dwExtraInfo: 0,
+                            dwExtraInfo: REMOTE_WARD_KEYBOARD_TAG,
                         },
                     },
                 };
@@ -488,7 +491,7 @@ impl WindowsInputInjector {
                         wScan: scan_code,
                         dwFlags: dw_flags,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: REMOTE_WARD_KEYBOARD_TAG,
                     },
                 },
             });
@@ -519,7 +522,7 @@ impl WindowsInputInjector {
                         wScan: sc,
                         dwFlags: dw_flags,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: REMOTE_WARD_KEYBOARD_TAG,
                     },
                 },
             });

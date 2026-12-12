@@ -3,7 +3,6 @@ setlocal enabledelayedexpansion
 chcp 65001 >nul
 title Remote-Ward Client
 
-:: Always set working directory to script location
 cd /d "%~dp0"
 
 echo ===================================================
@@ -12,11 +11,9 @@ echo ===================================================
 
 set "BIN_PATH="
 
-:: 1. Packaged release mode: prebuilt binary right next to this script
 if exist "client-app.exe" (
     set "BIN_PATH=client-app.exe"
 ) else (
-    :: 2. Repository dev mode: ensure release binary is always up to date
     if exist "Cargo.toml" (
         where cargo >nul 2>&1
         if !ERRORLEVEL! equ 0 (
@@ -43,8 +40,12 @@ if not defined BIN_PATH (
     exit /b 1
 )
 
-echo [Remote-Ward] Starting Remote-Ward Client (%BIN_PATH%)...
-"%BIN_PATH%" %*
+echo [Remote-Ward] Starting Remote-Ward Client as Administrator (%BIN_PATH%)...
+if "%~1"=="" (
+    powershell -NoProfile -Command "try { $p = Start-Process -FilePath '%~dp0%BIN_PATH%' -WorkingDirectory '%~dp0' -Verb RunAs -Wait -PassThru; exit $p.ExitCode } catch { exit 1 }"
+) else (
+    powershell -NoProfile -Command "try { $p = Start-Process -FilePath '%~dp0%BIN_PATH%' -ArgumentList '%*' -WorkingDirectory '%~dp0' -Verb RunAs -Wait -PassThru; exit $p.ExitCode } catch { exit 1 }"
+)
 set "APP_EXIT_CODE=%ERRORLEVEL%"
 
 if %APP_EXIT_CODE% neq 0 (

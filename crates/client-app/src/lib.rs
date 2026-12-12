@@ -8,6 +8,7 @@ pub mod input_mapper;
 pub mod launcher;
 pub mod log_buffer;
 pub mod renderer;
+pub mod theme;
 
 pub use app::{run_client, RemoteWardClientApp};
 pub use audio_player::WasapiAudioPlayer;

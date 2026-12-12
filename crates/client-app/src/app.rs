@@ -1,6 +1,5 @@
 #[path = "shortcuts.rs"]
 pub(crate) mod shortcuts;
-use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -28,7 +27,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::AppConfig;
 use crate::decoder::{DecodedFrameOutput, MftVideoDecoder};
-use crate::input_mapper::keycode_to_scancode;
 use crate::launcher::{LauncherAction, LauncherUI};
 use core_protocol::{
     ButtonState, ClientHello, ControlMessage, InputEvent, InputPacket, MouseButton, VideoCodec,
@@ -54,6 +52,7 @@ pub struct StreamFrame {
 
 pub struct StreamingSession {
     pub session_id: u64,
+    keyboard_stats: Arc<shortcuts::Transport>,
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
     pub control_tx: mpsc::UnboundedSender<ControlMessage>,
     pub frame_rx: mpsc::Receiver<StreamFrame>,
@@ -64,6 +63,21 @@ pub struct StreamingSession {
     pub current_rtt_us: Arc<AtomicU32>,
     pub current_monitor_shared: Arc<AtomicU32>,
     pub host_addr: SocketAddr,
+}
+
+impl StreamingSession {
+    fn switch_monitor(&self) {
+        let next_idx = self
+            .current_monitor_shared
+            .load(Ordering::Relaxed)
+            .wrapping_add(1);
+        self.current_monitor_shared
+            .store(next_idx, Ordering::Relaxed);
+        let _ = self.control_tx.send(ControlMessage::SwitchMonitor {
+            session_id: self.session_id,
+            monitor_index: next_idx,
+        });
+    }
 }
 
 impl Drop for StreamingSession {
@@ -98,11 +112,11 @@ pub struct RemoteWardClientApp {
     pub renderer: Option<crate::renderer::D3D11Renderer>,
     shortcuts: Option<shortcuts::ShortcutHook>,
     shortcut_retry: Option<Instant>,
-    shortcut_report: shortcuts::Report,
+    keyboard: Arc<shortcuts::Capture>,
+    shortcut_error: Option<String>,
     mouse_captured: bool,
     pub ctrl_down: bool,
     pub shift_down: bool,
-    pub held_keys: HashSet<(u16, bool)>,
     pub last_monitor_switch: Instant,
     pub last_hud_present: Instant,
     pub last_renderer_retry: Instant,
@@ -144,11 +158,11 @@ impl RemoteWardClientApp {
             renderer: None,
             shortcuts: None,
             shortcut_retry: None,
-            shortcut_report: shortcuts::Report::default(),
+            keyboard: Arc::default(),
+            shortcut_error: None,
             mouse_captured: false,
             ctrl_down: false,
             shift_down: false,
-            held_keys: HashSet::new(),
             last_monitor_switch: now - Duration::from_secs(1),
             last_hud_present: now - Duration::from_secs(1),
             last_renderer_retry: now - Duration::from_secs(1),
@@ -302,63 +316,50 @@ impl RemoteWardClientApp {
         }
     }
 
-    fn stop_shortcuts(&mut self) {
-        if let Some(mut hook) = self.shortcuts.take() {
-            let report = hook.stop();
-            self.shortcut_report.received += report.received;
-            self.shortcut_report.focus_rejected += report.focus_rejected;
-            self.shortcut_report.filtered += report.filtered;
-            self.shortcut_report.failed_send += report.failed_send;
-            self.shortcut_report.win += report.win;
-            self.shortcut_report.alt_tab += report.alt_tab;
-            self.shortcut_report.installed = report.installed;
-            if let Some(error) = report.error {
-                self.shortcut_failure(error);
-            }
-        }
-    }
-
     fn shortcut_failure(&mut self, error: String) {
-        if self.shortcut_report.error.as_ref() != Some(&error) {
+        if self.shortcut_error.as_ref() != Some(&error) {
             tracing::error!("Shortcut capture: {error}");
         }
-        self.shortcut_report.error = Some(error);
+        self.shortcut_error = Some(error);
         self.shortcut_retry = Some(Instant::now() + Duration::from_secs(2));
     }
 
-    fn sync_stream_input(&mut self) {
-        if self.launcher_ui.show_overlay
-            || !self.window.as_ref().is_some_and(Window::has_focus)
-            || self
-                .session
-                .as_ref()
-                .is_none_or(|s| !s.is_running.load(Ordering::Acquire))
-        {
-            self.set_mouse_capture(false);
-            self.stop_shortcuts();
-            self.shortcut_retry = None;
-            return;
-        }
-        self.set_mouse_capture(self.launcher_ui.relative_mouse);
+    fn maintain_keyboard_worker(&mut self) {
         if self
             .shortcuts
             .as_ref()
             .is_some_and(shortcuts::ShortcutHook::finished)
         {
-            self.stop_shortcuts();
+            if let Some(mut worker) = self.shortcuts.take() {
+                let error = worker
+                    .stop()
+                    .unwrap_or_else(|| "Поток клавиатуры завершён".into());
+                self.shortcut_failure(error);
+            }
         }
-        if self.shortcuts.is_none()
-            && self.held_keys.is_empty()
-            && self
-                .shortcut_retry
-                .is_none_or(|deadline| Instant::now() >= deadline)
-        {
-            if let (Some(hwnd), Some(session)) = (self.get_hwnd(), self.session.as_ref()) {
-                match shortcuts::ShortcutHook::install(hwnd, session.input_tx.clone()) {
-                    Ok(hook) => self.shortcuts = Some(hook),
+        if self.shortcuts.is_none() && self.shortcut_retry.is_none_or(|t| Instant::now() >= t) {
+            if let Some(hwnd) = self.get_hwnd() {
+                match shortcuts::ShortcutHook::install(hwnd, self.keyboard.clone()) {
+                    Ok(hook) => {
+                        self.shortcuts = Some(hook);
+                        self.shortcut_retry = None;
+                    }
                     Err(e) => self.shortcut_failure(e.to_string()),
                 }
             }
+        }
+    }
+
+    fn sync_stream_input(&mut self) {
+        let focused = self.window.as_ref().is_some_and(Window::has_focus);
+        if let Some(session) = self.session.as_ref().filter(|s| {
+            focused && !self.launcher_ui.show_overlay && s.is_running.load(Ordering::Acquire)
+        }) {
+            self.keyboard.resume(&session.input_tx);
+            self.set_mouse_capture(self.launcher_ui.relative_mouse);
+        } else {
+            self.keyboard.pause();
+            self.set_mouse_capture(false);
         }
     }
 
@@ -386,17 +387,9 @@ impl RemoteWardClientApp {
     }
 
     fn release_held_inputs(&mut self) {
+        self.keyboard.pause();
         self.set_mouse_capture(false);
-        self.stop_shortcuts();
-        self.shortcut_retry = None;
         if let Some(ref session) = self.session {
-            for (scan_code, is_extended) in self.held_keys.drain() {
-                let _ = session.input_tx.send(InputEvent::Keyboard {
-                    scan_code,
-                    is_extended,
-                    is_down: false,
-                });
-            }
             for button in [
                 MouseButton::Left,
                 MouseButton::Right,
@@ -409,8 +402,6 @@ impl RemoteWardClientApp {
                     state: ButtonState::Released,
                 });
             }
-        } else {
-            self.held_keys.clear();
         }
     }
 
@@ -556,6 +547,14 @@ impl RemoteWardClientApp {
         if let (Some(ref window), Some(ref mut state)) = (&self.window, &mut self.egui_winit_state)
         {
             let raw_input = state.take_egui_input(window);
+            let report = self
+                .session
+                .as_ref()
+                .map(|session| {
+                    self.keyboard
+                        .snapshot(window.has_focus(), &session.keyboard_stats)
+                })
+                .unwrap_or_default();
             let full_output = self.egui_ctx.run(raw_input, |ctx| {
                 hud_action = self.launcher_ui.draw_in_stream_hud(
                     ctx,
@@ -563,7 +562,7 @@ impl RemoteWardClientApp {
                     fps,
                     decode_ms,
                     bitrate,
-                    &self.shortcut_report,
+                    (&report, self.shortcut_error.as_deref()),
                 );
             });
             state.handle_platform_output(window, full_output.platform_output);
@@ -579,6 +578,8 @@ impl RemoteWardClientApp {
 
     fn toggle_hud_overlay(&mut self) {
         let opening = !self.launcher_ui.show_overlay;
+        self.ctrl_down = false;
+        self.shift_down = false;
         self.launcher_ui.show_overlay = opening;
         self.sync_stream_input();
         if opening {
@@ -662,6 +663,11 @@ impl RemoteWardClientApp {
 }
 
 impl ApplicationHandler for RemoteWardClientApp {
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.keyboard.pause();
+        self.shortcuts.take();
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
             // Лаунчер открывается в современном окне 1080x700 с минимальным размером 880x580
@@ -787,13 +793,20 @@ impl ApplicationHandler for RemoteWardClientApp {
                         if !forward_input || shortcuts::injected_window_input() {
                             return;
                         }
-                        // A suppressed key never reaches winit. A physical key-down
-                        // here means the hook missed it (Windows can remove a slow
-                        // hook without terminating its thread). Keep this chord on
-                        // winit until all fallback keys are up, then reinstall.
-                        if is_pressed && key_code != KeyCode::F8 && self.shortcuts.is_some() {
-                            self.stop_shortcuts();
+                        if key_code == KeyCode::F8 {
+                            if is_pressed
+                                && self.last_monitor_switch.elapsed() >= Duration::from_millis(300)
+                            {
+                                self.last_monitor_switch = Instant::now();
+                                if let Some(session) = &self.session {
+                                    session.switch_monitor();
+                                }
+                            }
+                        } else {
+                            self.keyboard
+                                .window_key(key_code, is_pressed, key_event.repeat);
                         }
+                        return;
                     }
                     if key_code == KeyCode::ControlLeft || key_code == KeyCode::ControlRight {
                         self.ctrl_down = is_pressed;
@@ -861,73 +874,6 @@ impl ApplicationHandler for RemoteWardClientApp {
             }
 
             WindowEvent::Focused(_) => {}
-
-            WindowEvent::KeyboardInput {
-                event: key_event, ..
-            } => {
-                if let PhysicalKey::Code(key_code) = key_event.physical_key {
-                    let is_pressed = key_event.state == ElementState::Pressed;
-
-                    // Если мы находимся в активном стриме, обрабатываем управление и транслируем на хост
-                    if let Some(ref session) = self.session {
-                        if forward_input {
-                            let system_modifier = matches!(
-                                key_code,
-                                KeyCode::SuperLeft
-                                    | KeyCode::SuperRight
-                                    | KeyCode::AltLeft
-                                    | KeyCode::AltRight
-                            );
-                            if system_modifier && is_pressed && !key_event.repeat {
-                                self.shortcut_report.missed += 1;
-                            }
-                            // A Win key delivered to winit is already local. Forwarding it
-                            // again opens Start on both machines. Only the hook owns Win.
-                            if matches!(key_code, KeyCode::SuperLeft | KeyCode::SuperRight) {
-                                return;
-                            }
-                            // F8: Переключение активного монитора хоста
-                            if key_code == KeyCode::F8 && is_pressed {
-                                if self.last_monitor_switch.elapsed() >= Duration::from_millis(300)
-                                {
-                                    self.last_monitor_switch = Instant::now();
-                                    let next_idx = session
-                                        .current_monitor_shared
-                                        .load(Ordering::Relaxed)
-                                        .wrapping_add(1);
-                                    session
-                                        .current_monitor_shared
-                                        .store(next_idx, Ordering::Relaxed);
-                                    let _ =
-                                        session.control_tx.send(ControlMessage::SwitchMonitor {
-                                            session_id: session.session_id,
-                                            monitor_index: next_idx,
-                                        });
-                                }
-                                return;
-                            }
-
-                            // Трансляция клавиши на хост через аппаратный Scan Code
-                            if let Some((scan_code, is_extended)) = keycode_to_scancode(key_code) {
-                                let key = (scan_code, is_extended);
-                                if is_pressed {
-                                    if key_event.repeat && !self.held_keys.contains(&key) {
-                                        return;
-                                    }
-                                    self.held_keys.insert(key);
-                                } else if !self.held_keys.remove(&key) {
-                                    return;
-                                }
-                                let _ = session.input_tx.send(InputEvent::keyboard(
-                                    scan_code,
-                                    is_pressed,
-                                    is_extended,
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
 
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(ref session) = self.session {
@@ -1010,11 +956,8 @@ impl ApplicationHandler for RemoteWardClientApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self
-            .shortcuts
-            .as_ref()
-            .is_some_and(shortcuts::ShortcutHook::hud_requested)
-        {
+        self.maintain_keyboard_worker();
+        if self.keyboard.hud_requested() && !self.launcher_ui.show_overlay {
             self.toggle_hud_overlay();
         }
         self.sync_stream_input();
@@ -1039,7 +982,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                             window.set_cursor_visible(true);
                             let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
                         }
-                        self.shortcut_report = shortcuts::Report::default();
+                        self.keyboard.reset();
                         self.session = Some(session);
                         self.sync_stream_input();
                     }
@@ -1094,24 +1037,14 @@ impl ApplicationHandler for RemoteWardClientApp {
                                 &session.input_tx,
                                 matches!(action, LauncherAction::HostTaskSwitch),
                             ) {
-                                app.shortcut_report.error = Some("Очередь ввода недоступна".into());
+                                app.shortcut_error = Some("Очередь ввода недоступна".into());
                             }
                         }
                         false
                     }
                     LauncherAction::SwitchMonitor => {
-                        if let Some(ref session) = app.session {
-                            let next_idx = session
-                                .current_monitor_shared
-                                .load(Ordering::Relaxed)
-                                .wrapping_add(1);
-                            session
-                                .current_monitor_shared
-                                .store(next_idx, Ordering::Relaxed);
-                            let _ = session.control_tx.send(ControlMessage::SwitchMonitor {
-                                session_id: session.session_id,
-                                monitor_index: next_idx,
-                            });
+                        if let Some(session) = &app.session {
+                            session.switch_monitor();
                         }
                         false
                     }
@@ -1298,7 +1231,23 @@ impl ApplicationHandler for RemoteWardClientApp {
                 LauncherAction::Connect(target_endpoint) => {
                     self.start_connection(target_endpoint);
                 }
+                LauncherAction::TestLocalTaskSwitch => {
+                    if let Some(host) = &self.host_handle {
+                        if host.host.state().client_endpoint.read().is_none() {
+                            self.launcher_ui.keyboard_test_result = Some(
+                                match shortcuts::local_switch_test(&host.host.input_injector()) {
+                                    Ok(()) => {
+                                        "SendInput принял 4 события. Проверьте, сменилось ли окно."
+                                            .into()
+                                    }
+                                    Err(error) => error.to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
                 LauncherAction::ToggleHostServer => {
+                    self.launcher_ui.keyboard_test_result = None;
                     if self.host_handle.is_none() {
                         tracing::info!("Запуск встроенного хост-сервера Remote-Ward...");
                         let host_cfg = host_server::HostConfig {
@@ -1629,6 +1578,8 @@ async fn spawn_streaming_pipeline(
             .await;
     }
 
+    let keyboard_stats = Arc::new(shortcuts::Transport::default());
+    let host_keyboard = keyboard_stats.clone();
     // 6. Фоновый прием Pong, SwitchMonitorAck (с проверкой src и session_id)
     let is_running_ctrl_rx = Arc::clone(&is_running);
     let cancel_ctrl_rx = Arc::clone(&cancel_notify);
@@ -1661,6 +1612,9 @@ async fn spawn_streaming_pipeline(
                                 if width > 0 && height > 0 {
                                     let _ = monitor_resize_tx.send((width, height));
                                 }
+                            }
+                            ControlMessage::KeyboardStats { stats, .. } => {
+                                host_keyboard.update_host(stats)
                             }
                             ControlMessage::Pong {
                                 send_timestamp_us, ..
@@ -1718,6 +1672,7 @@ async fn spawn_streaming_pipeline(
     });
 
     // 8. Передача пользовательского ввода с session_id и sequence (Zero-Allocation 1000 Hz)
+    let sent_keyboard = keyboard_stats.clone();
     let is_running_input = Arc::clone(&is_running);
     let cancel_input = Arc::clone(&cancel_notify);
     let ctrl_socket_input = Arc::clone(&control_socket);
@@ -1743,11 +1698,16 @@ async fn spawn_streaming_pipeline(
                 }
             };
             input_seq = input_seq.wrapping_add(1);
+            let keyboard = matches!(event, InputEvent::Keyboard { .. });
             let pkt = InputPacket::new(session_id, input_seq, event);
-            if let Ok(len) = pkt.write_to_slice(&mut input_buf) {
-                let _ = ctrl_socket_input
-                    .send_to(&input_buf[..len], host_ctrl_addr)
-                    .await;
+            let sent = match pkt.write_to_slice(&mut input_buf) {
+                Ok(len) => {
+                    matches!(ctrl_socket_input.send_to(&input_buf[..len],host_ctrl_addr).await, Ok(n) if n==len)
+                }
+                Err(_) => false,
+            };
+            if keyboard {
+                sent_keyboard.sent(sent);
             }
         }
     });
@@ -2201,6 +2161,7 @@ async fn spawn_streaming_pipeline(
         })?;
 
     Ok(StreamingSession {
+        keyboard_stats,
         session_id,
         input_tx,
         control_tx: control_cmd_tx,

@@ -30,6 +30,7 @@ pub enum LauncherAction {
     ToggleHostServer,
     HostStartMenu,
     HostTaskSwitch,
+    TestLocalTaskSwitch,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +48,7 @@ pub struct LauncherUI {
     pub auth_token_input: String,
     pub discovery: LanDiscovery,
     pub error_message: Option<String>,
+    pub keyboard_test_result: Option<String>,
     pub host_server_info: Option<HostLiveInfo>,
     pub show_overlay: bool,
     pub relative_mouse: bool,
@@ -79,6 +81,7 @@ impl LauncherUI {
             auth_token_input: format!("{:016x}", config.auth_token),
             discovery: LanDiscovery::new(),
             error_message: None,
+            keyboard_test_result: None,
             host_server_info: None,
             show_overlay: false,
             relative_mouse: true,
@@ -977,6 +980,12 @@ impl LauncherUI {
                                 .fill(Color32::from_rgb(220, 38, 38)),
                             );
                             highlight_focus(ui, &stop_btn);
+                            if client_opt.is_none() {
+                                if ui.button("Проверить Alt+Tab на этом ПК").on_hover_text("Откройте ещё одно окно. Тест переключит окна локально, без сети.").clicked() {
+                                    action=LauncherAction::TestLocalTaskSwitch;
+                                }
+                                if let Some(result)=&self.keyboard_test_result {ui.small(result);}
+                            }
                             if stop_btn.clicked() {
                                 action = LauncherAction::ToggleHostServer;
                             }
@@ -1605,7 +1614,7 @@ impl LauncherUI {
         fps: u32,
         decode_ms: f64,
         bitrate_mbps: f32,
-        report: &crate::app::shortcuts::Report,
+        (report, error): (&crate::app::shortcuts::Report, Option<&str>),
     ) -> LauncherAction {
         let mut action = LauncherAction::None;
 
@@ -1683,18 +1692,34 @@ impl LauncherUI {
                             if ui.button("Пуск на ПК").clicked() {action=LauncherAction::HostStartMenu;}
                             if ui.button("Alt+Tab на ПК").clicked() {action=LauncherAction::HostTaskSwitch;}
                         });
+                        ui.separator();
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(if report.win + report.alt_tab > 0 { "Есть перехваченные команды" } else if report.installed { "Установлен, команд пока нет" } else { "Перехват не подтверждён" });
-                            ui.separator();
-                            ui.label(format!("За сеанс в очередь ПК: Win {}  ·  Alt+Tab {}  ·  Win/Alt через окно {}",report.win,report.alt_tab,report.missed));
+                            ui.strong("Клавиатура");
+                            ui.label(if report.installed { "Хук установлен" } else { "Резервный ввод" });
+                            ui.label(if report.focused { "Окно в фокусе" } else { "Нет фокуса" });
+                            ui.label(if report.active { "Захват включён" } else { "Захват на паузе" });
                         });
-                        if report.missed > 0 {
-                            ui.colored_label(Color32::LIGHT_RED, format!(
-                                "Win/Alt: вызовов {} · нет фокуса {} · фильтр {} · ошибка очереди {}",
-                                report.received, report.focus_rejected, report.filtered, report.failed_send));
+                        ui.label(format!("Вызовы хука {}   ·   Заблокировано {}   ·   Через окно {}   ·   Пропуски Win/Alt {}",
+                            report.received,report.suppressed,report.fallback,report.missed));
+                        ui.label(format!("Отсев по фокусу {}   ·   Программные {}   ·   Неверный код {}   ·   Занято {}",
+                            report.focus_rejected,report.filtered,report.invalid,report.busy));
+                        ui.label(format!("С клавиатуры в очередь    Win {}    Win+D {}    Alt+Tab {}    Ошибки {}",
+                            report.win,report.win_d,report.alt_tab,report.failed_send));
+                        ui.label(format!("Клиент    Отправлено по UDP {}    Ошибки отправки {}",report.sent,report.send_errors));
+                        if let Some((at,stats)) = report.host {
+                            ui.label(format!("Хост    Получено {}    SendInput успешно {}    Ошибки {}    Отклонено {}",
+                                stats.received,stats.injected,stats.failed,stats.rejected));
+                            if stats.failed>0 {
+                                ui.colored_label(Color32::LIGHT_RED, format!("Последняя ошибка SendInput (Win32) {}",stats.last_error));
+                            }
+                            if at.elapsed().as_secs()>=5 {
+                                ui.colored_label(Color32::YELLOW, format!("Последний отчёт хоста {} с назад",at.elapsed().as_secs()));
+                            }
+                        } else {
+                            ui.weak("Нет отчёта хоста. Обновите хост, если данные не появятся через несколько секунд.");
                         }
-                        if let Some(error) = &report.error {
-                            ui.colored_label(Color32::LIGHT_RED, format!("Последняя ошибка перехвата: {error}"));
+                        if let Some(error) = error {
+                            ui.colored_label(Color32::LIGHT_RED, format!("Последняя ошибка клавиатуры: {error}"));
                         }
                         ui.checkbox(&mut self.relative_mouse, "Игровая мышь (Raw Input)")
                             .on_hover_text("Для рабочего стола отключите режим. Изменение вступит в силу после закрытия HUD.");

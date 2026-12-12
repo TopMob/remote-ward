@@ -1,13 +1,15 @@
 use crate::input_mapper::keycode_to_scancode;
-use core_protocol::InputEvent;
+use core_protocol::{InputEvent, KeyboardStats};
 use host_server::host_input::injector::REMOTE_WARD_KEYBOARD_TAG;
+use parking_lot::Mutex;
 use std::{
     cell::RefCell,
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
     thread::{self, JoinHandle},
+    time::Instant,
 };
 use tokio::sync::mpsc::UnboundedSender;
 use windows::Win32::{
@@ -17,71 +19,134 @@ use windows::Win32::{
 };
 use winit::keyboard::KeyCode;
 
-#[derive(Default, Debug)]
+/// Shared only by the two network tasks and HUD of one streaming session.
+#[derive(Default)]
+pub(super) struct Transport {
+    sent: AtomicU64,
+    failed: AtomicU64,
+    host: Mutex<Option<(Instant, KeyboardStats)>>,
+}
+
+impl Transport {
+    pub(super) fn sent(&self, success: bool) {
+        let counter = if success { &self.sent } else { &self.failed };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn update_host(&self, stats: KeyboardStats) {
+        let mut last = self.host.lock();
+        // UDP can deliver an older summary after a more recent one.
+        if stats
+            .injected
+            .checked_add(stats.failed)
+            .and_then(|n| n.checked_add(stats.rejected))
+            == Some(stats.received)
+            && last.is_none_or(|(_, previous)| stats.received >= previous.received)
+        {
+            *last = Some((Instant::now(), stats));
+        }
+    }
+}
+
+#[derive(Default, Debug, Clone, Copy)]
 pub(crate) struct Report {
-    pub win: u32,
-    pub alt_tab: u32,
-    pub missed: u32,
-    pub received: u32,
-    pub focus_rejected: u32,
-    pub filtered: u32,
-    pub failed_send: u32,
-    pub error: Option<String>,
+    pub win: u64,
+    pub win_d: u64,
+    pub alt_tab: u64,
+    pub fallback: u64,
+    pub missed: u64,
+    pub received: u64,
+    pub focus_rejected: u64,
+    pub filtered: u64,
+    pub invalid: u64,
+    pub suppressed: u64,
+    pub failed_send: u64,
+    pub busy: u64,
     pub installed: bool,
+    pub focused: bool,
+    pub active: bool,
+    pub sent: u64,
+    pub send_errors: u64,
+    pub host: Option<(Instant, KeyboardStats)>,
 }
 
 struct Route {
     report: Report,
-    running: Arc<AtomicBool>,
-    window: HWND,
-    tx: UnboundedSender<InputEvent>,
-    open_hud: Arc<AtomicBool>,
+    tx: Option<UnboundedSender<InputEvent>>,
     down: [[bool; 256]; 2],
 }
 
-impl Route {
-    fn handle(&mut self, foreground: HWND, key: &KBDLLHOOKSTRUCT, is_down: bool) -> bool {
-        if !self.running.load(Ordering::Acquire) || self.open_hud.load(Ordering::Acquire) {
-            return false;
+impl Default for Route {
+    fn default() -> Self {
+        Self {
+            report: Report::default(),
+            tx: None,
+            down: [[false; 256]; 2],
         }
-        let scan = match key.scanCode {
-            0 | 0xe0 | 0xe1 | 256.. => return false,
-            code => code as u16,
-        };
-        let extended = key.flags.contains(LLKHF_EXTENDED);
-        let modifier = is_down && (scan == 0x38 || extended && matches!(scan, 0x5b | 0x5c));
-        self.report.received += u32::from(modifier);
-        if foreground != self.window {
-            self.report.focus_rejected += u32::from(modifier);
+    }
+}
+
+impl Route {
+    fn hook(
+        &mut self,
+        focused: bool,
+        key: &KBDLLHOOKSTRUCT,
+        is_down: bool,
+        hud: &AtomicBool,
+    ) -> bool {
+        self.report.received += 1;
+        if !focused {
+            self.report.focus_rejected += 1;
             return false;
         }
         if key.flags.contains(LLKHF_INJECTED)
             || key.flags.contains(LLKHF_LOWER_IL_INJECTED)
             || key.dwExtraInfo == REMOTE_WARD_KEYBOARD_TAG
         {
-            self.report.filtered += u32::from(modifier);
+            self.report.filtered += 1;
             return false;
         }
+        let scan = match key.scanCode {
+            0 | 0xe0 | 0xe1 | 256.. => {
+                self.report.invalid += 1;
+                return false;
+            }
+            code => code as u16,
+        };
+        let extended = key.flags.contains(LLKHF_EXTENDED);
+        let handled = self.forward(scan, extended, is_down, hud);
+        if handled {
+            self.report.suppressed += 1;
+        }
+        handled
+    }
 
-        let held = self.down[extended as usize][scan as usize];
-        // Let Windows see releases for keys pressed before focus/capture.
+    // Both paths share a single pressed set, so a release arriving through the
+    // other path still balances a press. Only the hook can suppress Windows.
+    fn forward(&mut self, scan: u16, extended: bool, is_down: bool, hud: &AtomicBool) -> bool {
+        let Some(&held) = self.down[extended as usize].get(scan as usize) else {
+            return false;
+        };
         if !is_down && !held {
             return false;
         }
         let ctrl = self.down[0][0x1d] || self.down[1][0x1d];
         let shift = self.down[0][0x2a] || self.down[0][0x36];
         let alt = self.down[0][0x38] || self.down[1][0x38];
+        let win = self.down[1][0x5b] || self.down[1][0x5c];
         match (scan, extended) {
             (0x42, false) => return false, // F8 stays with winit.
             (0x53, true) if ctrl && alt && !held => return false,
             (0x18, false) if ctrl && shift && !held => {
-                self.open_hud.store(true, Ordering::Release);
+                hud.store(true, Ordering::Release);
                 return true;
             }
             _ => {}
         }
-        if self
-            .tx
+        let Some(tx) = &self.tx else {
+            return false;
+        };
+        if tx
             .send(InputEvent::keyboard(scan, is_down, extended))
             .is_err()
         {
@@ -91,6 +156,7 @@ impl Route {
         if is_down && !held {
             match (scan, extended) {
                 (0x5b | 0x5c, true) => self.report.win += 1,
+                (0x20, false) if win => self.report.win_d += 1,
                 (0x0f, false) if alt => self.report.alt_tab += 1,
                 _ => {}
             }
@@ -100,11 +166,13 @@ impl Route {
     }
 
     fn release(&mut self) {
+        let Some(tx) = self.tx.take() else {
+            return;
+        };
         for (extended, keys) in self.down.iter_mut().enumerate() {
             for (scan, held) in keys.iter_mut().enumerate() {
                 if std::mem::take(held)
-                    && self
-                        .tx
+                    && tx
                         .send(InputEvent::keyboard(scan as u16, false, extended != 0))
                         .is_err()
                 {
@@ -115,38 +183,136 @@ impl Route {
     }
 }
 
-/// Explicit HUD commands use the same session queue, without injecting laptop input.
-pub(super) fn hud_shortcut(tx: &UnboundedSender<InputEvent>, switch: bool) -> bool {
+/// The worker lives for the window lifetime. The sender and pressed keys
+/// belong only to the focused stream. No callback waits for the UI thread.
+#[derive(Default)]
+pub(super) struct Capture {
+    enabled: AtomicBool,
+    installed: AtomicBool,
+    open_hud: AtomicBool,
+    busy: AtomicU64,
+    route: Mutex<Route>,
+}
+
+impl Capture {
+    pub(super) fn reset(&self) {
+        self.pause();
+        self.busy.store(0, Ordering::Relaxed);
+        self.route.lock().report = Report::default();
+    }
+
+    pub(super) fn resume(&self, tx: &UnboundedSender<InputEvent>) {
+        if !self.enabled.load(Ordering::Acquire) {
+            self.route.lock().tx = Some(tx.clone());
+            self.enabled.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn pause(&self) {
+        if self.enabled.swap(false, Ordering::AcqRel) {
+            // Complete any in-flight send before enqueueing all releases.
+            self.route.lock().release();
+        }
+        self.open_hud.store(false, Ordering::Release);
+    }
+
+    pub(super) fn hud_requested(&self) -> bool {
+        self.open_hud.load(Ordering::Acquire)
+    }
+
+    fn active(&self) -> bool {
+        self.enabled.load(Ordering::Acquire) && !self.hud_requested()
+    }
+
+    pub(super) fn window_key(&self, code: KeyCode, down: bool, repeat: bool) {
+        if !self.active() {
+            return;
+        }
+        let Some((scan, extended)) = keycode_to_scancode(code) else {
+            return;
+        };
+        let mut route = self.route.lock();
+        if down
+            && !repeat
+            && matches!(
+                code,
+                KeyCode::SuperLeft | KeyCode::SuperRight | KeyCode::AltLeft | KeyCode::AltRight
+            )
+        {
+            route.report.missed += 1;
+        }
+        // Win delivered to winit already belongs to the local shell.
+        if down && matches!(code, KeyCode::SuperLeft | KeyCode::SuperRight) {
+            return;
+        }
+        if repeat
+            && !route.down[extended as usize]
+                .get(scan as usize)
+                .copied()
+                .unwrap_or(false)
+        {
+            return;
+        }
+        if route.forward(scan, extended, down, &self.open_hud) {
+            route.report.fallback += 1;
+        }
+    }
+
+    pub(super) fn snapshot(&self, focused: bool, transport: &Transport) -> Report {
+        Report {
+            installed: self.installed.load(Ordering::Acquire),
+            focused,
+            active: self.active(),
+            busy: self.busy.load(Ordering::Relaxed),
+            sent: transport.sent.load(Ordering::Relaxed),
+            send_errors: transport.failed.load(Ordering::Relaxed),
+            host: *transport.host.lock(),
+            ..self.route.lock().report
+        }
+    }
+}
+
+/// The local test and the HUD exercise the same physical sequence.
+fn shortcut_events(switch: bool) -> impl Iterator<Item = InputEvent> {
     use KeyCode::{AltLeft, SuperLeft, Tab};
-    let chord: &[KeyCode] = if switch {
+    let chord: &'static [KeyCode] = if switch {
         &[AltLeft, Tab]
     } else {
         &[SuperLeft]
     };
-    for (key, is_down) in chord
+    chord
         .iter()
         .map(|k| (k, true))
         .chain(chord.iter().rev().map(|k| (k, false)))
-    {
-        let Some((scan_code, is_extended)) = keycode_to_scancode(*key) else {
-            return false;
-        };
-        if tx
-            .send(InputEvent::Keyboard {
-                scan_code,
-                is_extended,
-                is_down,
-            })
-            .is_err()
-        {
-            return false;
+        .filter_map(|(key, down)| {
+            keycode_to_scancode(*key)
+                .map(|(scan, extended)| InputEvent::keyboard(scan, down, extended))
+        })
+}
+
+pub(super) fn hud_shortcut(tx: &UnboundedSender<InputEvent>, switch: bool) -> bool {
+    shortcut_events(switch).all(|event| tx.send(event).is_ok())
+}
+
+pub(super) fn local_switch_test(
+    injector: &host_server::host_input::WindowsInputInjector,
+) -> Result<(), host_server::host_input::InputError> {
+    // Always attempt both releases, even after a partial failure.
+    let mut result = Ok(());
+    for ev in shortcut_events(true) {
+        if result.is_err() && matches!(ev, InputEvent::Keyboard { is_down: true, .. }) {
+            continue;
+        }
+        let sent = injector.inject(&ev);
+        if result.is_ok() {
+            result = sent;
         }
     }
-    true
+    result
 }
 
 thread_local! {
-    static ROUTE: RefCell<Option<Route>> = const { RefCell::new(None) };
+    static ROUTE: RefCell<Option<(HWND, Arc<Capture>)>> = const { RefCell::new(None) };
 }
 
 /// winit can receive events passed through by the low-level hook, including
@@ -189,8 +355,6 @@ unsafe fn dispatch(
     next: impl FnOnce() -> LRESULT,
 ) -> LRESULT {
     if code == HC_ACTION as i32 && l.0 != 0 {
-        // SAFETY: the caller keeps the hook structure alive for this dispatch.
-        let key = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
         let is_down = match w.0 as u32 {
             WM_KEYDOWN | WM_SYSKEYDOWN => true,
             WM_KEYUP | WM_SYSKEYUP => false,
@@ -198,13 +362,27 @@ unsafe fn dispatch(
         };
         if ROUTE
             .try_with(|slot| {
-                let Ok(mut slot) = slot.try_borrow_mut() else {
+                let Ok(slot) = slot.try_borrow() else {
                     return false;
                 };
-                let Some(route) = slot.as_mut() else {
+                let Some((window, capture)) = slot.as_ref() else {
                     return false;
                 };
-                route.handle(foreground(), key, is_down)
+                // Do not inspect keys while the launcher, another app or the HUD owns input.
+                if !capture.active() {
+                    return false;
+                }
+                let focused = foreground() == *window;
+                let Some(mut route) = capture.route.try_lock() else {
+                    capture.busy.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                };
+                if !capture.active() {
+                    return false;
+                }
+                // SAFETY: HC_ACTION provides a live KBDLLHOOKSTRUCT until this call returns.
+                let key = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
+                route.hook(focused, key, is_down, &capture.open_hud)
             })
             .unwrap_or(false)
         {
@@ -216,66 +394,40 @@ unsafe fn dispatch(
 
 pub(super) struct ShortcutHook {
     running: Arc<AtomicBool>,
-    open_hud: Arc<AtomicBool>,
     thread_id: Arc<AtomicU32>,
-    worker: Option<JoinHandle<Report>>,
+    worker: Option<JoinHandle<windows::core::Result<()>>>,
 }
 
 impl ShortcutHook {
-    pub(super) fn install(window: HWND, tx: UnboundedSender<InputEvent>) -> std::io::Result<Self> {
+    pub(super) fn install(window: HWND, capture: Arc<Capture>) -> std::io::Result<Self> {
         // Only compare the value with the foreground HWND. Never access the window across threads.
         let address = window.0 as usize;
         let running = Arc::new(AtomicBool::new(true));
         let thread_id = Arc::new(AtomicU32::new(0));
-        let open_hud = Arc::new(AtomicBool::new(false));
-        let request = open_hud.clone();
         let active = running.clone();
         let id = thread_id.clone();
         let worker = thread::Builder::new()
             .name("rw-shortcuts".into())
             .spawn(move || {
-                let route = Route {
-                    report: Report::default(),
-                    running: active.clone(),
-                    window: HWND(address as *mut _),
-                    tx,
-                    open_hud: request,
-                    down: [[false; 256]; 2],
-                };
-                ROUTE.set(Some(route));
-                let result = pump(&active, &id);
-                let mut report = ROUTE
-                    .take()
-                    .map(|mut route| {
-                        route.release();
-                        route.report
-                    })
-                    .unwrap_or_default();
-                if let Err(e) = result {
-                    report.error = Some(e.to_string());
-                }
-                report
+                ROUTE.set(Some((HWND(address as *mut _), capture.clone())));
+                let result = pump(&active, &id, &capture);
+                capture.installed.store(false, Ordering::Release);
+                ROUTE.take();
+                result
             })?;
         Ok(Self {
             running,
-            open_hud,
             thread_id,
             worker: Some(worker),
         })
-    }
-
-    pub(super) fn hud_requested(&self) -> bool {
-        self.open_hud.load(Ordering::Acquire)
     }
 
     pub(super) fn finished(&self) -> bool {
         self.worker.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    pub(super) fn stop(&mut self) -> Report {
-        let Some(worker) = self.worker.take() else {
-            return Report::default();
-        };
+    pub(super) fn stop(&mut self) -> Option<String> {
+        let worker = self.worker.take()?;
         self.running.store(false, Ordering::SeqCst);
         let id = self.thread_id.load(Ordering::SeqCst);
         if id != 0 && !worker.is_finished() {
@@ -284,16 +436,19 @@ impl ShortcutHook {
                 tracing::warn!("Shortcut wake failed: {e}");
             }
         }
-        worker.join().unwrap_or_else(|_| Report {
-            error: Some("Сбой потока ввода".into()),
-            ..Report::default()
-        })
+        match worker.join() {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error.to_string()),
+            Err(_) => Some("Сбой потока ввода".into()),
+        }
     }
 }
 
 impl Drop for ShortcutHook {
     fn drop(&mut self) {
-        self.stop();
+        if let Some(error) = self.stop() {
+            tracing::warn!("Keyboard worker: {error}");
+        }
     }
 }
 
@@ -303,11 +458,6 @@ impl Drop for Installed {
         // SAFETY: this worker alone owns the handle and unhooks before its message queue exits.
         if let Err(e) = unsafe { UnhookWindowsHookEx(self.0) } {
             tracing::error!("UnhookWindowsHookEx: {e}");
-            ROUTE.with_borrow_mut(|r| {
-                if let Some(r) = r {
-                    r.report.error = Some(e.to_string())
-                }
-            });
         }
     }
 }
@@ -323,7 +473,7 @@ impl Drop for WakeTimer {
     }
 }
 
-fn pump(active: &AtomicBool, id: &AtomicU32) -> windows::core::Result<()> {
+fn pump(active: &AtomicBool, id: &AtomicU32, capture: &Capture) -> windows::core::Result<()> {
     let mut msg = MSG::default();
     // SAFETY: initialize this thread's message queue before publishing its ID. msg is writable.
     unsafe {
@@ -346,11 +496,7 @@ fn pump(active: &AtomicBool, id: &AtomicU32) -> windows::core::Result<()> {
     // SAFETY: the thread owns ROUTE and pumps messages until the RAII guard unhooks.
     let _guard =
         Installed(unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(callback), module, 0) }?);
-    ROUTE.with_borrow_mut(|r| {
-        if let Some(r) = r {
-            r.report.installed = true
-        }
-    });
+    capture.installed.store(true, Ordering::Release);
     while active.load(Ordering::SeqCst) {
         // SAFETY: msg is writable. This thread owns no windows. GetMessage dispatches
         // sent hook notifications while blocked; stop posts WM_NULL to wake it.
@@ -372,17 +518,15 @@ fn pump(active: &AtomicBool, id: &AtomicU32) -> windows::core::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn test_route() -> (Route, tokio::sync::mpsc::UnboundedReceiver<InputEvent>) {
+    fn setup() -> (
+        Arc<Capture>,
+        tokio::sync::mpsc::UnboundedReceiver<InputEvent>,
+    ) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let route = Route {
-            report: Report::default(),
-            running: Arc::new(AtomicBool::new(true)),
-            window: HWND::default(),
-            tx,
-            open_hud: Arc::new(AtomicBool::new(false)),
-            down: [[false; 256]; 2],
-        };
-        (route, rx)
+        let capture = Arc::new(Capture::default());
+        capture.resume(&tx);
+        ROUTE.set(Some((HWND::default(), capture.clone())));
+        (capture, rx)
     }
 
     fn key(scan: u32, flags: KBDLLHOOKSTRUCT_FLAGS) -> KBDLLHOOKSTRUCT {
@@ -407,10 +551,54 @@ mod tests {
     }
 
     #[test]
+    fn win32_worker_installs_and_exits_with_capture_disabled() {
+        let capture = Arc::new(Capture::default());
+        let mut worker = ShortcutHook::install(HWND::default(), capture.clone()).unwrap();
+        let start = Instant::now();
+        while !capture.installed.load(Ordering::Acquire)
+            && !worker.finished()
+            && start.elapsed() < std::time::Duration::from_secs(3)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let installed = capture.installed.load(Ordering::Acquire);
+        assert!(!capture.active());
+        assert_eq!(worker.stop(), None);
+        assert!(installed);
+        assert!(!capture.installed.load(Ordering::Acquire));
+        assert_eq!(capture.route.lock().report.received, 0);
+    }
+
+    #[test]
+    fn fallback_input_does_not_disable_later_system_shortcuts() {
+        let (capture, mut rx) = setup();
+        capture.window_key(KeyCode::KeyA, true, false);
+        capture.window_key(KeyCode::KeyA, false, false);
+        for down in [true, false] {
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                InputEvent::keyboard(0x1e, down, false)
+            );
+        }
+        assert_eq!(invoke(WM_KEYDOWN, key(0x5b, LLKHF_EXTENDED)), LRESULT(1));
+        assert_eq!(
+            invoke(WM_KEYDOWN, key(0x20, KBDLLHOOKSTRUCT_FLAGS(0))),
+            LRESULT(1)
+        );
+        capture.pause();
+        for (scan, down) in [(0x5b, true), (0x20, true), (0x20, false), (0x5b, false)] {
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                InputEvent::keyboard(scan, down, scan == 0x5b)
+            );
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn callback_suppresses_shortcuts_only_while_route_exists() {
-        let (route, mut rx) = test_route();
         assert_eq!(invoke(WM_KEYDOWN, key(0x5b, LLKHF_EXTENDED)), LRESULT(0));
-        ROUTE.set(Some(route));
+        let (_capture, mut rx) = setup();
         let plain = KBDLLHOOKSTRUCT_FLAGS(0);
         for (msg, scan, flags, down) in [
             (WM_KEYDOWN, 0x5b, LLKHF_EXTENDED, true),
@@ -430,29 +618,40 @@ mod tests {
         }
         assert_eq!(invoke(WM_NULL, key(0x20, plain)), LRESULT(0));
         assert!(rx.try_recv().is_err());
-        let report = ROUTE.take().unwrap().report;
+        let report = ROUTE.take().unwrap().1.route.lock().report;
+        assert_eq!(
+            (report.win_d, report.suppressed, report.received),
+            (1, 8, 8)
+        );
         assert_eq!((report.win, report.alt_tab), (1, 1));
     }
 
     #[test]
     fn injected_unfocused_and_inactive_events_pass_through() {
-        let (mut route, mut rx) = test_route();
-        let win = route.window;
+        let (capture, mut rx) = setup();
         let mut event = key(0x5b, LLKHF_EXTENDED);
-        assert!(!route.handle(HWND(std::ptr::dangling_mut()), &event, true));
+        ROUTE.set(Some((HWND(std::ptr::dangling_mut()), capture.clone())));
+        assert_eq!(invoke(WM_KEYDOWN, event), LRESULT(0));
+        ROUTE.set(Some((HWND::default(), capture.clone())));
         for flag in [LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED] {
-            assert!(!route.handle(win, &key(0x5b, flag), true));
+            assert_eq!(invoke(WM_KEYDOWN, key(0x5b, flag)), LRESULT(0));
         }
         event.dwExtraInfo = REMOTE_WARD_KEYBOARD_TAG;
-        assert!(!route.handle(win, &event, true));
-        route.running.store(false, Ordering::Release);
-        assert!(!route.handle(win, &key(0x38, LLKHF_ALTDOWN), true));
+        assert_eq!(invoke(WM_KEYDOWN, event), LRESULT(0));
+        assert_eq!(invoke(WM_KEYDOWN, key(0, LLKHF_EXTENDED)), LRESULT(0));
+        capture.pause();
+        assert_eq!(invoke(WM_KEYDOWN, key(0x5b, LLKHF_EXTENDED)), LRESULT(0));
+        let r = capture.snapshot(false, &Transport::default());
+        assert_eq!(
+            (r.received, r.focus_rejected, r.filtered, r.invalid),
+            (5, 1, 3, 1)
+        );
         assert!(rx.try_recv().is_err());
     }
 
     #[test]
     fn release_clears_both_sides_and_repeats_once() {
-        let (mut route, mut rx) = test_route();
+        let (capture, mut rx) = setup();
         for extended in [false, true] {
             let flags = if extended {
                 LLKHF_EXTENDED
@@ -460,15 +659,15 @@ mod tests {
                 KBDLLHOOKSTRUCT_FLAGS(0)
             };
             for _ in 0..2 {
-                assert!(route.handle(route.window, &key(0x38, flags), true));
+                assert_eq!(invoke(WM_SYSKEYDOWN, key(0x38, flags)), LRESULT(1));
                 assert_eq!(
                     rx.try_recv().unwrap(),
                     InputEvent::keyboard(0x38, true, extended)
                 );
             }
         }
-        route.release();
-        route.release();
+        capture.pause();
+        capture.pause();
         for extended in [false, true] {
             assert_eq!(
                 rx.try_recv().unwrap(),
@@ -476,25 +675,35 @@ mod tests {
             );
         }
         assert!(rx.try_recv().is_err());
+        let (tx, mut second) = tokio::sync::mpsc::unbounded_channel();
+        capture.reset();
+        capture.resume(&tx);
+        assert_eq!(invoke(WM_KEYUP, key(0x38, LLKHF_UP)), LRESULT(0));
+        assert_eq!(invoke(WM_KEYDOWN, key(0x5b, LLKHF_EXTENDED)), LRESULT(1));
+        assert_eq!(
+            second.try_recv().unwrap(),
+            InputEvent::keyboard(0x5b, true, true)
+        );
+        assert_eq!(capture.route.lock().report.received, 2);
     }
 
     #[test]
     fn hud_and_monitor_controls_stay_local() {
-        let (mut route, mut rx) = test_route();
+        let (capture, mut rx) = setup();
         let plain = KBDLLHOOKSTRUCT_FLAGS(0);
-        assert!(!route.handle(route.window, &key(0x42, plain), true));
+        assert_eq!(invoke(WM_KEYDOWN, key(0x42, plain)), LRESULT(0));
         for scan in [0x1d, 0x36] {
-            assert!(route.handle(route.window, &key(scan, plain), true));
+            assert_eq!(invoke(WM_KEYDOWN, key(scan, plain)), LRESULT(1));
             assert_eq!(
                 rx.try_recv().unwrap(),
                 InputEvent::keyboard(scan as u16, true, false)
             );
         }
-        assert!(route.handle(route.window, &key(0x18, plain), true));
-        assert!(route.open_hud.load(Ordering::Acquire));
-        assert!(!route.handle(route.window, &key(0x20, plain), true));
+        assert_eq!(invoke(WM_KEYDOWN, key(0x18, plain)), LRESULT(1));
+        assert!(capture.hud_requested());
+        assert_eq!(invoke(WM_KEYDOWN, key(0x20, plain)), LRESULT(0));
         assert!(rx.try_recv().is_err());
-        route.release();
+        capture.pause();
         for scan in [0x1d, 0x36] {
             assert_eq!(
                 rx.try_recv().unwrap(),
@@ -504,27 +713,76 @@ mod tests {
     }
 
     #[test]
+    fn mixed_paths_share_one_pressed_set_without_disabling_hook() {
+        let (capture, mut rx) = setup();
+        capture.window_key(KeyCode::AltLeft, true, false);
+        assert_eq!(invoke(WM_SYSKEYDOWN, key(0xf, LLKHF_ALTDOWN)), LRESULT(1));
+        capture.window_key(KeyCode::Tab, false, false);
+        assert_eq!(invoke(WM_SYSKEYUP, key(0x38, LLKHF_UP)), LRESULT(1));
+        capture.pause();
+        for (code, down) in [(0x38, true), (0xf, true), (0xf, false), (0x38, false)] {
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                InputEvent::keyboard(code, down, false)
+            );
+        }
+        assert!(rx.try_recv().is_err());
+        let r = capture.route.lock().report;
+        assert_eq!(
+            (r.missed, r.fallback, r.alt_tab, r.suppressed),
+            (1, 2, 1, 2)
+        );
+    }
+
+    #[test]
+    fn busy_and_closed_routes_do_not_swallow_keys() {
+        let (capture, rx) = setup();
+        let guard = capture.route.lock();
+        assert_eq!(invoke(WM_KEYDOWN, key(0x5b, LLKHF_EXTENDED)), LRESULT(0));
+        drop(guard);
+        drop(rx);
+        assert_eq!(invoke(WM_KEYDOWN, key(0x5b, LLKHF_EXTENDED)), LRESULT(0));
+        let r = capture.snapshot(true, &Transport::default());
+        assert_eq!((r.busy, r.failed_send, r.win), (1, 1, 0));
+    }
+
+    #[test]
     fn ctrl_alt_delete_does_not_forward_delete() {
-        let (mut route, mut rx) = test_route();
+        let (_capture, mut rx) = setup();
         for scan in [0x1d, 0x38] {
-            assert!(route.handle(route.window, &key(scan, LLKHF_EXTENDED), true));
+            assert_eq!(invoke(WM_KEYDOWN, key(scan, LLKHF_EXTENDED)), LRESULT(1));
             assert_eq!(
                 rx.try_recv().unwrap(),
                 InputEvent::keyboard(scan as u16, true, true)
             );
         }
-        for down in [true, false] {
-            assert!(!route.handle(route.window, &key(0x53, LLKHF_EXTENDED), down));
+        for msg in [WM_KEYDOWN, WM_KEYUP] {
+            assert_eq!(invoke(msg, key(0x53, LLKHF_EXTENDED)), LRESULT(0));
         }
         assert!(rx.try_recv().is_err());
     }
 
     #[test]
-    fn closed_stream_does_not_consume_keys() {
-        let (mut route, rx) = test_route();
-        drop(rx);
-        assert!(!route.handle(route.window, &key(0x5b, LLKHF_EXTENDED), true));
-        assert!(!route.down[1][0x5b]);
+    fn session_stats_distinguish_missing_and_reordered_reports() {
+        let t = Transport::default();
+        let capture = Capture::default();
+        assert!(capture.snapshot(true, &t).host.is_none());
+        t.sent(true);
+        t.sent(false);
+        let stats = KeyboardStats {
+            received: 1,
+            injected: 1,
+            ..Default::default()
+        };
+        t.update_host(stats);
+        t.update_host(KeyboardStats::default());
+        t.update_host(KeyboardStats {
+            received: 2,
+            ..Default::default()
+        });
+        let r = capture.snapshot(true, &t);
+        assert_eq!((r.sent, r.send_errors), (1, 1));
+        assert_eq!(r.host.unwrap().1, stats);
     }
 
     #[test]

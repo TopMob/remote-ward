@@ -309,7 +309,6 @@ impl RemoteWardClientApp {
             self.shortcut_report.focus_rejected += report.focus_rejected;
             self.shortcut_report.filtered += report.filtered;
             self.shortcut_report.failed_send += report.failed_send;
-            self.shortcut_report.remapped += report.remapped;
             self.shortcut_report.win += report.win;
             self.shortcut_report.alt_tab += report.alt_tab;
             self.shortcut_report.installed = report.installed;
@@ -330,7 +329,10 @@ impl RemoteWardClientApp {
     fn sync_stream_input(&mut self) {
         if self.launcher_ui.show_overlay
             || !self.window.as_ref().is_some_and(Window::has_focus)
-            || self.session.is_none()
+            || self
+                .session
+                .as_ref()
+                .is_none_or(|s| !s.is_running.load(Ordering::Acquire))
         {
             self.set_mouse_capture(false);
             self.stop_shortcuts();
@@ -346,6 +348,7 @@ impl RemoteWardClientApp {
             self.stop_shortcuts();
         }
         if self.shortcuts.is_none()
+            && self.held_keys.is_empty()
             && self
                 .shortcut_retry
                 .is_none_or(|deadline| Instant::now() >= deadline)
@@ -391,7 +394,7 @@ impl RemoteWardClientApp {
                 let _ = session.input_tx.send(InputEvent::Keyboard {
                     scan_code,
                     is_extended,
-                    state: ButtonState::Released,
+                    is_down: false,
                 });
             }
             for button in [
@@ -769,6 +772,7 @@ impl ApplicationHandler for RemoteWardClientApp {
         // #25: Перехватываем Ctrl+Shift+O, Esc (при открытом оверлее) и потерю фокуса ДО egui_winit_state,
         // чтобы виджеты egui не могли поглотить системные хоткеи HUD или оставить залипшие клавиши.
         match &event {
+            WindowEvent::Focused(true) => self.sync_stream_input(),
             WindowEvent::Focused(false) => {
                 self.ctrl_down = false;
                 self.shift_down = false;
@@ -778,6 +782,11 @@ impl ApplicationHandler for RemoteWardClientApp {
                 event: key_event, ..
             } => {
                 if let PhysicalKey::Code(key_code) = key_event.physical_key {
+                    // The hook owns physical input. Injected events passed through to
+                    // Windows can reach winit too, including our own loopback input.
+                    if self.shortcuts.is_some() && key_code != KeyCode::F8 {
+                        return;
+                    }
                     let is_pressed = key_event.state == ElementState::Pressed;
                     if key_code == KeyCode::ControlLeft || key_code == KeyCode::ControlRight {
                         self.ctrl_down = is_pressed;
@@ -868,13 +877,6 @@ impl ApplicationHandler for RemoteWardClientApp {
                             // A Win key delivered to winit is already local. Forwarding it
                             // again opens Start on both machines. Only the hook owns Win.
                             if matches!(key_code, KeyCode::SuperLeft | KeyCode::SuperRight) {
-                                if !is_pressed
-                                    && self.held_keys.is_empty()
-                                    && self.shortcuts.is_some()
-                                {
-                                    self.stop_shortcuts();
-                                    self.sync_stream_input();
-                                }
                                 return;
                             }
                             // F8: Переключение активного монитора хоста
@@ -900,38 +902,20 @@ impl ApplicationHandler for RemoteWardClientApp {
 
                             // Трансляция клавиши на хост через аппаратный Scan Code
                             if let Some((scan_code, is_extended)) = keycode_to_scancode(key_code) {
-                                let state = match key_event.state {
-                                    ElementState::Pressed => {
-                                        if key_event.repeat
-                                            && !self.held_keys.contains(&(scan_code, is_extended))
-                                        {
-                                            return;
-                                        }
-                                        self.held_keys.insert((scan_code, is_extended));
-                                        ButtonState::Pressed
+                                let key = (scan_code, is_extended);
+                                if is_pressed {
+                                    if key_event.repeat && !self.held_keys.contains(&key) {
+                                        return;
                                     }
-                                    ElementState::Released => {
-                                        if !self.held_keys.remove(&(scan_code, is_extended)) {
-                                            return;
-                                        }
-                                        ButtonState::Released
-                                    }
-                                };
-                                let _ = session.input_tx.send(InputEvent::Keyboard {
-                                    scan_code,
-                                    is_extended,
-                                    state,
-                                });
-                                // A removed hook can leave its worker alive. Reinstall only after
-                                // the window has forwarded the matching release, never mid-chord.
-                                if system_modifier
-                                    && !is_pressed
-                                    && self.held_keys.is_empty()
-                                    && self.shortcuts.is_some()
-                                {
-                                    self.stop_shortcuts();
-                                    self.sync_stream_input();
+                                    self.held_keys.insert(key);
+                                } else if !self.held_keys.remove(&key) {
+                                    return;
                                 }
+                                let _ = session.input_tx.send(InputEvent::keyboard(
+                                    scan_code,
+                                    is_pressed,
+                                    is_extended,
+                                ));
                             }
                         }
                     }
@@ -1019,6 +1003,13 @@ impl ApplicationHandler for RemoteWardClientApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self
+            .shortcuts
+            .as_ref()
+            .is_some_and(shortcuts::ShortcutHook::hud_requested)
+        {
+            self.toggle_hud_overlay();
+        }
         self.sync_stream_input();
         event_loop.set_control_flow(ControlFlow::WaitUntil(
             Instant::now() + Duration::from_millis(1),
@@ -1726,13 +1717,23 @@ async fn spawn_streaming_pipeline(
     tokio::spawn(async move {
         let mut input_buf = [0u8; 96];
         let mut input_seq = 0u32;
-        while is_running_input.load(Ordering::Acquire) {
-            let event = tokio::select! {
-                _ = cancel_input.notified() => break,
-                opt = input_rx.recv() => match opt {
-                    Some(ev) => ev,
-                    None => break,
-                },
+        loop {
+            let event = if !is_running_input.load(Ordering::Acquire) {
+                // Releases were queued before cancellation. Drain them without
+                // replaying pending key presses after the session ends.
+                match input_rx.try_recv() {
+                    Ok(ev @ InputEvent::Keyboard { is_down: false, .. }) => ev,
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            } else {
+                tokio::select! {
+                    _ = cancel_input.notified() => continue,
+                    opt = input_rx.recv() => match opt {
+                        Some(ev) => ev,
+                        None => break,
+                    },
+                }
             };
             input_seq = input_seq.wrapping_add(1);
             let pkt = InputPacket::new(session_id, input_seq, event);

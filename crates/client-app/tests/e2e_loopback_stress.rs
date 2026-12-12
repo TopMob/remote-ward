@@ -108,10 +108,7 @@ async fn spawn_test_host(
                                     .fetch_add(1, Ordering::Relaxed);
                                 match state_ctrl.input_injector.inject(&input_pkt.event) {
                                     Ok(()) => match &input_pkt.event {
-                                        InputEvent::Keyboard {
-                                            state: ButtonState::Pressed,
-                                            ..
-                                        } => {
+                                        InputEvent::Keyboard { is_down: true, .. } => {
                                             state_ctrl
                                                 .accepted_key_presses
                                                 .fetch_add(1, Ordering::Relaxed);
@@ -685,7 +682,7 @@ async fn test_dual_instance_input_injection_and_watchdog_timeout() {
         let event = InputEvent::Keyboard {
             scan_code: sc,
             is_extended: false,
-            state: ButtonState::Pressed,
+            is_down: true,
         };
         let pkt = InputPacket::new(1, 2000 + sc as u32, event);
         client_ctrl
@@ -793,7 +790,7 @@ async fn test_dual_instance_input_injection_and_watchdog_timeout() {
             InputEvent::Keyboard {
                 scan_code: sc,
                 is_extended: false,
-                state: ButtonState::Pressed,
+                is_down: true,
             },
         );
         client_ctrl

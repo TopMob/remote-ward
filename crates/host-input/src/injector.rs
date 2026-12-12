@@ -308,11 +308,11 @@ impl WindowsInputInjector {
             InputEvent::Keyboard {
                 scan_code,
                 is_extended,
-                state,
+                is_down,
             } => {
                 validate_scancode(*scan_code)?;
 
-                if *state == ButtonState::Pressed {
+                if *is_down {
                     let held = self.pressed_keys.lock();
                     if !held.contains(&(*scan_code, *is_extended)) && held.len() >= MAX_PRESSED_KEYS
                     {
@@ -322,25 +322,20 @@ impl WindowsInputInjector {
                     }
                 }
 
-                let is_ctrl_alt_del = if *scan_code == 0x53 && *state == ButtonState::Pressed {
+                if *scan_code == 0x53 && *is_extended && *is_down {
                     let held = self.pressed_keys.lock();
-                    let ctrl_held = held.contains(&(0x1D, false)) || held.contains(&(0x1D, true));
-                    let alt_held = held.contains(&(0x38, false)) || held.contains(&(0x38, true));
-                    ctrl_held && alt_held
-                } else {
-                    false
-                };
-
-                if is_ctrl_alt_del {
-                    tracing::info!("[ИНЖЕКТОР] Обнаружена комбинация Ctrl+Alt+Del -> вызов Secure Attention Sequence (SAS)");
-                    self.send_sas();
+                    let ctrl = held.contains(&(0x1D, false)) || held.contains(&(0x1D, true));
+                    let alt = held.contains(&(0x38, false)) || held.contains(&(0x38, true));
+                    if ctrl && alt {
+                        return Err(InputError::InvalidParameters("Ctrl+Alt+Del".into()));
+                    }
                 }
 
                 let mut flags = KEYEVENTF_SCANCODE;
                 if *is_extended {
                     flags |= KEYEVENTF_EXTENDEDKEY;
                 }
-                if *state == ButtonState::Released {
+                if !*is_down {
                     flags |= KEYEVENTF_KEYUP;
                 }
 
@@ -361,7 +356,7 @@ impl WindowsInputInjector {
                 // Обновляем pressed_keys только после успешного SendInput,
                 // чтобы сбой отпускания не сбрасывал отслеживание зажатой клавиши.
                 let mut held = self.pressed_keys.lock();
-                if *state == ButtonState::Pressed {
+                if *is_down {
                     if held.len() < MAX_PRESSED_KEYS {
                         held.insert((*scan_code, *is_extended));
                     }
@@ -374,8 +369,10 @@ impl WindowsInputInjector {
     }
 
     fn send(&self, inputs: &[INPUT]) -> Result<(), InputError> {
+        // SAFETY: the initialized INPUT slice stays live for this synchronous call.
         let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
         if sent != inputs.len() as u32 {
+            // SAFETY: read the calling thread error immediately after SendInput.
             let err = unsafe { windows::Win32::Foundation::GetLastError() };
             return Err(InputError::SendInputFailed {
                 sent,
@@ -384,38 +381,6 @@ impl WindowsInputInjector {
             });
         }
         Ok(())
-    }
-
-    /// Отправка Secure Attention Sequence (Ctrl+Alt+Del) в Windows через sas.dll
-    pub fn send_sas(&self) -> bool {
-        // SAFETY: Загружаем sas.dll строго из System32 (`LOAD_LIBRARY_SEARCH_SYSTEM32`)
-        // для защиты от DLL planting (CWE-427), с гарантированным вызовом FreeLibrary.
-        unsafe {
-            use windows::core::s;
-            use windows::Win32::Foundation::FreeLibrary;
-            use windows::Win32::System::LibraryLoader::{
-                GetProcAddress, LoadLibraryExA, LOAD_LIBRARY_SEARCH_SYSTEM32,
-            };
-            let h_module = LoadLibraryExA(s!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            if let Ok(module) = h_module {
-                if !module.is_invalid() {
-                    let mut success = false;
-                    let proc = GetProcAddress(module, s!("SendSAS"));
-                    if let Some(proc) = proc {
-                        type SendSasFn = unsafe extern "system" fn(i32);
-                        // SAFETY: Сигнатура `SendSAS(BOOL AsUser)` из системной `sas.dll` принимает i32.
-                        let send_sas_fn: SendSasFn = std::mem::transmute(proc);
-                        send_sas_fn(0); // 0 = FALSE (system SAS)
-                        tracing::info!("Успешно вызван SendSAS (Secure Attention Sequence)");
-                        success = true;
-                    }
-                    let _ = FreeLibrary(module);
-                    return success;
-                }
-            }
-            tracing::debug!("sas.dll SendSAS недоступен, используется стандартный ввод");
-            false
-        }
     }
 
     /// Гарантированный сброс всех зажатых клавиш и кнопок мыши при обрыве соединения или завершении сессии
@@ -562,18 +527,48 @@ mod tests {
     }
 
     #[test]
+    fn physical_keyboard_flags_survive_transport() {
+        let injector = WindowsInputInjector::with_dimensions(1920, 1080);
+        for (scan, extended) in [(0x5b, true), (0x20, false), (0x38, false), (0x0f, false)] {
+            for down in [true, false] {
+                let packet = core_protocol::InputPacket::new(
+                    7,
+                    1,
+                    InputEvent::keyboard(scan, down, extended),
+                );
+                let mut buf = [0; 96];
+                let len = packet.write_to_slice(&mut buf).unwrap();
+                let decoded = core_protocol::InputPacket::from_packet(&buf[..len]).unwrap();
+                injector
+                    .inject_with_sender(&decoded.event, |inputs| {
+                        assert_eq!(inputs[0].r#type, INPUT_KEYBOARD);
+                        // SAFETY: the INPUT_KEYBOARD discriminant selects the initialized ki member.
+                        let ki = unsafe { inputs[0].Anonymous.ki };
+                        assert_eq!(ki.wVk, VIRTUAL_KEY(0));
+                        assert_eq!(ki.wScan, scan);
+                        assert!(ki.dwFlags.contains(KEYEVENTF_SCANCODE));
+                        assert_eq!(ki.dwFlags.contains(KEYEVENTF_EXTENDEDKEY), extended);
+                        assert_eq!(ki.dwFlags.contains(KEYEVENTF_KEYUP), !down);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn test_failed_send_does_not_mutate_pressed_tracking() {
         let injector = WindowsInputInjector::with_dimensions(1920, 1080);
 
         let key_press = InputEvent::Keyboard {
             scan_code: 0x11,
             is_extended: false,
-            state: ButtonState::Pressed,
+            is_down: true,
         };
         let key_release = InputEvent::Keyboard {
             scan_code: 0x11,
             is_extended: false,
-            state: ButtonState::Released,
+            is_down: false,
         };
         let mouse_press = InputEvent::MouseButton {
             button: MouseButton::Left,
@@ -623,7 +618,7 @@ mod tests {
             let ev = InputEvent::Keyboard {
                 scan_code: bad_sc,
                 is_extended: false,
-                state: ButtonState::Pressed,
+                is_down: true,
             };
             assert!(
                 matches!(
@@ -639,7 +634,7 @@ mod tests {
             let ev = InputEvent::Keyboard {
                 scan_code: sc,
                 is_extended: false,
-                state: ButtonState::Pressed,
+                is_down: true,
             };
             assert!(injector.inject_with_sender(&ev, ok_send).is_ok());
         }
@@ -649,7 +644,7 @@ mod tests {
         let overflow_ev = InputEvent::Keyboard {
             scan_code: (MAX_PRESSED_KEYS as u16) + 1,
             is_extended: false,
-            state: ButtonState::Pressed,
+            is_down: true,
         };
         assert!(matches!(
             injector.inject_with_sender(&overflow_ev, ok_send),

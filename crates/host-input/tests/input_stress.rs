@@ -80,7 +80,7 @@ fn test_input_serialization_and_injection_stress() {
         let event = InputEvent::Keyboard {
             scan_code,
             is_extended: is_ext,
-            state,
+            is_down: state == ButtonState::Pressed,
         };
 
         let t0 = Instant::now();
@@ -183,7 +183,7 @@ fn test_stuck_keys_tracking_and_release_all() {
         match injector.inject(&InputEvent::Keyboard {
             scan_code: *sc,
             is_extended: *is_ext,
-            state: ButtonState::Pressed,
+            is_down: true,
         }) {
             Ok(()) => {
                 expected_keys.insert((*sc, *is_ext));
@@ -236,7 +236,7 @@ fn test_stuck_keys_tracking_and_release_all() {
         .inject(&InputEvent::Keyboard {
             scan_code: 0x1E,
             is_extended: false,
-            state: ButtonState::Released,
+            is_down: false,
         })
         .is_ok()
     {
@@ -303,7 +303,7 @@ fn test_scancode_validation_and_cap_regression() {
         let res = injector.inject(&InputEvent::Keyboard {
             scan_code: bad,
             is_extended: false,
-            state: ButtonState::Pressed,
+            is_down: true,
         });
         assert!(res.is_err(), "scancode {bad:#x} must be rejected");
     }
@@ -316,7 +316,7 @@ fn test_scancode_validation_and_cap_regression() {
             .inject(&InputEvent::Keyboard {
                 scan_code: sc,
                 is_extended: false,
-                state: ButtonState::Pressed,
+                is_down: true,
             })
             .is_ok()
         {
@@ -329,7 +329,7 @@ fn test_scancode_validation_and_cap_regression() {
         let overflow = injector.inject(&InputEvent::Keyboard {
             scan_code: 65,
             is_extended: false,
-            state: ButtonState::Pressed,
+            is_down: true,
         });
         assert!(overflow.is_err(), "65th key must be rejected");
         assert_eq!(injector.pressed_keys().len(), 64);

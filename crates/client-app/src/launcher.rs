@@ -1693,9 +1693,6 @@ impl LauncherUI {
                                 "Win/Alt: вызовов {} · нет фокуса {} · фильтр {} · ошибка очереди {}",
                                 report.received, report.focus_rejected, report.filtered, report.failed_send));
                         }
-                        if report.remapped > 0 {
-                            ui.label(format!("Перехвачено программных нажатий: {}",report.remapped));
-                        }
                         if let Some(error) = &report.error {
                             ui.colored_label(Color32::LIGHT_RED, format!("Последняя ошибка перехвата: {error}"));
                         }

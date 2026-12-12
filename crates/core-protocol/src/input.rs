@@ -42,7 +42,8 @@ pub enum InputEvent {
     Keyboard {
         scan_code: u16,
         is_extended: bool,
-        state: ButtonState,
+        #[serde(with = "key_state")]
+        is_down: bool,
     },
 }
 
@@ -104,6 +105,14 @@ impl InputPacket {
 }
 
 impl InputEvent {
+    pub fn keyboard(scan_code: u16, is_down: bool, is_extended: bool) -> Self {
+        Self::Keyboard {
+            scan_code,
+            is_down,
+            is_extended,
+        }
+    }
+
     /// Быстрая бинарная сериализация события ввода
     pub fn to_bytes(&self) -> Result<Vec<u8>, bincode::Error> {
         bincode::serialize(self)
@@ -116,5 +125,39 @@ impl InputEvent {
             .allow_trailing_bytes()
             .with_limit(MAX_INPUT_PACKET_SIZE)
             .deserialize(bytes)
+    }
+}
+
+// Protocol v1 uses a fixed-width ButtonState discriminant, not a one-byte bool.
+mod key_state {
+    use super::ButtonState;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(down: &bool, serializer: S) -> Result<S::Ok, S::Error> {
+        let state = if *down {
+            ButtonState::Pressed
+        } else {
+            ButtonState::Released
+        };
+        state.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        Ok(ButtonState::deserialize(deserializer)? == ButtonState::Pressed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_matches_v1_wire_format() {
+        for (down, state) in [(true, ButtonState::Pressed), (false, ButtonState::Released)] {
+            let legacy = bincode::serialize(&(4u32, 0x5bu16, true, state)).unwrap();
+            let event = InputEvent::keyboard(0x5b, down, true);
+            assert_eq!(event.to_bytes().unwrap(), legacy);
+            assert_eq!(InputEvent::from_bytes(&legacy).unwrap(), event);
+        }
     }
 }

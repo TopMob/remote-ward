@@ -1688,6 +1688,11 @@ impl LauncherUI {
                             ui.separator();
                             ui.label(format!("За сеанс в очередь ПК: Win {}  ·  Alt+Tab {}  ·  Win/Alt через окно {}",report.win,report.alt_tab,report.missed));
                         });
+                        if report.missed > 0 {
+                            ui.colored_label(Color32::LIGHT_RED, format!(
+                                "Win/Alt: вызовов {} · нет фокуса {} · фильтр {} · ошибка очереди {}",
+                                report.received, report.focus_rejected, report.filtered, report.failed_send));
+                        }
                         if report.remapped > 0 {
                             ui.label(format!("Перехвачено программных нажатий: {}",report.remapped));
                         }

@@ -11,7 +11,7 @@ use std::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, WAIT_FAILED, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
@@ -22,6 +22,10 @@ pub(crate) struct Report {
     pub win: u32,
     pub alt_tab: u32,
     pub missed: u32,
+    pub received: u32,
+    pub focus_rejected: u32,
+    pub filtered: u32,
+    pub failed_send: u32,
     pub remapped: u32,
     pub error: Option<String>,
     pub installed: bool,
@@ -47,11 +51,29 @@ const KEYS: [(VIRTUAL_KEY, KeyCode); 5] = [
 
 impl Route {
     fn handle(&mut self, foreground: HWND, key: &KBDLLHOOKSTRUCT) -> bool {
-        if !self.running.load(Ordering::Acquire)
-            || foreground != self.window
-            || key.flags.contains(LLKHF_LOWER_IL_INJECTED)
+        if !self.running.load(Ordering::Acquire) {
+            return false;
+        }
+        let up = key.flags.contains(LLKHF_UP);
+        let modifier = !up
+            && [VK_MENU, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN]
+                .iter()
+                .any(|k| u32::from(k.0) == key.vkCode);
+        if modifier {
+            self.report.received += 1;
+        }
+        if foreground != self.window {
+            if modifier {
+                self.report.focus_rejected += 1;
+            }
+            return false;
+        }
+        if key.flags.contains(LLKHF_LOWER_IL_INJECTED)
             || key.dwExtraInfo == REMOTE_WARD_KEYBOARD_TAG
         {
+            if modifier {
+                self.report.filtered += 1;
+            }
             return false;
         }
         let vk = if key.vkCode == u32::from(VK_MENU.0) {
@@ -63,8 +85,10 @@ impl Route {
         } else {
             key.vkCode
         };
-        let up = key.flags.contains(LLKHF_UP);
         let handled = self.forward(vk, up);
+        if modifier && !handled {
+            self.report.failed_send += 1;
+        }
         if handled && !up && key.flags.contains(LLKHF_INJECTED) {
             self.report.remapped += 1;
         }
@@ -155,10 +179,39 @@ thread_local! {
     static ROUTE: RefCell<Option<Route>> = const { RefCell::new(None) };
 }
 
+fn keyboard_focus() -> HWND {
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: zero selects the foreground input queue. info is initialized with
+    // the SDK size and remains writable until the call returns.
+    if unsafe { GetGUIThreadInfo(0, &mut info) }.is_ok() {
+        return info.hwndFocus;
+    }
+    // SAFETY: no pointer arguments. Compare only; never dereference the handle.
+    unsafe { GetForegroundWindow() }
+}
+
 unsafe extern "system" fn callback(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // SAFETY: Windows supplies a live KBDLLHOOKSTRUCT for HC_ACTION. No pointer escapes.
+    unsafe { dispatch(code, l, keyboard_focus, || CallNextHookEx(None, code, w, l)) }
+}
+
+unsafe fn dispatch(
+    code: i32,
+    l: LPARAM,
+    foreground: impl FnOnce() -> HWND,
+    next: impl FnOnce() -> LRESULT,
+) -> LRESULT {
     if code == HC_ACTION as i32 && l.0 != 0 {
-        // SAFETY: HC_ACTION provides a KBDLLHOOKSTRUCT valid only during this callback.
+        // SAFETY: the caller keeps the hook structure alive for this dispatch.
         let key = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
+        if key.vkCode != u32::from(VK_MENU.0)
+            && !KEYS.iter().any(|(vk, _)| u32::from(vk.0) == key.vkCode)
+        {
+            return next();
+        }
         if ROUTE
             .try_with(|slot| {
                 let Ok(mut slot) = slot.try_borrow_mut() else {
@@ -167,16 +220,14 @@ unsafe extern "system" fn callback(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let Some(route) = slot.as_mut() else {
                     return false;
                 };
-                // SAFETY: compare the foreground window handle without dereferencing it.
-                route.handle(unsafe { GetForegroundWindow() }, key)
+                route.handle(foreground(), key)
             })
             .unwrap_or(false)
         {
             return LRESULT(1);
         }
     }
-    // SAFETY: pass the original callback parameters unchanged. Windows ignores hhk.
-    unsafe { CallNextHookEx(None, code, w, l) }
+    next()
 }
 
 pub(super) struct ShortcutHook {
@@ -232,12 +283,12 @@ impl ShortcutHook {
         let Some(worker) = self.worker.take() else {
             return Report::default();
         };
-        self.running.store(false, Ordering::Release);
-        let id = self.thread_id.load(Ordering::Acquire);
+        self.running.store(false, Ordering::SeqCst);
+        let id = self.thread_id.load(Ordering::SeqCst);
         if id != 0 && !worker.is_finished() {
             // SAFETY: WM_NULL carries no pointers and only wakes the worker's message queue.
             if let Err(e) = unsafe { PostThreadMessageW(id, WM_NULL, WPARAM(0), LPARAM(0)) } {
-                tracing::debug!("Shortcut wake failed, using bounded wait: {e}");
+                tracing::warn!("Shortcut wake failed: {e}");
             }
         }
         worker.join().unwrap_or_else(|_| Report {
@@ -268,6 +319,17 @@ impl Drop for Installed {
     }
 }
 
+struct WakeTimer(usize);
+
+impl Drop for WakeTimer {
+    fn drop(&mut self) {
+        // SAFETY: this queue owns the timer returned by SetTimer with a null HWND.
+        if let Err(e) = unsafe { KillTimer(None, self.0) } {
+            tracing::warn!("Failed to release shortcut wake timer: {e}");
+        }
+    }
+}
+
 fn pump(active: &AtomicBool, id: &AtomicU32) -> windows::core::Result<()> {
     let mut msg = MSG::default();
     // SAFETY: initialize this thread's message queue before publishing its ID. msg is writable.
@@ -275,10 +337,17 @@ fn pump(active: &AtomicBool, id: &AtomicU32) -> windows::core::Result<()> {
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
     }
     // SAFETY: returns the ID of this live worker; used only for a pointer-free wakeup.
-    id.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
-    if !active.load(Ordering::Acquire) {
+    id.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+    if !active.load(Ordering::SeqCst) {
         return Ok(());
     }
+    // SAFETY: a thread-local timer without a window or callback only posts WM_TIMER.
+    // It wakes GetMessage if posting WM_NULL fails during shutdown.
+    let timer = unsafe { SetTimer(None, 0, 100, None) };
+    if timer == 0 {
+        return Err(windows::core::Error::from_win32());
+    }
+    let _timer = WakeTimer(timer);
     // SAFETY: the executable module and static callback outlive the worker.
     let module = unsafe { GetModuleHandleW(None) }?;
     // SAFETY: the thread owns ROUTE and pumps messages until the RAII guard unhooks.
@@ -289,18 +358,13 @@ fn pump(active: &AtomicBool, id: &AtomicU32) -> windows::core::Result<()> {
             r.report.installed = true
         }
     });
-    while active.load(Ordering::Acquire) {
-        // SAFETY: no external handles. Sent hook callbacks wake the queue immediately.
-        if unsafe { MsgWaitForMultipleObjectsEx(None, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE) }
-            == WAIT_FAILED
-        {
-            return Err(windows::core::Error::from_win32());
-        }
-        // SAFETY: PeekMessage dispatches pending sent callbacks on this thread. It owns no windows.
-        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-            if msg.message == WM_QUIT {
-                return Ok(());
-            }
+    while active.load(Ordering::SeqCst) {
+        // SAFETY: msg is writable. This thread owns no windows. GetMessage dispatches
+        // sent hook notifications while blocked; stop posts WM_NULL to wake it.
+        match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
+            -1 => return Err(windows::core::Error::from_win32()),
+            0 => break,
+            _ => {}
         }
     }
     Ok(())
@@ -322,6 +386,44 @@ mod tests {
     }
 
     #[test]
+    fn callback_suppresses_shortcuts_only_while_route_exists() {
+        let (route, mut rx) = test_route();
+        let invoke = |vk: VIRTUAL_KEY, flags: KBDLLHOOKSTRUCT_FLAGS| {
+            let key = KBDLLHOOKSTRUCT {
+                vkCode: vk.0.into(),
+                flags,
+                ..Default::default()
+            };
+            // SAFETY: key lives until the synchronous return. No OS hook is installed.
+            unsafe {
+                dispatch(
+                    HC_ACTION as i32,
+                    LPARAM(std::ptr::addr_of!(key) as isize),
+                    HWND::default,
+                    || LRESULT(0),
+                )
+            }
+        };
+        assert_eq!(invoke(VK_LWIN, LLKHF_EXTENDED), LRESULT(0));
+        ROUTE.set(Some(route));
+        for (vk, flags) in [
+            (VK_LWIN, LLKHF_EXTENDED),
+            (VK_LWIN, LLKHF_EXTENDED | LLKHF_UP),
+            (VK_LMENU, KBDLLHOOKSTRUCT_FLAGS(0)),
+            (VK_TAB, LLKHF_ALTDOWN),
+            (VK_TAB, LLKHF_ALTDOWN | LLKHF_UP),
+            (VK_LMENU, LLKHF_UP),
+        ] {
+            assert_eq!(invoke(vk, flags), LRESULT(1));
+            assert!(rx.try_recv().is_ok());
+        }
+        assert_eq!(invoke(VK_O, KBDLLHOOKSTRUCT_FLAGS(0)), LRESULT(0));
+        ROUTE.take();
+        assert_eq!(invoke(VK_TAB, LLKHF_ALTDOWN), LRESULT(0));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn scoped_callback_handles_physical_and_remapped_input() {
         let (mut route, mut rx) = test_route();
         let mut key = KBDLLHOOKSTRUCT {
@@ -338,6 +440,14 @@ mod tests {
         key.flags |= LLKHF_LOWER_IL_INJECTED;
         assert!(!route.handle(win, &key));
         assert!(rx.try_recv().is_err());
+        assert_eq!(
+            (
+                route.report.received,
+                route.report.focus_rejected,
+                route.report.filtered
+            ),
+            (3, 1, 2)
+        );
         key.flags = LLKHF_EXTENDED;
         assert!(route.handle(win, &key));
         key.flags |= LLKHF_UP;

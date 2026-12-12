@@ -305,6 +305,10 @@ impl RemoteWardClientApp {
     fn stop_shortcuts(&mut self) {
         if let Some(mut hook) = self.shortcuts.take() {
             let report = hook.stop();
+            self.shortcut_report.received += report.received;
+            self.shortcut_report.focus_rejected += report.focus_rejected;
+            self.shortcut_report.filtered += report.filtered;
+            self.shortcut_report.failed_send += report.failed_send;
             self.shortcut_report.remapped += report.remapped;
             self.shortcut_report.win += report.win;
             self.shortcut_report.alt_tab += report.alt_tab;
@@ -860,6 +864,18 @@ impl ApplicationHandler for RemoteWardClientApp {
                             );
                             if system_modifier && is_pressed && !key_event.repeat {
                                 self.shortcut_report.missed += 1;
+                            }
+                            // A Win key delivered to winit is already local. Forwarding it
+                            // again opens Start on both machines. Only the hook owns Win.
+                            if matches!(key_code, KeyCode::SuperLeft | KeyCode::SuperRight) {
+                                if !is_pressed
+                                    && self.held_keys.is_empty()
+                                    && self.shortcuts.is_some()
+                                {
+                                    self.stop_shortcuts();
+                                    self.sync_stream_input();
+                                }
+                                return;
                             }
                             // F8: Переключение активного монитора хоста
                             if key_code == KeyCode::F8 && is_pressed {

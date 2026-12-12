@@ -1596,13 +1596,14 @@ impl LauncherUI {
     }
 
     /// Отрисовка внутриигрового HUD оверлея поверх видеотрансляции
-    pub fn draw_in_stream_hud(
+    pub(crate) fn draw_in_stream_hud(
         &mut self,
         ctx: &egui::Context,
         rtt_ms: f32,
         fps: u32,
         decode_ms: f64,
         bitrate_mbps: f32,
+        report: &crate::app::shortcuts::Report,
     ) -> LauncherAction {
         let mut action = LauncherAction::None;
 
@@ -1675,6 +1676,15 @@ impl LauncherUI {
                                 action = LauncherAction::Disconnect;
                             }
                         });
+                        ui.label("Клавиатура на ноутбуке, пока открыт HUD");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(if report.installed { "До HUD: перехват установлен" } else { "До HUD: установка не подтверждена" });
+                            ui.separator();
+                            ui.label(format!("За сеанс в очередь ПК: Win {}  ·  Alt+Tab {}  ·  Win/Alt через окно {}",report.win,report.alt_tab,report.missed));
+                        });
+                        if let Some(error) = &report.error {
+                            ui.colored_label(Color32::LIGHT_RED, format!("Последняя ошибка перехвата: {error}"));
+                        }
                         ui.checkbox(&mut self.relative_mouse, "Игровая мышь (Raw Input)")
                             .on_hover_text("Для рабочего стола отключите режим. Изменение вступит в силу после закрытия HUD.");
                     });

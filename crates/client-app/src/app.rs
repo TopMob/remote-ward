@@ -1,5 +1,5 @@
 #[path = "shortcuts.rs"]
-mod shortcuts;
+pub(crate) mod shortcuts;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -97,7 +97,8 @@ pub struct RemoteWardClientApp {
     pub host_handle: Option<HostHandle>,
     pub renderer: Option<crate::renderer::D3D11Renderer>,
     shortcuts: Option<shortcuts::ShortcutHook>,
-    hook_failed: bool,
+    shortcut_retry: Option<Instant>,
+    shortcut_report: shortcuts::Report,
     mouse_captured: bool,
     pub ctrl_down: bool,
     pub shift_down: bool,
@@ -142,7 +143,8 @@ impl RemoteWardClientApp {
             host_handle: None,
             renderer: None,
             shortcuts: None,
-            hook_failed: false,
+            shortcut_retry: None,
+            shortcut_report: shortcuts::Report::default(),
             mouse_captured: false,
             ctrl_down: false,
             shift_down: false,
@@ -300,25 +302,53 @@ impl RemoteWardClientApp {
         }
     }
 
+    fn stop_shortcuts(&mut self) {
+        if let Some(mut hook) = self.shortcuts.take() {
+            let report = hook.stop();
+            self.shortcut_report.win += report.win;
+            self.shortcut_report.alt_tab += report.alt_tab;
+            self.shortcut_report.installed = report.installed;
+            if let Some(error) = report.error {
+                self.shortcut_failure(error);
+            }
+        }
+    }
+
+    fn shortcut_failure(&mut self, error: String) {
+        if self.shortcut_report.error.as_ref() != Some(&error) {
+            tracing::error!("Shortcut capture: {error}");
+        }
+        self.shortcut_report.error = Some(error);
+        self.shortcut_retry = Some(Instant::now() + Duration::from_secs(2));
+    }
+
     fn sync_stream_input(&mut self) {
         if self.launcher_ui.show_overlay
             || !self.window.as_ref().is_some_and(Window::has_focus)
             || self.session.is_none()
         {
             self.set_mouse_capture(false);
-            self.shortcuts = None;
-            self.hook_failed = false;
+            self.stop_shortcuts();
+            self.shortcut_retry = None;
             return;
         }
         self.set_mouse_capture(self.launcher_ui.relative_mouse);
-        if self.shortcuts.is_none() && !self.hook_failed {
+        if self
+            .shortcuts
+            .as_ref()
+            .is_some_and(shortcuts::ShortcutHook::finished)
+        {
+            self.stop_shortcuts();
+        }
+        if self.shortcuts.is_none()
+            && self
+                .shortcut_retry
+                .is_none_or(|deadline| Instant::now() >= deadline)
+        {
             if let (Some(hwnd), Some(session)) = (self.get_hwnd(), self.session.as_ref()) {
                 match shortcuts::ShortcutHook::install(hwnd, session.input_tx.clone()) {
                     Ok(hook) => self.shortcuts = Some(hook),
-                    Err(e) => {
-                        self.hook_failed = true;
-                        tracing::error!("Failed to capture Windows shortcuts: {e}");
-                    }
+                    Err(e) => self.shortcut_failure(e.to_string()),
                 }
             }
         }
@@ -349,8 +379,8 @@ impl RemoteWardClientApp {
 
     fn release_held_inputs(&mut self) {
         self.set_mouse_capture(false);
-        self.shortcuts = None;
-        self.hook_failed = false;
+        self.stop_shortcuts();
+        self.shortcut_retry = None;
         if let Some(ref session) = self.session {
             for (scan_code, is_extended) in self.held_keys.drain() {
                 let _ = session.input_tx.send(InputEvent::Keyboard {
@@ -519,9 +549,14 @@ impl RemoteWardClientApp {
         {
             let raw_input = state.take_egui_input(window);
             let full_output = self.egui_ctx.run(raw_input, |ctx| {
-                hud_action = self
-                    .launcher_ui
-                    .draw_in_stream_hud(ctx, rtt, fps, decode_ms, bitrate);
+                hud_action = self.launcher_ui.draw_in_stream_hud(
+                    ctx,
+                    rtt,
+                    fps,
+                    decode_ms,
+                    bitrate,
+                    &self.shortcut_report,
+                );
             });
             state.handle_platform_output(window, full_output.platform_output);
             overlay_draw_data = Some(EguiDrawData {
@@ -815,6 +850,19 @@ impl ApplicationHandler for RemoteWardClientApp {
                     // Если мы находимся в активном стриме, обрабатываем управление и транслируем на хост
                     if let Some(ref session) = self.session {
                         if !is_overlay && self.window.as_ref().is_some_and(Window::has_focus) {
+                            // A physical Win/Alt press normally never reaches winit while captured.
+                            if is_pressed
+                                && !key_event.repeat
+                                && matches!(
+                                    key_code,
+                                    KeyCode::SuperLeft
+                                        | KeyCode::SuperRight
+                                        | KeyCode::AltLeft
+                                        | KeyCode::AltRight
+                                )
+                            {
+                                self.shortcut_report.missed += 1;
+                            }
                             // F8: Переключение активного монитора хоста
                             if key_code == KeyCode::F8 && is_pressed {
                                 if self.last_monitor_switch.elapsed() >= Duration::from_millis(300)
@@ -969,6 +1017,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                             window.set_cursor_visible(true);
                             let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
                         }
+                        self.shortcut_report = shortcuts::Report::default();
                         self.session = Some(session);
                         self.sync_stream_input();
                     }

@@ -1,5 +1,5 @@
 use crate::input_mapper::keycode_to_scancode;
-use core_protocol::{InputEvent, KeyboardStats};
+use core_protocol::InputEvent;
 use host_server::host_input::injector::REMOTE_WARD_KEYBOARD_TAG;
 use parking_lot::Mutex;
 use std::{
@@ -19,35 +19,7 @@ use windows::Win32::{
 };
 use winit::keyboard::KeyCode;
 
-/// Shared only by the two network tasks and HUD of one streaming session.
-#[derive(Default)]
-pub(super) struct Transport {
-    sent: AtomicU64,
-    failed: AtomicU64,
-    host: Mutex<Option<(Instant, KeyboardStats)>>,
-}
-
-impl Transport {
-    pub(super) fn sent(&self, success: bool) {
-        let counter = if success { &self.sent } else { &self.failed };
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(super) fn update_host(&self, stats: KeyboardStats) {
-        let mut last = self.host.lock();
-        // UDP can deliver an older summary after a more recent one.
-        if stats
-            .injected
-            .checked_add(stats.failed)
-            .and_then(|n| n.checked_add(stats.rejected))
-            == Some(stats.received)
-            && last.is_none_or(|(_, previous)| stats.received >= previous.received)
-        {
-            *last = Some((Instant::now(), stats));
-        }
-    }
-}
-
+#[cfg(test)]
 #[derive(Default, Debug, Clone, Copy)]
 pub(crate) struct Report {
     pub win: u64,
@@ -55,26 +27,16 @@ pub(crate) struct Report {
     pub alt_tab: u64,
     pub fallback: u64,
     pub missed: u64,
-    pub callbacks: u64,
-    pub routed: u64,
-    pub repairs: u64,
-    pub pump_alive: bool,
     pub received: u64,
     pub focus_rejected: u64,
     pub filtered: u64,
     pub invalid: u64,
     pub suppressed: u64,
     pub failed_send: u64,
-    pub busy: u64,
-    pub installed: bool,
-    pub focused: bool,
-    pub active: bool,
-    pub sent: u64,
-    pub send_errors: u64,
-    pub host: Option<(Instant, KeyboardStats)>,
 }
 
 struct Route {
+    #[cfg(test)]
     report: Report,
     tx: Option<UnboundedSender<InputEvent>>,
     down: [[bool; 256]; 2],
@@ -83,6 +45,7 @@ struct Route {
 impl Default for Route {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
             report: Report::default(),
             tx: None,
             down: [[false; 256]; 2],
@@ -98,27 +61,40 @@ impl Route {
         is_down: bool,
         hud: &AtomicBool,
     ) -> bool {
-        self.report.received += 1;
+        #[cfg(test)]
+        {
+            self.report.received += 1;
+        }
         if !focused {
-            self.report.focus_rejected += 1;
+            #[cfg(test)]
+            {
+                self.report.focus_rejected += 1;
+            }
             return false;
         }
         if key.flags.contains(LLKHF_INJECTED)
             || key.flags.contains(LLKHF_LOWER_IL_INJECTED)
             || key.dwExtraInfo == REMOTE_WARD_KEYBOARD_TAG
         {
-            self.report.filtered += 1;
+            #[cfg(test)]
+            {
+                self.report.filtered += 1;
+            }
             return false;
         }
         let scan = match key.scanCode {
             0 | 0xe0 | 0xe1 | 256.. => {
-                self.report.invalid += 1;
+                #[cfg(test)]
+                {
+                    self.report.invalid += 1;
+                }
                 return false;
             }
             code => code as u16,
         };
         let extended = key.flags.contains(LLKHF_EXTENDED);
         let handled = self.forward(scan, extended, is_down, hud);
+        #[cfg(test)]
         if handled {
             self.report.suppressed += 1;
         }
@@ -137,6 +113,7 @@ impl Route {
         let ctrl = self.down[0][0x1d] || self.down[1][0x1d];
         let shift = self.down[0][0x2a] || self.down[0][0x36];
         let alt = self.down[0][0x38] || self.down[1][0x38];
+        #[cfg(test)]
         let win = self.down[1][0x5b] || self.down[1][0x5c];
         match (scan, extended) {
             (0x42, false) => return false, // F8 stays with winit.
@@ -154,9 +131,13 @@ impl Route {
             .send(InputEvent::keyboard(scan, is_down, extended))
             .is_err()
         {
-            self.report.failed_send += 1;
+            #[cfg(test)]
+            {
+                self.report.failed_send += 1;
+            }
             return false;
         }
+        #[cfg(test)]
         if is_down && !held {
             match (scan, extended) {
                 (0x5b | 0x5c, true) => self.report.win += 1,
@@ -180,7 +161,10 @@ impl Route {
                         .send(InputEvent::keyboard(scan as u16, false, extended != 0))
                         .is_err()
                 {
-                    self.report.failed_send += 1;
+                    #[cfg(test)]
+                    {
+                        self.report.failed_send += 1;
+                    }
                 }
             }
         }
@@ -192,12 +176,14 @@ impl Route {
 #[derive(Default)]
 pub(super) struct Capture {
     enabled: AtomicBool,
+    #[cfg(test)]
     installed: AtomicBool,
     open_hud: AtomicBool,
+    #[cfg(test)]
     busy: AtomicU64,
     window_presses: AtomicU64,
+    #[cfg(test)]
     repairs: AtomicU64,
-    heartbeat: Mutex<Option<Instant>>,
     route: Mutex<Route>,
 }
 
@@ -205,11 +191,17 @@ impl Capture {
     pub(super) fn reset(&self) {
         self.pause();
         CALLBACKS.store(0, Ordering::Relaxed);
+        #[cfg(test)]
         ROUTED.store(0, Ordering::Relaxed);
+        #[cfg(test)]
         self.busy.store(0, Ordering::Relaxed);
+        #[cfg(test)]
         self.repairs.store(0, Ordering::Relaxed);
         self.window_presses.store(0, Ordering::Relaxed);
-        self.route.lock().report = Report::default();
+        #[cfg(test)]
+        {
+            self.route.lock().report = Report::default();
+        }
     }
 
     pub(super) fn resume(&self, tx: &UnboundedSender<InputEvent>) {
@@ -248,6 +240,7 @@ impl Capture {
             self.window_presses.fetch_add(1, Ordering::Relaxed);
         }
         let mut route = self.route.lock();
+        #[cfg(test)]
         if down
             && !repeat
             && matches!(
@@ -269,69 +262,15 @@ impl Capture {
         {
             return;
         }
-        if route.forward(scan, extended, down, &self.open_hud) {
-            route.report.fallback += 1;
+        let _forwarded = route.forward(scan, extended, down, &self.open_hud);
+        #[cfg(test)]
+        if _forwarded {
+            #[cfg(test)]
+            {
+                route.report.fallback += 1;
+            }
         }
     }
-
-    pub(super) fn snapshot(&self, focused: bool, transport: &Transport) -> Report {
-        Report {
-            callbacks: CALLBACKS.load(Ordering::Relaxed),
-            routed: ROUTED.load(Ordering::Relaxed),
-            repairs: self.repairs.load(Ordering::Relaxed),
-            pump_alive: self
-                .heartbeat
-                .lock()
-                .is_some_and(|last| last.elapsed().as_secs() < 2),
-            installed: self.installed.load(Ordering::Acquire),
-            focused,
-            active: self.active(),
-            busy: self.busy.load(Ordering::Relaxed),
-            sent: transport.sent.load(Ordering::Relaxed),
-            send_errors: transport.failed.load(Ordering::Relaxed),
-            host: *transport.host.lock(),
-            ..self.route.lock().report
-        }
-    }
-}
-
-/// The local test and the HUD exercise the same physical sequence.
-fn shortcut_events(switch: bool) -> impl Iterator<Item = InputEvent> {
-    use KeyCode::{AltLeft, SuperLeft, Tab};
-    let chord: &'static [KeyCode] = if switch {
-        &[AltLeft, Tab]
-    } else {
-        &[SuperLeft]
-    };
-    chord
-        .iter()
-        .map(|k| (k, true))
-        .chain(chord.iter().rev().map(|k| (k, false)))
-        .filter_map(|(key, down)| {
-            keycode_to_scancode(*key)
-                .map(|(scan, extended)| InputEvent::keyboard(scan, down, extended))
-        })
-}
-
-pub(super) fn hud_shortcut(tx: &UnboundedSender<InputEvent>, switch: bool) -> bool {
-    shortcut_events(switch).all(|event| tx.send(event).is_ok())
-}
-
-pub(super) fn local_switch_test(
-    injector: &host_server::host_input::WindowsInputInjector,
-) -> Result<(), host_server::host_input::InputError> {
-    // Always attempt both releases, even after a partial failure.
-    let mut result = Ok(());
-    for ev in shortcut_events(true) {
-        if result.is_err() && matches!(ev, InputEvent::Keyboard { is_down: true, .. }) {
-            continue;
-        }
-        let sent = injector.inject(&ev);
-        if result.is_ok() {
-            result = sent;
-        }
-    }
-    result
 }
 
 thread_local! {
@@ -365,6 +304,7 @@ fn keyboard_focus() -> HWND {
 // separately from rejected events. Never store key identities or timestamps.
 static MEASURING: AtomicBool = AtomicBool::new(false);
 static CALLBACKS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
 static ROUTED: AtomicU64 = AtomicU64::new(0);
 
 unsafe extern "system" fn callback(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -400,6 +340,7 @@ unsafe fn dispatch(
                 let Some((window, capture)) = slot.as_ref() else {
                     return false;
                 };
+                #[cfg(test)]
                 if MEASURING.load(Ordering::Relaxed) {
                     ROUTED.fetch_add(1, Ordering::Relaxed);
                 }
@@ -409,6 +350,7 @@ unsafe fn dispatch(
                 }
                 let focused = foreground() == *window;
                 let Some(mut route) = capture.route.try_lock() else {
+                    #[cfg(test)]
                     capture.busy.fetch_add(1, Ordering::Relaxed);
                     return false;
                 };
@@ -446,7 +388,9 @@ impl ShortcutHook {
             .spawn(move || {
                 ROUTE.set(Some((HWND(address as *mut _), capture.clone())));
                 let result = pump(&active, &id, &capture);
+                #[cfg(test)]
                 capture.installed.store(false, Ordering::Release);
+                tracing::info!("Keyboard worker stopped");
                 ROUTE.take();
                 result
             })?;
@@ -488,11 +432,20 @@ impl Drop for ShortcutHook {
 }
 
 struct Installed(HHOOK);
+
+// Keep ownership of the current guard on failure so the pump can retry later.
+fn replace_registration<T, E>(current: &mut T, replacement: Result<T, E>) -> Result<(), E> {
+    let next = replacement?;
+    drop(std::mem::replace(current, next));
+    Ok(())
+}
+
 impl Drop for Installed {
     fn drop(&mut self) {
         // SAFETY: this worker alone owns the handle and unhooks before its message queue exits.
-        if let Err(e) = unsafe { UnhookWindowsHookEx(self.0) } {
-            tracing::error!("UnhookWindowsHookEx: {e}");
+        match unsafe { UnhookWindowsHookEx(self.0) } {
+            Ok(()) => tracing::info!(hook = ?self.0, "Keyboard hook removed"),
+            Err(e) => tracing::error!(hook = ?self.0, "UnhookWindowsHookEx: {e}"),
         }
     }
 }
@@ -567,7 +520,9 @@ fn pump(active: &AtomicBool, id: &AtomicU32, capture: &Capture) -> windows::core
     let install =
         || unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(callback), module, 0) }.map(Installed);
     let mut guard = install()?;
+    tracing::info!(worker = id.load(Ordering::SeqCst), hook = ?guard.0, "Keyboard hook registered");
     let mut health = HookHealth::default();
+    #[cfg(test)]
     capture.installed.store(true, Ordering::Release);
     while active.load(Ordering::SeqCst) {
         // SAFETY: msg is writable. This thread owns no windows. GetMessage dispatches
@@ -577,7 +532,6 @@ fn pump(active: &AtomicBool, id: &AtomicU32, capture: &Capture) -> windows::core
             0 => break,
             _ if msg.message == WM_TIMER && msg.wParam.0 == timer => {
                 let now = Instant::now();
-                *capture.heartbeat.lock() = Some(now);
                 if health.needs_repair(
                     now,
                     capture.active(),
@@ -586,9 +540,16 @@ fn pump(active: &AtomicBool, id: &AtomicU32, capture: &Capture) -> windows::core
                 ) {
                     // Install first so a failure cannot leave a gap between hooks.
                     // Both handles belong to this same message loop.
-                    let replacement = install()?;
-                    drop(std::mem::replace(&mut guard, replacement));
-                    capture.repairs.fetch_add(1, Ordering::Relaxed);
+                    match replace_registration(&mut guard, install()) {
+                        Ok(()) => {
+                            #[cfg(test)]
+                            capture.repairs.fetch_add(1, Ordering::Relaxed);
+                            tracing::info!(hook = ?guard.0, "Keyboard hook replaced");
+                        }
+                        Err(error) => {
+                            tracing::warn!(hook = ?guard.0, %error, "Keyboard hook replacement failed; keeping previous handle");
+                        }
+                    }
                 }
             }
             _ => {
@@ -636,6 +597,20 @@ mod tests {
                 || LRESULT(0),
             )
         }
+    }
+
+    #[test]
+    fn failed_registration_preserves_guard_until_successful_retry() {
+        let original = Arc::new(1);
+        let mut guard = original.clone();
+        assert_eq!(replace_registration(&mut guard, Err(5)), Err(5));
+        assert!(Arc::ptr_eq(&guard, &original));
+        assert_eq!(
+            replace_registration(&mut guard, Ok::<_, i32>(Arc::new(2))),
+            Ok(())
+        );
+        assert_eq!(Arc::strong_count(&original), 1);
+        assert_eq!(*guard, 2);
     }
 
     #[test]
@@ -695,8 +670,7 @@ mod tests {
         let sent = unsafe { SendInput(&[release], std::mem::size_of::<INPUT>() as i32) };
         thread::sleep(std::time::Duration::from_millis(150));
         capture.pause();
-        let report = capture.snapshot(false, &Transport::default());
-        assert!(report.pump_alive);
+        let report = capture.route.lock().report;
         let callbacks = CALLBACKS.load(Ordering::Relaxed);
         let routed = ROUTED.load(Ordering::Relaxed);
         eprintln!("sent={sent} callbacks={callbacks} routed={routed} report={report:?}");
@@ -797,7 +771,7 @@ mod tests {
         assert_eq!(invoke(WM_KEYDOWN, key(0, LLKHF_EXTENDED)), LRESULT(0));
         capture.pause();
         assert_eq!(invoke(WM_KEYDOWN, key(0x5b, LLKHF_EXTENDED)), LRESULT(0));
-        let r = capture.snapshot(false, &Transport::default());
+        let r = capture.route.lock().report;
         assert_eq!(
             (r.received, r.focus_rejected, r.filtered, r.invalid),
             (5, 1, 3, 1)
@@ -898,8 +872,11 @@ mod tests {
         drop(guard);
         drop(rx);
         assert_eq!(invoke(WM_KEYDOWN, key(0x5b, LLKHF_EXTENDED)), LRESULT(0));
-        let r = capture.snapshot(true, &Transport::default());
-        assert_eq!((r.busy, r.failed_send, r.win), (1, 1, 0));
+        let r = capture.route.lock().report;
+        assert_eq!(
+            (capture.busy.load(Ordering::Relaxed), r.failed_send, r.win),
+            (1, 1, 0)
+        );
     }
 
     #[test]
@@ -914,50 +891,6 @@ mod tests {
         }
         for msg in [WM_KEYDOWN, WM_KEYUP] {
             assert_eq!(invoke(msg, key(0x53, LLKHF_EXTENDED)), LRESULT(0));
-        }
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn session_stats_distinguish_missing_and_reordered_reports() {
-        let t = Transport::default();
-        let capture = Capture::default();
-        assert!(capture.snapshot(true, &t).host.is_none());
-        t.sent(true);
-        t.sent(false);
-        let stats = KeyboardStats {
-            received: 1,
-            injected: 1,
-            ..Default::default()
-        };
-        t.update_host(stats);
-        t.update_host(KeyboardStats::default());
-        t.update_host(KeyboardStats {
-            received: 2,
-            ..Default::default()
-        });
-        let r = capture.snapshot(true, &t);
-        assert_eq!((r.sent, r.send_errors), (1, 1));
-        assert_eq!(r.host.unwrap().1, stats);
-    }
-
-    #[test]
-    fn hud_commands_are_balanced() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        assert!(hud_shortcut(&tx, false));
-        assert!(hud_shortcut(&tx, true));
-        for (code, down) in [
-            (0x5b, true),
-            (0x5b, false),
-            (0x38, true),
-            (0x0f, true),
-            (0x0f, false),
-            (0x38, false),
-        ] {
-            assert_eq!(
-                rx.try_recv().unwrap(),
-                InputEvent::keyboard(code, down, code == 0x5b)
-            );
         }
         assert!(rx.try_recv().is_err());
     }

@@ -33,6 +33,41 @@ use core_protocol::{
 };
 use core_transport::FrameReassembler;
 
+#[derive(Default)]
+struct HeldMouseButtons(u8);
+
+impl HeldMouseButtons {
+    fn forward(
+        &mut self,
+        tx: &mpsc::UnboundedSender<InputEvent>,
+        button: MouseButton,
+        state: ButtonState,
+    ) {
+        let bit = 1u8 << (button as u8);
+        let pressed = state == ButtonState::Pressed;
+        if (self.0 & bit != 0) == pressed {
+            return;
+        }
+        if tx.send(InputEvent::MouseButton { button, state }).is_ok() {
+            self.0 ^= bit;
+        }
+    }
+
+    fn release(&mut self, tx: &mpsc::UnboundedSender<InputEvent>) {
+        // An unmatched right-button up can open the desktop context menu.
+        for button in [
+            MouseButton::Left,
+            MouseButton::Right,
+            MouseButton::Middle,
+            MouseButton::X1,
+            MouseButton::X2,
+        ] {
+            self.forward(tx, button, ButtonState::Released);
+        }
+        self.0 = 0;
+    }
+}
+
 pub enum StreamFrameData {
     Gpu {
         texture: ID3D11Texture2D,
@@ -52,7 +87,6 @@ pub struct StreamFrame {
 
 pub struct StreamingSession {
     pub session_id: u64,
-    keyboard_stats: Arc<shortcuts::Transport>,
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
     pub control_tx: mpsc::UnboundedSender<ControlMessage>,
     pub frame_rx: mpsc::Receiver<StreamFrame>,
@@ -115,6 +149,7 @@ pub struct RemoteWardClientApp {
     keyboard: Arc<shortcuts::Capture>,
     shortcut_error: Option<String>,
     mouse_captured: bool,
+    held_mouse: HeldMouseButtons,
     pub ctrl_down: bool,
     pub shift_down: bool,
     pub last_monitor_switch: Instant,
@@ -161,6 +196,7 @@ impl RemoteWardClientApp {
             keyboard: Arc::default(),
             shortcut_error: None,
             mouse_captured: false,
+            held_mouse: HeldMouseButtons::default(),
             ctrl_down: false,
             shift_down: false,
             last_monitor_switch: now - Duration::from_secs(1),
@@ -390,18 +426,7 @@ impl RemoteWardClientApp {
         self.keyboard.pause();
         self.set_mouse_capture(false);
         if let Some(ref session) = self.session {
-            for button in [
-                MouseButton::Left,
-                MouseButton::Right,
-                MouseButton::Middle,
-                MouseButton::X1,
-                MouseButton::X2,
-            ] {
-                let _ = session.input_tx.send(InputEvent::MouseButton {
-                    button,
-                    state: ButtonState::Released,
-                });
-            }
+            self.held_mouse.release(&session.input_tx);
         }
     }
 
@@ -547,23 +572,10 @@ impl RemoteWardClientApp {
         if let (Some(ref window), Some(ref mut state)) = (&self.window, &mut self.egui_winit_state)
         {
             let raw_input = state.take_egui_input(window);
-            let report = self
-                .session
-                .as_ref()
-                .map(|session| {
-                    self.keyboard
-                        .snapshot(window.has_focus(), &session.keyboard_stats)
-                })
-                .unwrap_or_default();
             let full_output = self.egui_ctx.run(raw_input, |ctx| {
-                hud_action = self.launcher_ui.draw_in_stream_hud(
-                    ctx,
-                    rtt,
-                    fps,
-                    decode_ms,
-                    bitrate,
-                    (&report, self.shortcut_error.as_deref()),
-                );
+                hud_action = self
+                    .launcher_ui
+                    .draw_in_stream_hud(ctx, rtt, fps, decode_ms, bitrate);
             });
             state.handle_platform_output(window, full_output.platform_output);
             overlay_draw_data = Some(EguiDrawData {
@@ -920,9 +932,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                             ElementState::Released => ButtonState::Released,
                         };
 
-                        let _ = session
-                            .input_tx
-                            .send(InputEvent::MouseButton { button: mb, state });
+                        self.held_mouse.forward(&session.input_tx, mb, state);
                     }
                 }
             }
@@ -1030,17 +1040,6 @@ impl ApplicationHandler for RemoteWardClientApp {
                     LauncherAction::Disconnect => {
                         app.disconnect_to_launcher();
                         true
-                    }
-                    LauncherAction::HostStartMenu | LauncherAction::HostTaskSwitch => {
-                        if let Some(session) = &app.session {
-                            if !shortcuts::hud_shortcut(
-                                &session.input_tx,
-                                matches!(action, LauncherAction::HostTaskSwitch),
-                            ) {
-                                app.shortcut_error = Some("Очередь ввода недоступна".into());
-                            }
-                        }
-                        false
                     }
                     LauncherAction::SwitchMonitor => {
                         if let Some(session) = &app.session {
@@ -1231,23 +1230,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                 LauncherAction::Connect(target_endpoint) => {
                     self.start_connection(target_endpoint);
                 }
-                LauncherAction::TestLocalTaskSwitch => {
-                    if let Some(host) = &self.host_handle {
-                        if host.host.state().client_endpoint.read().is_none() {
-                            self.launcher_ui.keyboard_test_result = Some(
-                                match shortcuts::local_switch_test(&host.host.input_injector()) {
-                                    Ok(()) => {
-                                        "SendInput принял 4 события. Проверьте, сменилось ли окно."
-                                            .into()
-                                    }
-                                    Err(error) => error.to_string(),
-                                },
-                            );
-                        }
-                    }
-                }
                 LauncherAction::ToggleHostServer => {
-                    self.launcher_ui.keyboard_test_result = None;
                     if self.host_handle.is_none() {
                         tracing::info!("Запуск встроенного хост-сервера Remote-Ward...");
                         let host_cfg = host_server::HostConfig {
@@ -1578,8 +1561,6 @@ async fn spawn_streaming_pipeline(
             .await;
     }
 
-    let keyboard_stats = Arc::new(shortcuts::Transport::default());
-    let host_keyboard = keyboard_stats.clone();
     // 6. Фоновый прием Pong, SwitchMonitorAck (с проверкой src и session_id)
     let is_running_ctrl_rx = Arc::clone(&is_running);
     let cancel_ctrl_rx = Arc::clone(&cancel_notify);
@@ -1612,9 +1593,6 @@ async fn spawn_streaming_pipeline(
                                 if width > 0 && height > 0 {
                                     let _ = monitor_resize_tx.send((width, height));
                                 }
-                            }
-                            ControlMessage::KeyboardStats { stats, .. } => {
-                                host_keyboard.update_host(stats)
                             }
                             ControlMessage::Pong {
                                 send_timestamp_us, ..
@@ -1672,7 +1650,6 @@ async fn spawn_streaming_pipeline(
     });
 
     // 8. Передача пользовательского ввода с session_id и sequence (Zero-Allocation 1000 Hz)
-    let sent_keyboard = keyboard_stats.clone();
     let is_running_input = Arc::clone(&is_running);
     let cancel_input = Arc::clone(&cancel_notify);
     let ctrl_socket_input = Arc::clone(&control_socket);
@@ -1685,6 +1662,12 @@ async fn spawn_streaming_pipeline(
                 // replaying pending key presses after the session ends.
                 match input_rx.try_recv() {
                     Ok(ev @ InputEvent::Keyboard { is_down: false, .. }) => ev,
+                    Ok(
+                        ev @ InputEvent::MouseButton {
+                            state: ButtonState::Released,
+                            ..
+                        },
+                    ) => ev,
                     Ok(_) => continue,
                     Err(_) => break,
                 }
@@ -1698,16 +1681,11 @@ async fn spawn_streaming_pipeline(
                 }
             };
             input_seq = input_seq.wrapping_add(1);
-            let keyboard = matches!(event, InputEvent::Keyboard { .. });
             let pkt = InputPacket::new(session_id, input_seq, event);
-            let sent = match pkt.write_to_slice(&mut input_buf) {
-                Ok(len) => {
-                    matches!(ctrl_socket_input.send_to(&input_buf[..len],host_ctrl_addr).await, Ok(n) if n==len)
-                }
-                Err(_) => false,
-            };
-            if keyboard {
-                sent_keyboard.sent(sent);
+            if let Ok(len) = pkt.write_to_slice(&mut input_buf) {
+                let _ = ctrl_socket_input
+                    .send_to(&input_buf[..len], host_ctrl_addr)
+                    .await;
             }
         }
     });
@@ -2161,7 +2139,6 @@ async fn spawn_streaming_pipeline(
         })?;
 
     Ok(StreamingSession {
-        keyboard_stats,
         session_id,
         input_tx,
         control_tx: control_cmd_tx,
@@ -2176,6 +2153,32 @@ async fn spawn_streaming_pipeline(
     })
 }
 
+fn client_event_loop(
+    builder: &mut winit::event_loop::EventLoopBuilder<()>,
+) -> Result<EventLoop<()>, winit::error::EventLoopError> {
+    use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_REMOVE};
+
+    let event_loop = builder.build()?;
+    // winit registers both mouse and keyboard here. Raw keyboard registration
+    // can stop WH_KEYBOARD_LL callbacks while our own window has focus.
+    // Keep DeviceEvent::MouseMotion and the regular WindowEvent::KeyboardInput
+    // fallback. Any future listen_device_events() call resets both registrations.
+    let keyboard = RAWINPUTDEVICE {
+        usUsagePage: 0x01, // Generic Desktop
+        usUsage: 0x06,     // Keyboard
+        dwFlags: RIDEV_REMOVE,
+        hwndTarget: HWND::default(),
+    };
+    // SAFETY: this process owns the registration. The single entry lives
+    // through the synchronous call and RIDEV_REMOVE requires a null target.
+    if let Err(error) =
+        unsafe { RegisterRawInputDevices(&[keyboard], size_of::<RAWINPUTDEVICE>() as u32) }
+    {
+        tracing::warn!(%error, "Could not remove raw keyboard registration; system shortcuts may stay local");
+    }
+    Ok(event_loop)
+}
+
 /// Запуск клиента Remote-Ward (открывает Launcher UI с возможностью перехода в стрим)
 pub async fn run_client(
     app_config: AppConfig,
@@ -2186,7 +2189,7 @@ pub async fn run_client(
     tracing::info!("              ЗАПУСК REMOTE-WARD LAUNCHER GUI               ");
     tracing::info!("============================================================");
 
-    let event_loop = EventLoop::new()?;
+    let event_loop = client_event_loop(&mut EventLoop::builder())?;
     event_loop.set_control_flow(ControlFlow::WaitUntil(
         Instant::now() + Duration::from_millis(1),
     ));
@@ -2195,4 +2198,78 @@ pub async fn run_client(
     event_loop.run_app(&mut app)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::Input::{GetRegisteredRawInputDevices, RAWINPUTDEVICE};
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+
+    #[test]
+    fn hud_without_mouse_presses_sends_nothing() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut held = HeldMouseButtons::default();
+        held.release(&tx);
+        held.forward(&tx, MouseButton::Right, ButtonState::Released);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn focus_loss_releases_only_forwarded_buttons_once() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut held = HeldMouseButtons::default();
+        for button in [MouseButton::Left, MouseButton::X2] {
+            held.forward(&tx, button, ButtonState::Pressed);
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                InputEvent::MouseButton {
+                    button,
+                    state: ButtonState::Pressed
+                }
+            );
+        }
+        held.release(&tx);
+        held.release(&tx);
+        held.forward(&tx, MouseButton::Left, ButtonState::Released);
+        for button in [MouseButton::Left, MouseButton::X2] {
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                InputEvent::MouseButton {
+                    button,
+                    state: ButtonState::Released
+                }
+            );
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    // Query only this process's registrations. No hook, visible window or synthetic input.
+    #[test]
+    fn client_keeps_raw_mouse_without_raw_keyboard() {
+        let _event_loop = client_event_loop(EventLoop::builder().with_any_thread(true)).unwrap();
+        let mut devices = [RAWINPUTDEVICE::default(); 16];
+        let mut capacity = devices.len() as u32;
+        // SAFETY: devices has capacity initialized entries and both pointers stay
+        // valid for this synchronous query. The return value is checked before slicing.
+        let count = unsafe {
+            GetRegisteredRawInputDevices(
+                Some(devices.as_mut_ptr()),
+                &mut capacity,
+                size_of::<RAWINPUTDEVICE>() as u32,
+            )
+        };
+        assert_ne!(count, u32::MAX, "{}", std::io::Error::last_os_error());
+        let devices = &devices[..count as usize];
+        let registered = |usage| {
+            devices
+                .iter()
+                .any(|d| d.usUsagePage == 1 && d.usUsage == usage)
+        };
+        assert!(registered(2), "missing raw mouse: {devices:?}");
+        assert!(
+            !registered(6),
+            "raw keyboard conflicts with the hook: {devices:?}"
+        );
+    }
 }

@@ -111,7 +111,11 @@ impl LauncherUI {
                         .font_data
                         .insert(name.to_owned(), egui::FontData::from_owned(bytes).into());
                     if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                        prop.push(name.to_owned());
+                        if name == "win_segoe_ui" {
+                            prop.insert(0, name.to_owned());
+                        } else {
+                            prop.push(name.to_owned());
+                        }
                     }
                     if name == "win_segoe_sym" {
                         if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
@@ -129,32 +133,46 @@ impl LauncherUI {
     pub fn setup_theme(ctx: &egui::Context) {
         Self::configure_fonts(ctx);
         let mut visuals = egui::Visuals::dark();
-        visuals.override_text_color = Some(Color32::from_rgb(248, 250, 252));
-        visuals.panel_fill = Color32::from_rgb(12, 10, 20); // #0c0a14
+        visuals.override_text_color = Some(Color32::from_rgb(233, 230, 242));
+        visuals.panel_fill = Color32::from_rgb(15, 14, 21); // #0c0a14
         visuals.window_fill = Color32::from_rgb(20, 18, 34); // #141222
         visuals.extreme_bg_color = Color32::from_rgb(10, 8, 16);
         visuals.faint_bg_color = Color32::from_rgb(30, 26, 48);
 
         // Кнопки и поля ввода по умолчанию
         visuals.widgets.inactive.bg_fill = Color32::from_rgb(26, 23, 42);
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0f32, Color32::from_rgb(46, 41, 78));
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0f32, Color32::from_rgb(54, 48, 71));
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0f32, Color32::from_rgb(226, 232, 240));
         visuals.widgets.inactive.rounding = Rounding::same(6.0);
 
         visuals.widgets.hovered.bg_fill = Color32::from_rgb(42, 36, 68);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0f32, Color32::from_rgb(124, 58, 237));
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0f32, Color32::from_rgb(100, 77, 157));
         visuals.widgets.hovered.fg_stroke = Stroke::new(1.0f32, Color32::from_rgb(255, 255, 255));
         visuals.widgets.hovered.rounding = Rounding::same(6.0);
 
-        visuals.widgets.active.bg_fill = Color32::from_rgb(124, 58, 237);
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0f32, Color32::from_rgb(139, 92, 246));
+        visuals.widgets.active.bg_fill = Color32::from_rgb(100, 77, 157);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0f32, Color32::from_rgb(142, 117, 204));
         visuals.widgets.active.fg_stroke = Stroke::new(1.0f32, Color32::from_rgb(255, 255, 255));
         visuals.widgets.active.rounding = Rounding::same(6.0);
 
-        visuals.selection.bg_fill = Color32::from_rgb(124, 58, 237);
+        visuals.selection.bg_fill = Color32::from_rgb(100, 77, 157);
         visuals.selection.stroke = Stroke::new(1.0f32, Color32::from_rgb(167, 139, 250));
 
+        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgba_unmultiplied(151, 132, 195, 32);
+        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(151, 132, 195, 55);
+        visuals.widgets.active.weak_bg_fill = Color32::from_rgba_unmultiplied(151, 132, 195, 75);
         ctx.set_visuals(visuals);
+        ctx.style_mut(|style| {
+            for role in [
+                egui::TextStyle::Body,
+                egui::TextStyle::Button,
+                egui::TextStyle::Monospace,
+            ] {
+                if let Some(font) = style.text_styles.get_mut(&role) {
+                    font.size = 15.;
+                }
+            }
+        });
     }
 
     /// Отрисовка основного окна лаунчера с боковой панелью навигации (Parsec / Moonlight style)
@@ -177,171 +195,86 @@ impl LauncherUI {
         if quick_start {
             self.active_tab = LauncherTab::Host;
         }
-        let is_hosting = self.host_server_info.as_ref().is_some_and(|i| i.is_running);
-        let has_client = self
-            .host_server_info
-            .as_ref()
-            .is_some_and(|i| i.client_addr.is_some());
 
-        egui::SidePanel::left("rw_sidebar")
+        egui::SidePanel::left("launcher_nav")
             .resizable(false)
-            .exact_width(216.0)
+            .exact_width(196.)
             .frame(
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(16, 13, 27))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 31, 58)))
-                    .inner_margin(egui::Margin::symmetric(14.0, 16.0)),
+                    .fill(Color32::from_rgb(20, 18, 29))
+                    .inner_margin(egui::Margin::symmetric(14., 28.)),
             )
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("REMOTE-WARD")
-                        .size(18.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                );
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("v0.1.0")
-                            .size(10.5)
-                            .color(Color32::from_rgb(148, 163, 184)),
-                    );
-                    ui.label(
-                        RichText::new("ULTRA LOW LATENCY")
-                            .size(10.0)
-                            .strong()
-                            .color(Color32::from_rgb(167, 139, 250)),
-                    );
-                });
-
-                ui.add_space(12.0);
-
-                // Живой статус системы
-                let (status_text, status_color) = if self.connecting_addr.is_some() {
-                    ("ПОДКЛЮЧЕНИЕ...", Color32::from_rgb(250, 204, 21))
-                } else if has_client {
-                    ("СТРИМИНГ ХОСТА", Color32::from_rgb(96, 165, 250))
-                } else if is_hosting {
-                    ("ХОСТ АКТИВЕН", Color32::from_rgb(52, 211, 153))
-                } else {
-                    ("ГОТОВ К РАБОТЕ", Color32::from_rgb(52, 211, 153))
-                };
-
-                egui::Frame::none()
-                    .fill(Color32::from_rgb(24, 20, 40))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(46, 41, 78)))
-                    .rounding(Rounding::same(6.0))
-                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            draw_status_dot(ui, status_color, 4.0);
-                            ui.label(
-                                RichText::new(status_text)
-                                    .size(10.5)
-                                    .strong()
-                                    .color(status_color),
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 8.;
+                    for (tab, title) in [
+                        (LauncherTab::Connect, "Подключение"),
+                        (LauncherTab::Host, "Хост"),
+                        (LauncherTab::Settings, "Настройки"),
+                        (LauncherTab::Diagnostics, "Диагностика"),
+                    ] {
+                        let selected = self.active_tab == tab;
+                        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 46.));
+                        let response = nav_button(ui, rect, title);
+                        if selected || response.hovered() {
+                            ui.painter().rect_filled(
+                                rect,
+                                9.,
+                                if selected {
+                                    Color32::from_rgba_unmultiplied(126, 99, 183, 41)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(160, 139, 220, 26)
+                                },
                             );
-                        });
-                    });
-
-                ui.add_space(18.0);
-                ui.label(
-                    RichText::new("НАВИГАЦИЯ")
-                        .size(10.0)
-                        .strong()
-                        .color(Color32::from_rgb(100, 116, 139)),
-                );
-                ui.add_space(6.0);
-
-                let nav_items = [
-                    (LauncherTab::Connect, "Подключение", "Поиск ПК и вход"),
-                    (LauncherTab::Host, "Хост-сервер", "Запуск по F5"),
-                    (LauncherTab::Settings, "Настройки", "CAS, кодек, FPS, звук"),
-                    (LauncherTab::Diagnostics, "Диагностика", "Железо и логи"),
-                ];
-
-                for (tab, title, subtitle) in nav_items {
-                    let selected = self.active_tab == tab;
-                    let fill = if selected {
-                        Color32::from_rgb(44, 32, 82)
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let stroke = if selected {
-                        Stroke::new(1.0_f32, Color32::from_rgb(124, 58, 237))
-                    } else {
-                        Stroke::NONE
-                    };
-                    let frame = egui::Frame::none()
-                        .fill(fill)
-                        .stroke(stroke)
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(title).size(13.5).strong().color(
-                                    if selected {
-                                        Color32::WHITE
-                                    } else {
-                                        Color32::from_rgb(203, 213, 225)
-                                    },
-                                ));
-                                ui.label(
-                                    RichText::new(subtitle)
-                                        .size(10.5)
-                                        .color(Color32::from_rgb(148, 163, 184)),
-                                );
-                            });
-                        })
-                        .response;
-
-                    if nav_button(ui, frame.rect, title).clicked() {
-                        self.active_tab = tab;
-                        if tab == LauncherTab::Host {
-                            config.is_host_mode = true;
-                            config.save();
-                        } else if tab == LauncherTab::Connect {
-                            config.is_host_mode = false;
-                            config.save();
+                        }
+                        let edge = if selected {
+                            115
+                        } else if response.hovered() {
+                            82
+                        } else {
+                            41
+                        };
+                        ui.painter().rect_stroke(
+                            rect,
+                            9.,
+                            Stroke::new(
+                                1.0f32,
+                                Color32::from_rgba_unmultiplied(177, 154, 219, edge),
+                            ),
+                        );
+                        ui.painter().text(
+                            rect.left_center() + egui::vec2(18., 0.),
+                            egui::Align2::LEFT_CENTER,
+                            title,
+                            egui::FontId::proportional(16.),
+                            if selected {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(209, 210, 231)
+                            },
+                        );
+                        if response.clicked() {
+                            self.active_tab = tab;
+                            if matches!(tab, LauncherTab::Host | LauncherTab::Connect) {
+                                config.is_host_mode = tab == LauncherTab::Host;
+                                config.save();
+                            }
                         }
                     }
-                    ui.add_space(4.0);
-                }
-
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    if let Some(ref vpn_ip) = self.cached_vpn_ip {
-                        ui.label(
-                            RichText::new(format!("VPN: {}", vpn_ip))
-                                .size(10.5)
-                                .color(Color32::from_rgb(167, 139, 250)),
-                        );
+                    if self.active_tab != LauncherTab::Host
+                        && self.host_server_info.as_ref().is_some_and(|h| h.is_running)
+                    {
+                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                            ui.colored_label(Color32::from_rgb(133, 188, 168), "Хост активен");
+                        });
                     }
-                    ui.label(
-                        RichText::new(format!("IP: {}", self.cached_local_ip))
-                            .size(10.5)
-                            .color(Color32::from_rgb(100, 116, 139)),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "{} • {} Mbps • {} FPS",
-                            match config.preferred_codec {
-                                core_protocol::VideoCodec::H264 => "H.264",
-                                core_protocol::VideoCodec::HEVC => "HEVC",
-                            },
-                            config.bitrate_mbps,
-                            config.target_fps
-                        ))
-                        .size(10.5)
-                        .color(Color32::from_rgb(148, 163, 184)),
-                    );
                 });
             });
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(12, 10, 20))
+                    .fill(Color32::from_rgb(15, 14, 21))
                     .inner_margin(egui::Margin::symmetric(22.0, 18.0)),
             )
             .show(ctx, |ui| match self.active_tab {
@@ -373,7 +306,7 @@ impl LauncherUI {
         if let Some(ref target) = self.connecting_addr {
             egui::Frame::none()
                 .fill(Color32::from_rgb(30, 22, 54))
-                .stroke(Stroke::new(1.0f32, Color32::from_rgb(139, 92, 246)))
+                .stroke(Stroke::new(1.0f32, Color32::from_rgb(142, 117, 204)))
                 .rounding(Rounding::same(8.0))
                 .inner_margin(12.0)
                 .show(ui, |ui| {
@@ -381,13 +314,9 @@ impl LauncherUI {
                         ui.spinner();
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new(format!(
-                                "Подключение к хост-серверу {}... Инициализация видеопотока...",
-                                target
-                            ))
-                            .size(13.0)
-                            .strong()
-                            .color(Color32::from_rgb(216, 180, 254)),
+                            RichText::new(format!("Подключение к {}…", target))
+                                .size(14.0)
+                                .color(Color32::from_rgb(216, 180, 254)),
                         );
                     });
                 });
@@ -407,16 +336,15 @@ impl LauncherUI {
                         ui.label(
                             RichText::new("!")
                                 .size(14.0)
-                                .strong()
                                 .color(Color32::from_rgb(248, 113, 113)),
                         );
                         ui.label(
                             RichText::new(err)
                                 .color(Color32::from_rgb(252, 165, 165))
-                                .size(12.0),
+                                .size(14.0),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button(RichText::new("×").size(12.0)).clicked() {
+                            if ui.button(RichText::new("×").size(14.0)).clicked() {
                                 clear_error = true;
                             }
                         });
@@ -482,10 +410,7 @@ impl LauncherUI {
             }
             true
         } else {
-            self.error_message = Some(
-                "Укажите корректный Auth Token хоста (16-символьный hex с вкладки «Хост-сервер»)"
-                    .to_string(),
-            );
+            self.error_message = Some("Проверьте токен доступа хоста".to_string());
             false
         }
     }
@@ -497,43 +422,15 @@ impl LauncherUI {
     ) -> LauncherAction {
         let mut action = LauncherAction::None;
 
-        ui.label(
-            RichText::new("ОБНАРУЖЕНИЕ ХОСТОВ В ЛОКАЛЬНОЙ СЕТИ")
-                .size(12.0)
-                .strong()
-                .color(Color32::from_rgb(148, 163, 184)),
-        );
-        ui.add_space(6.0);
-
+        ui.add_space(12.);
+        ui.label(RichText::new("В сети").size(21.));
+        ui.add_space(14.);
         let discovered = self.discovery.get_active_hosts();
-
         if discovered.is_empty() {
-            egui::Frame::none()
-                .fill(Color32::from_rgb(18, 16, 28))
-                .stroke(Stroke::new(1.0f32, Color32::from_rgb(38, 34, 60)))
-                .rounding(Rounding::same(8.0))
-                .inner_margin(16.0)
-                .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(12.0);
-                        ui.spinner();
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new("Поиск хост-серверов в домашней сети...")
-                                .size(13.0)
-                                .color(Color32::from_rgb(203, 213, 225)),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(
-                                "Убедитесь, что приложение запущено на втором ПК во вкладке «Хост-сервер».",
-                            )
-                            .size(11.0)
-                            .color(Color32::from_rgb(148, 163, 184)),
-                        );
-                        ui.add_space(12.0);
-                    });
-                });
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Поиск компьютеров…");
+            });
         } else {
             for host in discovered {
                 let card_res = self.draw_host_card(ui, &host);
@@ -547,248 +444,82 @@ impl LauncherUI {
             }
         }
 
-        ui.add_space(14.0);
-
-        // Секция ручного ввода адреса
-        ui.label(
-            RichText::new("РУЧНОЙ ВВОД АДРЕСА (LAN / TAILSCALE VPN)")
-                .size(12.0)
-                .strong()
-                .color(Color32::from_rgb(148, 163, 184)),
-        );
-        ui.add_space(6.0);
-
-        ui.horizontal(|ui| {
-            let text_w = (ui.available_width() - 80.0).max(120.0);
-            let text_edit = ui.add_sized(
-                [text_w, 32.0],
-                egui::TextEdit::singleline(&mut self.manual_ip_input)
-                    .hint_text("Например: 100.x.y.z (Tailscale) или 192.168.1.4"),
-            );
-
-            if text_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                if let Some(addr) = self.parse_manual_endpoint() {
-                    if self.ensure_valid_auth_token(config) {
-                        config.record_ip(&self.manual_ip_input);
-                        action = LauncherAction::Connect(addr);
-                    }
-                } else {
-                    self.error_message = Some(
-                        "Неверный формат адреса хоста. Ожидается IP (например 100.x.y.z или 192.168.1.4) или host:порт".to_string(),
-                    );
-                }
-            }
-
-            let is_connecting = self.connecting_addr.is_some();
-            let connect_btn = ui.add_enabled(
-                !is_connecting,
-                egui::Button::new(RichText::new("Вход").strong()).min_size(egui::vec2(68.0, 32.0)),
-            );
-            if connect_btn.clicked() {
-                if let Some(addr) = self.parse_manual_endpoint() {
-                    if self.ensure_valid_auth_token(config) {
-                        config.record_ip(&self.manual_ip_input);
-                        action = LauncherAction::Connect(addr);
-                    }
-                } else {
-                    self.error_message = Some(
-                        "Неверный формат адреса хоста. Ожидается IP (например 100.x.y.z или 192.168.1.4) или host:порт".to_string(),
-                    );
-                }
-            }
-        });
-
-        // Валидация синтаксиса в реальном времени (строго без блокирующего DNS на UI-потоке)
-        let trimmed_input = self.manual_ip_input.trim();
-        if !trimmed_input.is_empty() {
-            if let Some(resolved) = self.parse_manual_endpoint() {
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(format!("OK: Адрес для подключения: {}", resolved))
-                        .size(11.0)
-                        .color(Color32::from_rgb(52, 211, 153)),
-                );
-            } else {
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("!: Ожидается IPv4, IPv6 или host (по умолчанию порт 48001)")
-                        .size(11.0)
-                        .color(Color32::from_rgb(251, 191, 36)),
-                );
-            }
-        }
-
-        // Быстрые подсказки недавних IP
-        if !config.recent_ips.is_empty() {
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Недавние:")
-                        .size(11.0)
-                        .color(Color32::from_rgb(100, 116, 139)),
-                );
-                for ip in &config.recent_ips {
-                    if ui.link(RichText::new(ip).size(11.0)).clicked() {
-                        self.manual_ip_input = ip.clone();
-                    }
-                }
-            });
-        }
-
-        ui.add_space(12.0);
-
-        // Секция Auth Token хоста
-        ui.label(
-            RichText::new("ТОКЕН ДОСТУПА (AUTH TOKEN)")
-                .size(12.0)
-                .strong()
-                .color(Color32::from_rgb(148, 163, 184)),
-        );
-        ui.add_space(4.0);
-
-        let token_w = ui.available_width().max(120.0);
-        let token_edit = ui.add_sized(
-            [token_w, 30.0],
-            egui::TextEdit::singleline(&mut self.auth_token_input)
-                .font(egui::TextStyle::Monospace)
-                .hint_text("16-символьный hex токен со вкладки «Хост-сервер»"),
-        );
-
-        if let Some(parsed_token) =
-            host_server::HostConfig::parse_auth_token_str(&self.auth_token_input)
-        {
-            if token_edit.changed() && config.auth_token != parsed_token {
-                config.auth_token = parsed_token;
-                config.save();
-            }
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new("OK: Токен валиден и сохранен в remote_ward_config.json")
-                    .size(11.0)
-                    .color(Color32::from_rgb(52, 211, 153)),
-            );
-        } else {
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new(
-                    "!: Неверный токен (скопируйте 16-символьный hex с вкладки «Хост-сервер»)",
-                )
-                .size(11.0)
-                .color(Color32::from_rgb(251, 191, 36)),
-            );
-        }
-
         action
     }
-
     fn draw_connect_right_column(
         &mut self,
         ui: &mut egui::Ui,
         config: &mut AppConfig,
     ) -> LauncherAction {
         let mut action = LauncherAction::None;
-
-        ui.label(
-            RichText::new("АКТИВНЫЙ ПРОФИЛЬ")
-                .size(12.0)
-                .strong()
-                .color(Color32::from_rgb(148, 163, 184)),
-        );
-        ui.add_space(8.0);
-
+        ui.add_space(12.);
         egui::Frame::none()
-            .fill(Color32::from_rgb(20, 18, 32))
-            .stroke(Stroke::new(1.0f32, Color32::from_rgb(46, 41, 78)))
-            .rounding(Rounding::same(8.0))
-            .inner_margin(12.0)
+            .fill(Color32::from_rgba_unmultiplied(34, 30, 45, 154))
+            .rounding(14.)
+            .inner_margin(22.)
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(&config.quality_preset)
-                            .size(13.0)
-                            .strong()
-                            .color(Color32::from_rgb(248, 250, 252)),
-                    );
-                    if ui.button(RichText::new("Настроить").size(11.5)).clicked() {
-                        self.active_tab = LauncherTab::Settings;
+                let w = ui.available_width();
+                ui.spacing_mut().item_spacing.y = 10.;
+                ui.label(RichText::new("По адресу").size(21.));
+                ui.add_space(8.);
+                ui.label("Адрес компьютера");
+                let addr = ui.add_sized(
+                    [w, 38.],
+                    egui::TextEdit::singleline(&mut self.manual_ip_input)
+                        .hint_text("IP или имя хоста")
+                        .vertical_align(egui::Align::Center),
+                );
+                ui.label("Токен доступа");
+                let token = ui.add_sized(
+                    [w, 38.],
+                    egui::TextEdit::singleline(&mut self.auth_token_input)
+                        .font(egui::TextStyle::Monospace)
+                        .vertical_align(egui::Align::Center),
+                );
+                if token.changed() {
+                    if let Some(value) =
+                        host_server::HostConfig::parse_auth_token_str(&self.auth_token_input)
+                    {
+                        if config.auth_token != value {
+                            config.auth_token = value;
+                            config.save();
+                        }
                     }
-                });
-
-                ui.add_space(6.0);
-                let codec_label = match config.preferred_codec {
-                    core_protocol::VideoCodec::HEVC => "HEVC (H.265)",
-                    _ => "H.264 (NVENC)",
-                };
-                let fastsync_label = if config.fastsync_tearing && self.tearing_supported {
-                    "FastSync ON"
-                } else {
-                    "VSync"
-                };
-                let cas_pct = (config.cas_sharpening * 100.0).round() as u32;
-                let audio_label = if config.audio_enabled {
-                    "Звук ON"
-                } else {
-                    "Звук OFF"
-                };
-
-                ui.label(
-                    RichText::new(format!(
-                        "{} • {} Мбит/с • {} FPS",
-                        codec_label, config.bitrate_mbps, config.target_fps
-                    ))
-                    .size(12.0)
-                    .color(Color32::from_rgb(192, 132, 252)),
-                );
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(format!(
-                        "{} • CAS {}% • {}",
-                        fastsync_label, cas_pct, audio_label
-                    ))
-                    .size(11.0)
-                    .color(Color32::from_rgb(148, 163, 184)),
-                );
-            });
-
-        ui.add_space(16.0);
-
-        // Большая кнопка подключения
-        let is_connecting = self.connecting_addr.is_some();
-        let btn_text = if is_connecting {
-            "ПОДКЛЮЧЕНИЕ К ХОСТУ..."
-        } else {
-            "ПОДКЛЮЧИТЬСЯ К ХОСТУ"
-        };
-
-        let primary_connect = ui.add_sized(
-            [ui.available_width(), 44.0],
-            egui::Button::new(
-                RichText::new(btn_text)
-                    .size(13.5)
-                    .strong()
-                    .color(Color32::WHITE),
-            )
-            .fill(if is_connecting {
-                Color32::from_rgb(76, 50, 120)
-            } else {
-                Color32::from_rgb(124, 58, 237)
-            }),
-        );
-
-        if primary_connect.clicked() && !is_connecting {
-            if let Some(addr) = self.parse_manual_endpoint() {
-                if self.ensure_valid_auth_token(config) {
-                    config.record_ip(&self.manual_ip_input);
-                    action = LauncherAction::Connect(addr);
                 }
-            } else {
-                self.error_message = Some(
-                    "Укажите корректный IP хоста в поле ввода (например, 100.x.y.z или 192.168.1.4)".to_string(),
+                ui.add_space(6.);
+                let enter = (addr.lost_focus() || token.lost_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let submit = ui.add_sized(
+                    [w, 44.],
+                    egui::Button::new(RichText::new("Подключиться").size(16.))
+                        .fill(Color32::from_rgba_unmultiplied(98, 76, 151, 158))
+                        .stroke(Stroke::new(
+                            1.0f32,
+                            Color32::from_rgba_unmultiplied(171, 146, 216, 92),
+                        )),
                 );
-            }
-        }
-
+                if (submit.clicked() || enter) && self.connecting_addr.is_none() {
+                    if let Some(target) = self.parse_manual_endpoint() {
+                        if self.ensure_valid_auth_token(config) {
+                            config.record_ip(&self.manual_ip_input);
+                            action = LauncherAction::Connect(target);
+                        }
+                    } else {
+                        self.error_message = Some("Проверьте адрес компьютера".into());
+                    }
+                }
+                if !config.recent_ips.is_empty() {
+                    ui.add_space(6.);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Недавние");
+                        for ip in &config.recent_ips {
+                            if ui.button(ip.as_str()).clicked() {
+                                self.manual_ip_input = ip.clone();
+                            }
+                        }
+                    });
+                }
+            });
         action
     }
 
@@ -817,7 +548,7 @@ impl LauncherUI {
 
         egui::Frame::none()
             .fill(Color32::from_rgb(22, 20, 36))
-            .stroke(Stroke::new(1.0f32, Color32::from_rgb(46, 41, 78)))
+            .stroke(Stroke::new(1.0f32, Color32::from_rgb(54, 48, 71)))
             .rounding(Rounding::same(8.0))
             .inner_margin(12.0)
             .show(ui, |ui| {
@@ -828,15 +559,13 @@ impl LauncherUI {
                             ui.label(
                                 RichText::new(&host.beacon.server_name)
                                     .size(14.0)
-                                    .strong()
-                                    .color(Color32::from_rgb(248, 250, 252)),
+                                    .color(Color32::from_rgb(233, 230, 242)),
                             );
-                            draw_status_dot(ui, Color32::from_rgb(52, 211, 153), 4.0);
+                            draw_status_dot(ui, Color32::from_rgb(133, 188, 168), 4.0);
                             ui.label(
                                 RichText::new("ONLINE")
-                                    .size(10.0)
-                                    .strong()
-                                    .color(Color32::from_rgb(52, 211, 153)),
+                                    .size(14.0)
+                                    .color(Color32::from_rgb(133, 188, 168)),
                             );
                         });
 
@@ -850,13 +579,13 @@ impl LauncherUI {
                                 host.beacon.display_height,
                                 host.beacon.max_fps
                             ))
-                            .size(11.0)
-                            .color(Color32::from_rgb(148, 163, 184)),
+                            .size(14.0)
+                            .color(Color32::from_rgb(195, 190, 211)),
                         );
 
                         ui.label(
                             RichText::new(format!("GPU: {}", host.beacon.gpu_name))
-                                .size(11.0)
+                                .size(14.0)
                                 .color(Color32::from_rgb(167, 139, 250)),
                         );
                     });
@@ -865,12 +594,9 @@ impl LauncherUI {
                         let btn = ui.add_sized(
                             [110.0, 34.0],
                             egui::Button::new(
-                                RichText::new("Стримить")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
+                                RichText::new("Стримить").size(14.0).color(Color32::WHITE),
                             )
-                            .fill(Color32::from_rgb(124, 58, 237)),
+                            .fill(Color32::from_rgb(100, 77, 157)),
                         );
                         if btn.clicked() {
                             if let Ok(ip) = host.beacon.host_ip.parse::<IpAddr>() {
@@ -899,15 +625,16 @@ impl LauncherUI {
 
                 // Карточка управления хост-сервером
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(20, 18, 32))
-                    .stroke(Stroke::new(1.0f32, Color32::from_rgb(46, 41, 78)))
+                    .fill(Color32::from_rgba_unmultiplied(34, 30, 45, 154))
+                    .stroke(Stroke::new(1.0f32, Color32::from_rgb(54, 48, 71)))
                     .rounding(Rounding::same(10.0))
                     .inner_margin(24.0)
                     .show(ui, |ui| {
                         ui.set_width(card_width);
 
                         // 1. Статус службы
-                        let is_running = self.host_server_info.as_ref().is_some_and(|i| i.is_running);
+                        let is_running =
+                            self.host_server_info.as_ref().is_some_and(|i| i.is_running);
                         let client_opt = self.host_server_info.as_ref().and_then(|i| i.client_addr);
                         let frames = self
                             .host_server_info
@@ -916,32 +643,26 @@ impl LauncherUI {
 
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new("Статус службы:")
+                                RichText::new("Хост")
                                     .size(14.0)
-                                    .color(Color32::from_rgb(148, 163, 184)),
+                                    .color(Color32::from_rgb(195, 190, 211)),
                             );
                             if !is_running {
-                                let c = Color32::from_rgb(148, 163, 184);
+                                let c = Color32::from_rgb(195, 190, 211);
                                 draw_status_dot(ui, c, 4.5);
-                                ui.label(RichText::new("ОСТАНОВЛЕН").size(14.0).strong().color(c));
+                                ui.label(RichText::new("Остановлен").size(14.0).color(c));
                             } else if let Some(client_ip) = client_opt {
                                 let c = Color32::from_rgb(96, 165, 250);
                                 draw_status_dot(ui, c, 4.5);
                                 ui.label(
-                                    RichText::new(format!("СТРИМИНГ АКТИВЕН (клиент {})", client_ip))
+                                    RichText::new(format!("Подключён {}", client_ip))
                                         .size(14.0)
-                                        .strong()
                                         .color(c),
                                 );
                             } else {
-                                let c = Color32::from_rgb(52, 211, 153);
+                                let c = Color32::from_rgb(133, 188, 168);
                                 draw_status_dot(ui, c, 4.5);
-                                ui.label(
-                                    RichText::new("АКТИВЕН (ОЖИДАНИЕ КЛИЕНТА)")
-                                        .size(14.0)
-                                        .strong()
-                                        .color(c),
-                                );
+                                ui.label(RichText::new("Ожидание подключения").size(14.0).color(c));
                             }
                         });
 
@@ -952,12 +673,15 @@ impl LauncherUI {
                             let start_btn = ui.add_sized(
                                 [ui.available_width(), 44.0],
                                 egui::Button::new(
-                                    RichText::new("ЗАПУСТИТЬ ХОСТ-СЕРВЕР   [F5]")
-                                        .size(14.5)
-                                        .strong()
+                                    RichText::new("Запустить хост    F5")
+                                        .size(15.0)
                                         .color(Color32::WHITE),
                                 )
-                                .fill(Color32::from_rgb(16, 185, 129)),
+                                .fill(Color32::from_rgba_unmultiplied(47, 105, 91, 126))
+                                .stroke(Stroke::new(
+                                    1.0f32,
+                                    Color32::from_rgba_unmultiplied(117, 184, 159, 84),
+                                )),
                             );
                             highlight_focus(ui, &start_btn);
                             if start_btn.clicked() {
@@ -967,12 +691,15 @@ impl LauncherUI {
                             let stop_btn = ui.add_sized(
                                 [ui.available_width(), 44.0],
                                 egui::Button::new(
-                                    RichText::new("ОСТАНОВИТЬ ХОСТ-СЕРВЕР")
-                                        .size(14.5)
-                                        .strong()
+                                    RichText::new("Остановить хост")
+                                        .size(15.0)
                                         .color(Color32::WHITE),
                                 )
-                                .fill(Color32::from_rgb(220, 38, 38)),
+                                .fill(Color32::from_rgba_unmultiplied(123, 53, 78, 136))
+                                .stroke(Stroke::new(
+                                    1.0f32,
+                                    Color32::from_rgba_unmultiplied(209, 113, 144, 84),
+                                )),
                             );
                             highlight_focus(ui, &stop_btn);
                             if stop_btn.clicked() {
@@ -988,21 +715,24 @@ impl LauncherUI {
                         let formatted_endpoint = format!("{}:48001", self.cached_local_ip);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new("Локальный IP (LAN):")
-                                    .size(13.0)
-                                    .color(Color32::from_rgb(148, 163, 184)),
+                                RichText::new("Локальная сеть")
+                                    .size(14.0)
+                                    .color(Color32::from_rgb(195, 190, 211)),
                             );
                             ui.label(
                                 RichText::new(&formatted_endpoint)
                                     .size(14.0)
-                                    .strong()
-                                    .color(Color32::from_rgb(248, 250, 252)),
+                                    .color(Color32::from_rgb(233, 230, 242)),
                             );
                             let copied = self
                                 .copied_ip_at
                                 .is_some_and(|t| t.elapsed().as_secs_f32() < 2.0);
-                            let label = if copied { "Скопировано!" } else { "Скопировать IP" };
-                            if ui.button(RichText::new(label).size(12.0)).clicked() {
+                            let label = if copied {
+                                "Скопировано!"
+                            } else {
+                                "Копировать"
+                            };
+                            if ui.button(RichText::new(label).size(14.0)).clicked() {
                                 ui.output_mut(|o| o.copied_text = formatted_endpoint.clone());
                                 self.copied_ip_at = Some(Instant::now());
                             }
@@ -1013,15 +743,14 @@ impl LauncherUI {
                             let vpn_endpoint = format!("{}:48001", vpn_ip);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    RichText::new("VPN / Tailscale IP:")
-                                        .size(13.0)
-                                        .color(Color32::from_rgb(148, 163, 184)),
+                                    RichText::new("VPN")
+                                        .size(14.0)
+                                        .color(Color32::from_rgb(195, 190, 211)),
                                 );
                                 ui.label(
                                     RichText::new(&vpn_endpoint)
                                         .size(14.0)
-                                        .strong()
-                                        .color(Color32::from_rgb(52, 211, 153)),
+                                        .color(Color32::from_rgb(133, 188, 168)),
                                 );
                                 let copied = self
                                     .copied_vpn_at
@@ -1029,42 +758,31 @@ impl LauncherUI {
                                 let label = if copied {
                                     "Скопировано!"
                                 } else {
-                                    "Скопировать VPN"
+                                    "Копировать"
                                 };
-                                if ui.button(RichText::new(label).size(12.0)).clicked() {
+                                if ui.button(RichText::new(label).size(14.0)).clicked() {
                                     ui.output_mut(|o| o.copied_text = vpn_endpoint.clone());
                                     self.copied_vpn_at = Some(Instant::now());
                                 }
                             });
-                        } else {
-                            ui.label(
-                                RichText::new(
-                                    "VPN / Tailscale IP: не обнаружен (запустите Tailscale для подключения через интернет)",
-                                )
-                                .size(11.5)
-                                .color(Color32::from_rgb(100, 116, 139)),
-                            );
                         }
 
                         if is_running {
-                            if let Some(wan_addr) = self
-                                .host_server_info
-                                .as_ref()
-                                .and_then(|i| i.public_addr)
+                            if let Some(wan_addr) =
+                                self.host_server_info.as_ref().and_then(|i| i.public_addr)
                             {
                                 let wan_str = wan_addr.to_string();
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
-                                        RichText::new("Внешний WAN IP (STUN):")
-                                            .size(13.0)
-                                            .color(Color32::from_rgb(148, 163, 184)),
+                                        RichText::new("Внешний адрес")
+                                            .size(14.0)
+                                            .color(Color32::from_rgb(195, 190, 211)),
                                     );
                                     ui.label(
                                         RichText::new(&wan_str)
                                             .size(14.0)
-                                            .strong()
-                                            .color(Color32::from_rgb(192, 132, 252)),
+                                            .color(Color32::from_rgb(193, 173, 235)),
                                     );
                                     let copied = self
                                         .copied_wan_at
@@ -1072,9 +790,9 @@ impl LauncherUI {
                                     let label = if copied {
                                         "Скопировано!"
                                     } else {
-                                        "Скопировать WAN"
+                                        "Копировать"
                                     };
-                                    if ui.button(RichText::new(label).size(12.0)).clicked() {
+                                    if ui.button(RichText::new(label).size(14.0)).clicked() {
                                         ui.output_mut(|o| o.copied_text = wan_str.clone());
                                         self.copied_wan_at = Some(Instant::now());
                                     }
@@ -1085,14 +803,8 @@ impl LauncherUI {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(format!("Передано кадров: {}", frames))
-                                        .size(12.0)
-                                        .color(Color32::from_rgb(192, 132, 252)),
-                                );
-                                ui.add_space(12.0);
-                                ui.label(
-                                    RichText::new("LAN Discovery: маяк активен (порт 48002)")
-                                        .size(12.0)
-                                        .color(Color32::from_rgb(52, 211, 153)),
+                                        .size(14.0)
+                                        .color(Color32::from_rgb(193, 173, 235)),
                                 );
                             });
                         }
@@ -1106,16 +818,15 @@ impl LauncherUI {
                         let token_hex = format!("{:016x}", active_token);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new("Токен доступа (Auth Token):")
-                                    .size(13.0)
-                                    .color(Color32::from_rgb(148, 163, 184)),
+                                RichText::new("Токен доступа")
+                                    .size(14.0)
+                                    .color(Color32::from_rgb(195, 190, 211)),
                             );
                             ui.label(
                                 RichText::new(&token_hex)
-                                    .size(13.5)
+                                    .size(14.0)
                                     .monospace()
-                                    .strong()
-                                    .color(Color32::from_rgb(250, 204, 21)),
+                                    .color(Color32::from_rgb(197, 181, 222)),
                             );
                             let copied = self
                                 .copied_token_at
@@ -1123,120 +834,58 @@ impl LauncherUI {
                             let label = if copied {
                                 "Скопировано!"
                             } else {
-                                "Скопировать токен"
+                                "Копировать"
                             };
-                            if ui.button(RichText::new(label).size(12.0)).clicked() {
+                            if ui.button(RichText::new(label).size(14.0)).clicked() {
                                 ui.output_mut(|o| o.copied_text = token_hex.clone());
                                 self.copied_token_at = Some(Instant::now());
                             }
                         });
-                        ui.label(
-                            RichText::new("Укажите этот токен на клиенте во вкладке «Подключение».")
-                                .size(11.0)
-                                .color(Color32::from_rgb(100, 116, 139)),
-                        );
 
-                    ui.add_space(14.0);
+                        ui.add_space(14.0);
 
-                    // 4. Выбор монитора и параметры захвата хоста
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Монитор для захвата:")
-                                .size(12.5)
-                                .color(Color32::from_rgb(148, 163, 184)),
-                        );
-                        let selected_label = self
-                            .cached_monitors
-                            .iter()
-                            .find(|(idx, _, _)| *idx as u32 == config.selected_monitor)
-                            .map(|(idx, w, h)| format!("Монитор #{} ({}x{})", idx, w, h))
-                            .unwrap_or_else(|| format!("Монитор #{}", config.selected_monitor));
+                        // 4. Выбор монитора и параметры захвата хоста
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Экран")
+                                    .size(14.0)
+                                    .color(Color32::from_rgb(195, 190, 211)),
+                            );
+                            let selected_label = self
+                                .cached_monitors
+                                .iter()
+                                .find(|(idx, _, _)| *idx as u32 == config.selected_monitor)
+                                .map(|(idx, w, h)| format!("Монитор #{} ({}x{})", idx, w, h))
+                                .unwrap_or_else(|| format!("Монитор #{}", config.selected_monitor));
 
-                        egui::ComboBox::from_id_salt("host_monitor_combo")
-                            .selected_text(selected_label)
-                            .show_ui(ui, |ui| {
-                                if self.cached_monitors.is_empty() {
-                                    ui.selectable_value(
-                                        &mut config.selected_monitor,
-                                        0,
-                                        "Основной монитор (#0)",
-                                    );
-                                } else {
-                                    for (idx, w, h) in &self.cached_monitors {
-                                        let idx_u32 = *idx as u32;
-                                        let label = format!("Монитор #{} ({}x{})", idx, w, h);
-                                        if ui
-                                            .selectable_value(
-                                                &mut config.selected_monitor,
-                                                idx_u32,
-                                                label,
-                                            )
-                                            .clicked()
-                                        {
-                                            config.save();
+                            egui::ComboBox::from_id_salt("host_monitor_combo")
+                                .selected_text(selected_label)
+                                .show_ui(ui, |ui| {
+                                    if self.cached_monitors.is_empty() {
+                                        ui.selectable_value(
+                                            &mut config.selected_monitor,
+                                            0,
+                                            "Основной монитор (#0)",
+                                        );
+                                    } else {
+                                        for (idx, w, h) in &self.cached_monitors {
+                                            let idx_u32 = *idx as u32;
+                                            let label = format!("Монитор #{} ({}x{})", idx, w, h);
+                                            if ui
+                                                .selectable_value(
+                                                    &mut config.selected_monitor,
+                                                    idx_u32,
+                                                    label,
+                                                )
+                                                .clicked()
+                                            {
+                                                config.save();
+                                            }
                                         }
                                     }
-                                }
-                            });
+                                });
+                        });
                     });
-
-                    ui.add_space(8.0);
-
-                    let host_codec = match config.preferred_codec {
-                        core_protocol::VideoCodec::HEVC => "HEVC / H.265",
-                        _ => "H.264",
-                    };
-                    ui.label(
-                        RichText::new(format!(
-                            "Профиль хоста: {} • {} Мбит/с • {} FPS  (меняется во вкладке «Настройки»)",
-                            host_codec, config.bitrate_mbps, config.target_fps
-                        ))
-                        .size(11.5)
-                        .color(Color32::from_rgb(148, 163, 184)),
-                    );
-
-                    ui.add_space(12.0);
-
-                    // 5. Плашка оборудования и подсистем
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new("Кодирование:")
-                                .size(11.0)
-                                .color(Color32::from_rgb(100, 116, 139)),
-                        );
-                        ui.label(
-                            RichText::new("NVIDIA NVENC Hardware (D3D11 Zero-Copy)")
-                                .size(11.0)
-                                .color(Color32::from_rgb(203, 213, 225)),
-                        );
-                    });
-
-                    ui.add_space(4.0);
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new("Захват экрана:")
-                                .size(11.0)
-                                .color(Color32::from_rgb(100, 116, 139)),
-                        );
-                        ui.label(
-                            RichText::new("Windows Graphics Capture (WGC)")
-                                .size(11.0)
-                                .color(Color32::from_rgb(203, 213, 225)),
-                        );
-                        ui.add_space(16.0);
-                        ui.label(
-                            RichText::new("Аудио:")
-                                .size(11.0)
-                                .color(Color32::from_rgb(100, 116, 139)),
-                        );
-                        ui.label(
-                            RichText::new("WASAPI Loopback 48kHz Stereo")
-                                .size(11.0)
-                                .color(Color32::from_rgb(203, 213, 225)),
-                        );
-                    });
-                });
             });
         });
 
@@ -1261,16 +910,15 @@ impl LauncherUI {
 
     fn draw_settings_video_card(&self, ui: &mut egui::Ui, config: &mut AppConfig) {
         egui::Frame::none()
-            .fill(Color32::from_rgb(20, 18, 32))
-            .stroke(Stroke::new(1.0f32, Color32::from_rgb(46, 41, 78)))
+            .fill(Color32::from_rgba_unmultiplied(34, 30, 45, 154))
+            .stroke(Stroke::new(1.0f32, Color32::from_rgb(54, 48, 71)))
             .rounding(Rounding::same(10.0))
             .inner_margin(16.0)
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new("ВИДЕО И КОДИРОВАНИЕ")
-                        .size(12.0)
-                        .strong()
-                        .color(Color32::from_rgb(192, 132, 252)),
+                    RichText::new("Видео")
+                        .size(14.0)
+                        .color(Color32::from_rgb(193, 173, 235)),
                 );
                 ui.add_space(10.0);
 
@@ -1375,23 +1023,22 @@ impl LauncherUI {
 
     fn draw_settings_render_card(&self, ui: &mut egui::Ui, config: &mut AppConfig) {
         egui::Frame::none()
-            .fill(Color32::from_rgb(20, 18, 32))
-            .stroke(Stroke::new(1.0f32, Color32::from_rgb(46, 41, 78)))
+            .fill(Color32::from_rgba_unmultiplied(34, 30, 45, 154))
+            .stroke(Stroke::new(1.0f32, Color32::from_rgb(54, 48, 71)))
             .rounding(Rounding::same(10.0))
             .inner_margin(16.0)
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new("РЕНДЕРИНГ, СЕТЬ И ЗВУК")
-                        .size(12.0)
-                        .strong()
-                        .color(Color32::from_rgb(192, 132, 252)),
+                    RichText::new("Вывод")
+                        .size(14.0)
+                        .color(Color32::from_rgb(193, 173, 235)),
                 );
                 ui.add_space(10.0);
 
                 let fs_label = if self.tearing_supported {
-                    "FastSync (минимальный инпут-лаг, AllowTearing)"
+                    "FastSync"
                 } else {
-                    "FastSync (VSync fallback — tearing не поддержан)"
+                    "FastSync недоступен"
                 };
                 if ui
                     .checkbox(&mut config.fastsync_tearing, fs_label)
@@ -1418,10 +1065,7 @@ impl LauncherUI {
                 ui.add_space(8.0);
 
                 if ui
-                    .checkbox(
-                        &mut config.audio_enabled,
-                        "Передача звука (WASAPI 48kHz Stereo)",
-                    )
+                    .checkbox(&mut config.audio_enabled, "Передавать звук")
                     .changed()
                 {
                     config.save();
@@ -1432,17 +1076,16 @@ impl LauncherUI {
     fn draw_diagnostics_tab(&mut self, ui: &mut egui::Ui) {
         // Верхняя карточка: система, кодеки и мониторы
         egui::Frame::none()
-            .fill(Color32::from_rgb(20, 18, 32))
-            .stroke(Stroke::new(1.0f32, Color32::from_rgb(46, 41, 78)))
+            .fill(Color32::from_rgba_unmultiplied(34, 30, 45, 154))
+            .stroke(Stroke::new(1.0f32, Color32::from_rgb(54, 48, 71)))
             .rounding(Rounding::same(10.0))
             .inner_margin(14.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("СОСТОЯНИЕ СИСТЕМЫ И АППАРАТНОГО УСКОРЕНИЯ")
-                            .size(12.0)
-                            .strong()
-                            .color(Color32::from_rgb(192, 132, 252)),
+                        RichText::new("Система")
+                            .size(14.0)
+                            .color(Color32::from_rgb(193, 173, 235)),
                     );
                 });
                 ui.add_space(8.0);
@@ -1450,21 +1093,21 @@ impl LauncherUI {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(format!("Локальный IP: {}", self.cached_local_ip))
-                            .size(12.0)
+                            .size(14.0)
                             .color(Color32::from_rgb(226, 232, 240)),
                     );
                     ui.separator();
                     let (vpn_text, vpn_color) = match self.cached_vpn_ip {
                         Some(ref ip) => (
                             format!("VPN / Tailscale IP: {}", ip),
-                            Color32::from_rgb(52, 211, 153),
+                            Color32::from_rgb(133, 188, 168),
                         ),
                         None => (
                             "VPN / Tailscale IP: не обнаружен".to_string(),
-                            Color32::from_rgb(148, 163, 184),
+                            Color32::from_rgb(195, 190, 211),
                         ),
                     };
-                    ui.label(RichText::new(vpn_text).size(12.0).color(vpn_color));
+                    ui.label(RichText::new(vpn_text).size(14.0).color(vpn_color));
                     ui.separator();
                     let fs_text = if self.tearing_supported {
                         "DXGI FastSync: Поддерживается"
@@ -1472,11 +1115,11 @@ impl LauncherUI {
                         "DXGI FastSync: Не поддерживается (VSync)"
                     };
                     let fs_color = if self.tearing_supported {
-                        Color32::from_rgb(52, 211, 153)
+                        Color32::from_rgb(133, 188, 168)
                     } else {
                         Color32::from_rgb(251, 191, 36)
                     };
-                    ui.label(RichText::new(fs_text).size(12.0).color(fs_color));
+                    ui.label(RichText::new(fs_text).size(14.0).color(fs_color));
                     ui.separator();
                     let codecs_str = if self.cached_codecs.is_empty() {
                         "не найдены".to_string()
@@ -1489,8 +1132,8 @@ impl LauncherUI {
                     };
                     ui.label(
                         RichText::new(format!("MFT Декодеры: {}", codecs_str))
-                            .size(12.0)
-                            .color(Color32::from_rgb(148, 163, 184)),
+                            .size(14.0)
+                            .color(Color32::from_rgb(195, 190, 211)),
                     );
                 });
 
@@ -1503,8 +1146,8 @@ impl LauncherUI {
                         .collect();
                     ui.label(
                         RichText::new(format!("Мониторы: {}", mons.join("  |  ")))
-                            .size(11.5)
-                            .color(Color32::from_rgb(148, 163, 184)),
+                            .size(14.0)
+                            .color(Color32::from_rgb(195, 190, 211)),
                     );
                 }
             });
@@ -1516,16 +1159,15 @@ impl LauncherUI {
         let filter_w = (ui.available_width() - 320.0).clamp(120.0, 220.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("ЖУРНАЛ СОБЫТИЙ")
-                    .size(12.0)
-                    .strong()
-                    .color(Color32::from_rgb(148, 163, 184)),
+                RichText::new("Журнал")
+                    .size(14.0)
+                    .color(Color32::from_rgb(195, 190, 211)),
             );
             ui.add_space(8.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.log_filter)
                     .desired_width(filter_w)
-                    .hint_text("Фильтр логов..."),
+                    .hint_text("Фильтр"),
             );
             if ui.button("Копировать всё").clicked() {
                 let dump = logs
@@ -1567,18 +1209,18 @@ impl LauncherUI {
                                 tracing::Level::ERROR => Color32::from_rgb(248, 113, 113),
                                 tracing::Level::WARN => Color32::from_rgb(251, 191, 36),
                                 tracing::Level::INFO => Color32::from_rgb(96, 165, 250),
-                                _ => Color32::from_rgb(148, 163, 184),
+                                _ => Color32::from_rgb(195, 190, 211),
                             };
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(format!("[{}]", entry.level))
-                                        .size(11.0)
+                                        .size(14.0)
                                         .monospace()
                                         .color(level_color),
                                 );
                                 ui.label(
                                     RichText::new(format!("{}: {}", entry.target, entry.message))
-                                        .size(11.0)
+                                        .size(14.0)
                                         .monospace()
                                         .color(Color32::from_rgb(203, 213, 225)),
                                 );
@@ -1587,7 +1229,7 @@ impl LauncherUI {
                         if shown == 0 {
                             ui.label(
                                 RichText::new("Записей нет.")
-                                    .size(11.5)
+                                    .size(14.0)
                                     .color(Color32::from_rgb(100, 116, 139)),
                             );
                         }
@@ -1779,7 +1421,7 @@ pub(crate) fn compute_connect_column_widths(avail_width: f32) -> Option<(f32, f3
     if avail_width < 600.0 {
         return None;
     }
-    const COL_GAP: f32 = 32.0;
+    const COL_GAP: f32 = 48.0;
     let usable = (avail_width - COL_GAP).max(0.0);
     let mut left = (usable * 0.56).floor().clamp(260.0, 560.0);
     let right = (usable - left).floor().max(220.0);
@@ -1802,6 +1444,43 @@ fn get_vpn_ip_string() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{compute_connect_column_widths, normalize_endpoint};
+
+    #[tokio::test]
+    async fn launcher_tabs_fit_supported_widths() {
+        use super::{AppConfig, LauncherAction, LauncherTab, LauncherUI};
+        let ctx = egui::Context::default();
+        LauncherUI::setup_theme(&ctx);
+        let mut config = AppConfig::default();
+        let mut launcher = LauncherUI::new(&config);
+        for size in [egui::vec2(880., 580.), egui::vec2(1080., 700.)] {
+            for tab in [
+                LauncherTab::Connect,
+                LauncherTab::Host,
+                LauncherTab::Settings,
+                LauncherTab::Diagnostics,
+            ] {
+                launcher.active_tab = tab;
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        assert!(matches!(
+                            launcher.draw_launcher(ctx, &mut config),
+                            LauncherAction::None
+                        ));
+                        assert!(
+                            ctx.used_rect().width() <= size.x + 1.,
+                            "{tab:?} {:?}",
+                            ctx.used_rect()
+                        );
+                    },
+                );
+                assert!(!output.shapes.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn normalize_endpoint_handles_ip_ipv6_and_hostnames() {

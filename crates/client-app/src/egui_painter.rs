@@ -281,7 +281,11 @@ impl D3D11EguiPainter {
                 )
             }
             egui::ImageData::Font(font) => {
-                let pixels: Vec<u8> = font.srgba_pixels(None).flat_map(|c| c.to_array()).collect();
+                // Preserve glyph coverage on dark surfaces; egui defaults to a 0.55 exponent that strengthens thin edges.
+                let pixels: Vec<u8> = font
+                    .srgba_pixels(Some(1.0))
+                    .flat_map(|c| c.to_array())
+                    .collect();
                 (font.size[0], font.size[1], std::borrow::Cow::Owned(pixels))
             }
         };

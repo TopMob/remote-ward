@@ -683,7 +683,13 @@ impl ApplicationHandler for RemoteWardClientApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
             // Лаунчер открывается в современном окне 1080x700 с минимальным размером 880x580
+            use winit::platform::windows::IconExtWindows;
+            let icon = winit::window::Icon::from_resource(1, None)
+                .inspect_err(|e| tracing::warn!("Failed to load app icon: {e}"))
+                .ok();
             let window_attributes = Window::default_attributes()
+                .with_window_icon(icon.clone())
+                .with_taskbar_icon(icon)
                 .with_title("Remote-Ward")
                 .with_inner_size(winit::dpi::LogicalSize::new(1080.0, 700.0))
                 .with_min_inner_size(winit::dpi::LogicalSize::new(880.0, 580.0))

@@ -47,6 +47,7 @@ pub struct LauncherUI {
     pub error_message: Option<String>,
     pub host_server_info: Option<HostLiveInfo>,
     pub show_overlay: bool,
+    pub relative_mouse: bool,
     pub connecting_addr: Option<String>,
     pub copied_ip_at: Option<Instant>,
     pub copied_wan_at: Option<Instant>,
@@ -78,6 +79,7 @@ impl LauncherUI {
             error_message: None,
             host_server_info: None,
             show_overlay: false,
+            relative_mouse: true,
             connecting_addr: None,
             copied_ip_at: None,
             copied_wan_at: None,
@@ -169,6 +171,12 @@ impl LauncherUI {
             self.last_net_refresh = Instant::now();
         }
 
+        let quick_start = self.host_server_info.is_none()
+            && self.connecting_addr.is_none()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5));
+        if quick_start {
+            self.active_tab = LauncherTab::Host;
+        }
         let is_hosting = self.host_server_info.as_ref().is_some_and(|i| i.is_running);
         let has_client = self
             .host_server_info
@@ -247,7 +255,7 @@ impl LauncherUI {
 
                 let nav_items = [
                     (LauncherTab::Connect, "Подключение", "Поиск ПК и вход"),
-                    (LauncherTab::Host, "Хост-сервер", "Раздача экрана"),
+                    (LauncherTab::Host, "Хост-сервер", "Запуск по F5"),
                     (LauncherTab::Settings, "Настройки", "CAS, кодек, FPS, звук"),
                     (LauncherTab::Diagnostics, "Диагностика", "Железо и логи"),
                 ];
@@ -264,7 +272,7 @@ impl LauncherUI {
                     } else {
                         Stroke::NONE
                     };
-                    let resp = egui::Frame::none()
+                    let frame = egui::Frame::none()
                         .fill(fill)
                         .stroke(stroke)
                         .rounding(Rounding::same(8.0))
@@ -286,10 +294,9 @@ impl LauncherUI {
                                 );
                             });
                         })
-                        .response
-                        .interact(egui::Sense::click());
+                        .response;
 
-                    if resp.clicked() {
+                    if nav_button(ui, frame.rect, title).clicked() {
                         self.active_tab = tab;
                         if tab == LauncherTab::Host {
                             config.is_host_mode = true;
@@ -352,7 +359,11 @@ impl LauncherUI {
                 }
             });
 
-        action
+        if quick_start {
+            LauncherAction::ToggleHostServer
+        } else {
+            action
+        }
     }
 
     fn draw_client_tab(&mut self, ui: &mut egui::Ui, config: &mut AppConfig) -> LauncherAction {
@@ -941,13 +952,14 @@ impl LauncherUI {
                             let start_btn = ui.add_sized(
                                 [ui.available_width(), 44.0],
                                 egui::Button::new(
-                                    RichText::new("ЗАПУСТИТЬ ХОСТ-СЕРВЕР")
+                                    RichText::new("ЗАПУСТИТЬ ХОСТ-СЕРВЕР   [F5]")
                                         .size(14.5)
                                         .strong()
                                         .color(Color32::WHITE),
                                 )
                                 .fill(Color32::from_rgb(16, 185, 129)),
                             );
+                            highlight_focus(ui, &start_btn);
                             if start_btn.clicked() {
                                 action = LauncherAction::ToggleHostServer;
                             }
@@ -962,6 +974,7 @@ impl LauncherUI {
                                 )
                                 .fill(Color32::from_rgb(220, 38, 38)),
                             );
+                            highlight_focus(ui, &stop_btn);
                             if stop_btn.clicked() {
                                 action = LauncherAction::ToggleHostServer;
                             }
@@ -1662,6 +1675,8 @@ impl LauncherUI {
                                 action = LauncherAction::Disconnect;
                             }
                         });
+                        ui.checkbox(&mut self.relative_mouse, "Игровая мышь (Raw Input)")
+                            .on_hover_text("Для рабочего стола отключите режим. Изменение вступит в силу после закрытия HUD.");
                     });
             });
 
@@ -1671,6 +1686,27 @@ impl LauncherUI {
     /// Неблокирующая проверка синтаксиса и нормализация адреса (`ip`, `ip:port`, `[ipv6]:port`, `hostname[:port]`)
     pub fn parse_manual_endpoint(&self) -> Option<String> {
         normalize_endpoint(&self.manual_ip_input)
+    }
+}
+
+fn nav_button(ui: &egui::Ui, rect: egui::Rect, title: &str) -> egui::Response {
+    let resp = ui.interact(
+        rect,
+        ui.make_persistent_id(("navigation", title)),
+        egui::Sense::click(),
+    );
+    highlight_focus(ui, &resp);
+    resp
+}
+
+fn highlight_focus(ui: &egui::Ui, response: &egui::Response) {
+    if response.has_focus() {
+        response.scroll_to_me(None);
+        ui.painter().rect_stroke(
+            response.rect.expand(2.0),
+            8.0,
+            Stroke::new(2.0_f32, Color32::from_rgb(125, 211, 252)),
+        );
     }
 }
 
@@ -1833,5 +1869,57 @@ mod tests {
             host_server::HostConfig::parse_auth_token_str("invalid-token"),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+    #[test]
+    fn tab_and_enter_activate_host_without_os_input() {
+        let ctx = egui::Context::default();
+        let frame = |key: Option<egui::Key>, shift: bool| {
+            let modifiers = egui::Modifiers {
+                shift,
+                ..Default::default()
+            };
+            let mut input = egui::RawInput {
+                modifiers,
+                ..Default::default()
+            };
+            if let Some(key) = key {
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    });
+                }
+            }
+            let mut result = (None, false);
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    for title in ["Client", "Host"] {
+                        let (_, rect) = ui.allocate_space(egui::vec2(100.0, 32.0));
+                        let response = nav_button(ui, rect, title);
+                        if response.has_focus() {
+                            result.0 = Some(title);
+                        }
+                        if title == "Host" {
+                            result.1 = response.clicked();
+                        }
+                    }
+                });
+            });
+            result
+        };
+        frame(None, false);
+        assert_eq!(frame(Some(egui::Key::Tab), false).0, Some("Client"));
+        assert_eq!(frame(Some(egui::Key::Tab), false).0, Some("Host"));
+        assert!(frame(Some(egui::Key::Enter), false).1);
+        frame(Some(egui::Key::Tab), true);
+        assert_eq!(frame(None, false).0, Some("Client"));
     }
 }

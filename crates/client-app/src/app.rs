@@ -1,3 +1,5 @@
+#[path = "shortcuts.rs"]
+mod shortcuts;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -94,6 +96,9 @@ pub struct RemoteWardClientApp {
     pub connecting_target: Option<String>,
     pub host_handle: Option<HostHandle>,
     pub renderer: Option<crate::renderer::D3D11Renderer>,
+    shortcuts: Option<shortcuts::ShortcutHook>,
+    hook_failed: bool,
+    mouse_captured: bool,
     pub ctrl_down: bool,
     pub shift_down: bool,
     pub held_keys: HashSet<(u16, bool)>,
@@ -136,6 +141,9 @@ impl RemoteWardClientApp {
             connecting_target: None,
             host_handle: None,
             renderer: None,
+            shortcuts: None,
+            hook_failed: false,
+            mouse_captured: false,
             ctrl_down: false,
             shift_down: false,
             held_keys: HashSet::new(),
@@ -292,7 +300,57 @@ impl RemoteWardClientApp {
         }
     }
 
+    fn sync_stream_input(&mut self) {
+        if self.launcher_ui.show_overlay
+            || !self.window.as_ref().is_some_and(Window::has_focus)
+            || self.session.is_none()
+        {
+            self.set_mouse_capture(false);
+            self.shortcuts = None;
+            self.hook_failed = false;
+            return;
+        }
+        self.set_mouse_capture(self.launcher_ui.relative_mouse);
+        if self.shortcuts.is_none() && !self.hook_failed {
+            if let (Some(hwnd), Some(session)) = (self.get_hwnd(), self.session.as_ref()) {
+                match shortcuts::ShortcutHook::install(hwnd, session.input_tx.clone()) {
+                    Ok(hook) => self.shortcuts = Some(hook),
+                    Err(e) => {
+                        self.hook_failed = true;
+                        tracing::error!("Failed to capture Windows shortcuts: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_mouse_capture(&mut self, capture: bool) {
+        if self.mouse_captured == capture {
+            return;
+        }
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let mode = if capture {
+            winit::window::CursorGrabMode::Confined
+        } else {
+            winit::window::CursorGrabMode::None
+        };
+        if let Err(e) = window.set_cursor_grab(mode) {
+            tracing::warn!("Cursor grab {mode:?}: {e}");
+            if capture {
+                self.launcher_ui.relative_mouse = false;
+                return;
+            }
+        }
+        window.set_cursor_visible(!capture);
+        self.mouse_captured = capture;
+    }
+
     fn release_held_inputs(&mut self) {
+        self.set_mouse_capture(false);
+        self.shortcuts = None;
+        self.hook_failed = false;
         if let Some(ref session) = self.session {
             for (scan_code, is_extended) in self.held_keys.drain() {
                 let _ = session.input_tx.send(InputEvent::Keyboard {
@@ -479,13 +537,10 @@ impl RemoteWardClientApp {
     fn toggle_hud_overlay(&mut self) {
         let opening = !self.launcher_ui.show_overlay;
         self.launcher_ui.show_overlay = opening;
+        self.sync_stream_input();
         if opening {
             self.release_held_inputs();
             self.last_hud_present = Instant::now() - Duration::from_millis(32);
-        }
-        if let Some(ref window) = self.window {
-            window.set_cursor_visible(true);
-            let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
         }
         if self.launcher_ui.show_overlay {
             tracing::info!("HUD Оверлей ОТКРЫТ (Ctrl+Shift+O): курсор освобожден для UI");
@@ -630,14 +685,46 @@ impl ApplicationHandler for RemoteWardClientApp {
         }
     }
 
+    fn device_event(
+        &mut self,
+        _: &ActiveEventLoop,
+        _: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        if !self.mouse_captured || self.launcher_ui.show_overlay {
+            return;
+        }
+        if let (Some(session), winit::event::DeviceEvent::MouseMotion { delta: (x, y) }) =
+            (&self.session, event)
+        {
+            let (dx, dy) = (x as i32, y as i32);
+            if dx != 0 || dy != 0 {
+                let _ = session
+                    .input_tx
+                    .send(InputEvent::MouseMoveRelative { dx, dy });
+            }
+        }
+    }
+
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        if matches!(
+            event,
+            WindowEvent::KeyboardInput {
+                is_synthetic: true,
+                ..
+            }
+        ) && self.session.is_some()
+        {
+            return;
+        }
         let is_overlay = self.launcher_ui.show_overlay;
         let is_streaming = self.session.is_some() && !is_overlay;
+        let forward_mouse = is_streaming && self.window.as_ref().is_some_and(Window::has_focus);
 
         // #25: Перехватываем Ctrl+Shift+O, Esc (при открытом оверлее) и потерю фокуса ДО egui_winit_state,
         // чтобы виджеты egui не могли поглотить системные хоткеи HUD или оставить залипшие клавиши.
@@ -663,6 +750,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                         && self.shift_down
                         && key_code == KeyCode::KeyO
                         && is_pressed
+                        && !key_event.repeat
                         && self.session.is_some()
                     {
                         self.toggle_hud_overlay();
@@ -672,6 +760,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                     if is_overlay
                         && key_code == KeyCode::Escape
                         && is_pressed
+                        && !key_event.repeat
                         && self.session.is_some()
                     {
                         self.toggle_hud_overlay();
@@ -725,7 +814,7 @@ impl ApplicationHandler for RemoteWardClientApp {
 
                     // Если мы находимся в активном стриме, обрабатываем управление и транслируем на хост
                     if let Some(ref session) = self.session {
-                        if !is_overlay {
+                        if !is_overlay && self.window.as_ref().is_some_and(Window::has_focus) {
                             // F8: Переключение активного монитора хоста
                             if key_code == KeyCode::F8 && is_pressed {
                                 if self.last_monitor_switch.elapsed() >= Duration::from_millis(300)
@@ -751,11 +840,18 @@ impl ApplicationHandler for RemoteWardClientApp {
                             if let Some((scan_code, is_extended)) = keycode_to_scancode(key_code) {
                                 let state = match key_event.state {
                                     ElementState::Pressed => {
+                                        if key_event.repeat
+                                            && !self.held_keys.contains(&(scan_code, is_extended))
+                                        {
+                                            return;
+                                        }
                                         self.held_keys.insert((scan_code, is_extended));
                                         ButtonState::Pressed
                                     }
                                     ElementState::Released => {
-                                        self.held_keys.remove(&(scan_code, is_extended));
+                                        if !self.held_keys.remove(&(scan_code, is_extended)) {
+                                            return;
+                                        }
                                         ButtonState::Released
                                     }
                                 };
@@ -772,7 +868,7 @@ impl ApplicationHandler for RemoteWardClientApp {
 
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(ref session) = self.session {
-                    if !is_overlay {
+                    if forward_mouse && !self.mouse_captured {
                         let (ox, oy, tw, th) = self.get_letterbox();
                         let (fw, fh) = if self.last_frame_size.0 > 0 && self.last_frame_size.1 > 0 {
                             (self.last_frame_size.0 as f64, self.last_frame_size.1 as f64)
@@ -800,14 +896,14 @@ impl ApplicationHandler for RemoteWardClientApp {
                 ..
             } => {
                 if let Some(ref session) = self.session {
-                    if !is_overlay {
+                    if forward_mouse {
                         let mb = match button {
                             WinitMouseButton::Left => MouseButton::Left,
                             WinitMouseButton::Right => MouseButton::Right,
                             WinitMouseButton::Middle => MouseButton::Middle,
                             WinitMouseButton::Back => MouseButton::X1,
                             WinitMouseButton::Forward => MouseButton::X2,
-                            _ => MouseButton::Left,
+                            _ => return,
                         };
 
                         let state = match btn_state {
@@ -824,7 +920,7 @@ impl ApplicationHandler for RemoteWardClientApp {
 
             WindowEvent::MouseWheel { delta, .. } => {
                 if let Some(ref session) = self.session {
-                    if !is_overlay {
+                    if forward_mouse {
                         let (delta_x, delta_y) = match delta {
                             winit::event::MouseScrollDelta::LineDelta(x, y) => {
                                 ((x * 120.0) as i16, (y * 120.0) as i16)
@@ -851,6 +947,7 @@ impl ApplicationHandler for RemoteWardClientApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.sync_stream_input();
         event_loop.set_control_flow(ControlFlow::WaitUntil(
             Instant::now() + Duration::from_millis(1),
         ));
@@ -873,6 +970,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                             let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
                         }
                         self.session = Some(session);
+                        self.sync_stream_input();
                     }
                     Err(err) => {
                         tracing::warn!("Не удалось подключиться к хосту: {}", err);
@@ -1067,6 +1165,13 @@ impl ApplicationHandler for RemoteWardClientApp {
                 self.try_recreate_renderer(false);
             }
 
+            if self
+                .host_handle
+                .as_ref()
+                .is_some_and(|h| h.task.is_finished())
+            {
+                self.host_handle = None;
+            }
             // Обновляем статус встроенного хост-сервера для отображения в UI
             if let Some(ref h) = self.host_handle {
                 let state = h.host.state();

@@ -149,16 +149,25 @@ thread_local! {
     static ROUTE: RefCell<Option<Route>> = const { RefCell::new(None) };
 }
 
-fn keyboard_focus() -> HWND {
-    let mut info = GUITHREADINFO {
-        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
+/// winit can receive events passed through by the low-level hook, including
+/// SendInput on a loopback connection. Never feed these back to the host.
+pub(super) fn injected_window_input() -> bool {
+    use windows::Win32::UI::Input::{
+        GetCurrentInputMessageSource, IMO_INJECTED, IMO_SYSTEM, INPUT_MESSAGE_SOURCE,
     };
-    // SAFETY: zero selects the foreground input queue. info is initialized with
-    // the SDK size and remains writable until the call returns.
-    if unsafe { GetGUIThreadInfo(0, &mut info) }.is_ok() {
-        return info.hwndFocus;
+    let mut source = INPUT_MESSAGE_SOURCE::default();
+    // SAFETY: both calls query the current UI thread's message. The output
+    // structure is writable and its address is only used during this call.
+    unsafe {
+        GetMessageExtraInfo().0 as usize == REMOTE_WARD_KEYBOARD_TAG
+            || (GetCurrentInputMessageSource(&mut source).is_ok()
+                && matches!(source.originId, IMO_INJECTED | IMO_SYSTEM))
     }
+}
+
+fn keyboard_focus() -> HWND {
+    // winit focus gates the worker lifetime. Check the top-level window as
+    // well, since focus loss may still be queued on the UI thread.
     // SAFETY: no pointer arguments. Compare only; never dereference the handle.
     unsafe { GetForegroundWindow() }
 }

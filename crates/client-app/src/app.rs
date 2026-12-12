@@ -767,7 +767,7 @@ impl ApplicationHandler for RemoteWardClientApp {
         }
         let is_overlay = self.launcher_ui.show_overlay;
         let is_streaming = self.session.is_some() && !is_overlay;
-        let forward_mouse = is_streaming && self.window.as_ref().is_some_and(Window::has_focus);
+        let forward_input = is_streaming && self.window.as_ref().is_some_and(Window::has_focus);
 
         // #25: Перехватываем Ctrl+Shift+O, Esc (при открытом оверлее) и потерю фокуса ДО egui_winit_state,
         // чтобы виджеты egui не могли поглотить системные хоткеи HUD или оставить залипшие клавиши.
@@ -782,12 +782,19 @@ impl ApplicationHandler for RemoteWardClientApp {
                 event: key_event, ..
             } => {
                 if let PhysicalKey::Code(key_code) = key_event.physical_key {
-                    // The hook owns physical input. Injected events passed through to
-                    // Windows can reach winit too, including our own loopback input.
-                    if self.shortcuts.is_some() && key_code != KeyCode::F8 {
-                        return;
-                    }
                     let is_pressed = key_event.state == ElementState::Pressed;
+                    if is_streaming {
+                        if !forward_input || shortcuts::injected_window_input() {
+                            return;
+                        }
+                        // A suppressed key never reaches winit. A physical key-down
+                        // here means the hook missed it (Windows can remove a slow
+                        // hook without terminating its thread). Keep this chord on
+                        // winit until all fallback keys are up, then reinstall.
+                        if is_pressed && key_code != KeyCode::F8 && self.shortcuts.is_some() {
+                            self.stop_shortcuts();
+                        }
+                    }
                     if key_code == KeyCode::ControlLeft || key_code == KeyCode::ControlRight {
                         self.ctrl_down = is_pressed;
                     }
@@ -863,7 +870,7 @@ impl ApplicationHandler for RemoteWardClientApp {
 
                     // Если мы находимся в активном стриме, обрабатываем управление и транслируем на хост
                     if let Some(ref session) = self.session {
-                        if !is_overlay && self.window.as_ref().is_some_and(Window::has_focus) {
+                        if forward_input {
                             let system_modifier = matches!(
                                 key_code,
                                 KeyCode::SuperLeft
@@ -924,7 +931,7 @@ impl ApplicationHandler for RemoteWardClientApp {
 
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(ref session) = self.session {
-                    if forward_mouse && !self.mouse_captured {
+                    if forward_input && !self.mouse_captured {
                         let (ox, oy, tw, th) = self.get_letterbox();
                         let (fw, fh) = if self.last_frame_size.0 > 0 && self.last_frame_size.1 > 0 {
                             (self.last_frame_size.0 as f64, self.last_frame_size.1 as f64)
@@ -952,7 +959,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                 ..
             } => {
                 if let Some(ref session) = self.session {
-                    if forward_mouse {
+                    if forward_input {
                         let mb = match button {
                             WinitMouseButton::Left => MouseButton::Left,
                             WinitMouseButton::Right => MouseButton::Right,
@@ -976,7 +983,7 @@ impl ApplicationHandler for RemoteWardClientApp {
 
             WindowEvent::MouseWheel { delta, .. } => {
                 if let Some(ref session) = self.session {
-                    if forward_mouse {
+                    if forward_input {
                         let (delta_x, delta_y) = match delta {
                             winit::event::MouseScrollDelta::LineDelta(x, y) => {
                                 ((x * 120.0) as i16, (y * 120.0) as i16)

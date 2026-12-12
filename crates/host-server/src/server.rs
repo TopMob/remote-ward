@@ -6,51 +6,12 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
 use core_protocol::{
-    ControlMessage, FramePacketizer, InputEvent, InputPacket, KeyboardStats, ServerHello,
-    VideoCodec, PROTOCOL_VERSION,
+    ControlMessage, FramePacketizer, InputPacket, ServerHello, VideoCodec, PROTOCOL_VERSION,
 };
 use core_transport::{CongestionConfig, CongestionController, PacedSender};
 use host_capture::{CaptureBackend, ScreenCaptureSession};
 use host_encode::NvencEncoder;
 use host_input::WindowsInputInjector;
-
-/// Owned by the control receive loop. Only authorized keyboard packets count.
-#[derive(Default)]
-struct KeyboardMonitor {
-    stats: KeyboardStats,
-    last_report: Option<Instant>,
-}
-
-impl KeyboardMonitor {
-    fn record(&mut self, event: &InputEvent, result: &Result<(), host_input::InputError>) {
-        if !matches!(event, InputEvent::Keyboard { .. }) {
-            return;
-        }
-        self.stats.received += 1;
-        match result {
-            Ok(()) => self.stats.injected += 1,
-            Err(host_input::InputError::SendInputFailed { error_code, .. }) => {
-                self.stats.failed += 1;
-                self.stats.last_error = *error_code;
-            }
-            Err(host_input::InputError::InvalidParameters(_)) => self.stats.rejected += 1,
-        }
-    }
-
-    fn report(&mut self, session_id: u64, now: Instant) -> Option<ControlMessage> {
-        if self
-            .last_report
-            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
-        {
-            return None;
-        }
-        self.last_report = Some(now);
-        Some(ControlMessage::KeyboardStats {
-            session_id,
-            stats: self.stats,
-        })
-    }
-}
 
 type FrameCallback = Arc<
     dyn Fn(
@@ -483,7 +444,6 @@ impl RemoteWardHost {
             let config_fps = self.config.fps;
             let expected_token = self.config.auth_token;
             tokio::spawn(async move {
-                let mut keyboard = KeyboardMonitor::default();
                 let mut buf = [0u8; 4096];
                 while state.is_running.load(Ordering::Relaxed) {
                     let recv_res = tokio::select! {
@@ -535,9 +495,7 @@ impl RemoteWardHost {
                                         if let Ok(input_pkt) = InputPacket::from_packet(data) {
                                             if input_pkt.session_id == active_sid {
                                                 *state.last_client_activity.lock() = Instant::now();
-                                                let result = injector.inject(&input_pkt.event);
-                                                keyboard.record(&input_pkt.event, &result);
-                                                if let Err(e) = result {
+                                                if let Err(e) = injector.inject(&input_pkt.event) {
                                                     tracing::trace!(
                                                         "Ошибка инжекции ввода: {:?}",
                                                         e
@@ -709,7 +667,6 @@ impl RemoteWardHost {
                                         state.target_fps.store(negotiated_fps, Ordering::Relaxed);
                                         paced_sender_ctrl.set_target_fps(negotiated_fps);
 
-                                        keyboard = KeyboardMonitor::default();
                                         let response = ControlMessage::ServerHello(ServerHello {
                                             server_name: "remote-ward-host".into(),
                                             server_version: "0.1.0".into(),
@@ -791,19 +748,6 @@ impl RemoteWardHost {
                                         };
                                         if let Ok(pong_bytes) = pong.to_packet() {
                                             let _ = socket.send_to(&pong_bytes, src).await;
-                                        }
-                                        if is_authorized_session {
-                                            if let Some(summary) =
-                                                keyboard.report(ping_sid, Instant::now())
-                                            {
-                                                if let Ok(bytes) = summary.to_packet() {
-                                                    if let Err(e) =
-                                                        socket.send_to(&bytes, src).await
-                                                    {
-                                                        tracing::trace!("Keyboard stats: {e}");
-                                                    }
-                                                }
-                                            }
                                         }
                                     }
 
@@ -957,9 +901,6 @@ impl RemoteWardHost {
 
         // 3. Запуск конвейера захвата и кодирования кадров
         let bitrate_kbps = self.config.bitrate_kbps;
-
-        // Канал синхронизации первого кадра
-        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<(u32, u32)>(1);
 
         // Структура исходящего кадра для развязки захвата экрана и сетевой отправки с пейсингом
         struct OutgoingVideoFrame {
@@ -1126,7 +1067,6 @@ impl RemoteWardHost {
                         state_capture
                             .display_height
                             .store(height, Ordering::Relaxed);
-                        let _ = init_tx.try_send((width, height));
                         tracing::info!(
                             "Аппаратный энкодер NVENC успешно привязан: {}x{} @ {} FPS (битрейт: {} кбит/с)",
                             width, height, current_target_fps, current_target_bitrate
@@ -1366,10 +1306,6 @@ impl RemoteWardHost {
             init_w,
             init_h
         );
-
-        if let Ok((w, h)) = init_rx.try_recv() {
-            tracing::info!("Пайплайн WGC -> NVENC активен ({}x{})", w, h);
-        }
 
         // Цикл наблюдения за переключением мониторов, закрытием WGC и восстановлением захвата
         let mut current_monitor = initial_monitor;
@@ -2069,39 +2005,6 @@ fn sync_injector_region(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn keyboard_summary_tracks_only_keyboard_results_and_limits_reports() {
-        let mut monitor = KeyboardMonitor::default();
-        let key = InputEvent::keyboard(0x38, true, false);
-        monitor.record(&InputEvent::MouseMoveRelative { dx: 1, dy: 2 }, &Ok(()));
-        monitor.record(&key, &Ok(()));
-        monitor.record(
-            &key,
-            &Err(host_input::InputError::InvalidParameters("invalid".into())),
-        );
-        monitor.record(
-            &key,
-            &Err(host_input::InputError::SendInputFailed {
-                sent: 0,
-                expected: 1,
-                error_code: 5,
-            }),
-        );
-        let now = Instant::now();
-        let expected = KeyboardStats {
-            received: 3,
-            injected: 1,
-            failed: 1,
-            rejected: 1,
-            last_error: 5,
-        };
-        assert!(
-            matches!(monitor.report(10,now),Some(ControlMessage::KeyboardStats{session_id:10,stats}) if stats==expected)
-        );
-        assert!(monitor.report(10, now).is_none());
-        assert!(monitor.report(10, now + Duration::from_secs(1)).is_some());
-    }
 
     #[test]
     fn test_wgc_nvenc_pipeline() {

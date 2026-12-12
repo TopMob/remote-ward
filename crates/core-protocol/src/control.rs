@@ -134,16 +134,6 @@ impl Default for ServerHello {
     }
 }
 
-/// Cumulative counts for one session. Never includes key identities or text.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeyboardStats {
-    pub received: u64,
-    pub injected: u64,
-    pub failed: u64,
-    pub rejected: u64,
-    pub last_error: u32,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlMessage {
     ClientHello(ClientHello),
@@ -224,13 +214,6 @@ pub enum ControlMessage {
         session_id: u64,
         enabled: bool,
     },
-
-    // Append only: bincode v1 encodes variants by position. Sent independently
-    // of Pong so an older peer can ignore this datagram without losing RTT.
-    KeyboardStats {
-        session_id: u64,
-        stats: KeyboardStats,
-    },
 }
 
 impl ControlMessage {
@@ -286,9 +269,7 @@ impl ControlMessage {
             Self::Pong { session_id, .. } => Some(*session_id),
             Self::SwitchMonitor { session_id, .. } => Some(*session_id),
             Self::SwitchMonitorAck { session_id, .. } => Some(*session_id),
-            Self::SetLocalCursor { session_id, .. } | Self::KeyboardStats { session_id, .. } => {
-                Some(*session_id)
-            }
+            Self::SetLocalCursor { session_id, .. } => Some(*session_id),
         }
     }
 }
@@ -298,7 +279,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keyboard_summary_does_not_change_v1_pong_or_previous_last_variant() {
+    fn control_message_bincode_v1_variants_roundtrip() {
         let pong = ControlMessage::Pong {
             session_id: 17,
             sequence: 42,
@@ -318,23 +299,5 @@ mod tests {
             cursor.to_bytes().unwrap(),
             bincode::serialize(&(11u32, 17u64, true)).unwrap()
         );
-
-        let stats = KeyboardStats {
-            received: 12,
-            injected: 9,
-            failed: 1,
-            rejected: 2,
-            last_error: 5,
-        };
-        let bytes = ControlMessage::KeyboardStats {
-            session_id: 17,
-            stats,
-        }
-        .to_packet()
-        .unwrap();
-        let decoded = ControlMessage::from_packet(&bytes).unwrap();
-        assert_eq!(decoded.session_id(), Some(17));
-        assert!(matches!(decoded,ControlMessage::KeyboardStats{stats:s,..} if s==stats));
-        assert!(ControlMessage::from_packet(&bytes[..bytes.len() - 1]).is_err());
     }
 }

@@ -96,7 +96,6 @@ pub struct StreamingSession {
     pub cancel_notify: Arc<Notify>,
     pub current_rtt_us: Arc<AtomicU32>,
     pub current_monitor_shared: Arc<AtomicU32>,
-    pub host_addr: SocketAddr,
 }
 
 impl StreamingSession {
@@ -2155,7 +2154,6 @@ async fn spawn_streaming_pipeline(
         cancel_notify,
         current_rtt_us,
         current_monitor_shared,
-        host_addr: host_ctrl_addr,
     })
 }
 

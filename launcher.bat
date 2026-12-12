@@ -42,14 +42,14 @@ if not defined BIN_PATH (
 
 echo [Remote-Ward] Starting Remote-Ward Client as Administrator (%BIN_PATH%)...
 if "%~1"=="" (
-    powershell -NoProfile -Command "try { $p = Start-Process -FilePath '%~dp0%BIN_PATH%' -WorkingDirectory '%~dp0' -Verb RunAs -Wait -PassThru; exit $p.ExitCode } catch { exit 1 }"
+    powershell -NoProfile -Command "try { Start-Process -FilePath '%~dp0%BIN_PATH%' -WorkingDirectory '%~dp0' -Verb RunAs -ErrorAction Stop; exit 0 } catch { exit 1 }"
 ) else (
-    powershell -NoProfile -Command "try { $p = Start-Process -FilePath '%~dp0%BIN_PATH%' -ArgumentList '%*' -WorkingDirectory '%~dp0' -Verb RunAs -Wait -PassThru; exit $p.ExitCode } catch { exit 1 }"
+    powershell -NoProfile -Command "try { Start-Process -FilePath '%~dp0%BIN_PATH%' -ArgumentList '%*' -WorkingDirectory '%~dp0' -Verb RunAs -ErrorAction Stop; exit 0 } catch { exit 1 }"
 )
 set "APP_EXIT_CODE=%ERRORLEVEL%"
 
 if %APP_EXIT_CODE% neq 0 (
-    echo [Remote-Ward] Application exited with error code: %APP_EXIT_CODE%
+    echo [Remote-Ward] Launch failed with error code: %APP_EXIT_CODE%
     pause
 )
 exit /b %APP_EXIT_CODE%

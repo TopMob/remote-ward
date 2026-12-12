@@ -25,6 +25,7 @@ type FrameCallback = Arc<
 >;
 
 pub struct HostConfig {
+    pub clipboard: bool,
     pub video_port: u16,
     pub control_port: u16,
     pub bitrate_kbps: u32,
@@ -92,6 +93,7 @@ impl Default for HostConfig {
             fps: 60,
             preferred_codec: VideoCodec::H264, // H.264 по умолчанию для гарантированной аппаратной совместимости
             monitor_index: 0,
+            clipboard: std::env::var("REMOTE_WARD_CLIPBOARD").as_deref() == Ok("1"),
             auth_token: Self::resolve_auth_token(),
         }
     }
@@ -442,6 +444,9 @@ impl RemoteWardHost {
             let paced_sender_ctrl = Arc::clone(&paced_sender);
             let nack_tx_ctrl = nack_tx;
             let config_fps = self.config.fps;
+            let share = self.config.clipboard;
+            let mut clip = None;
+            let mut clip_sid = 0;
             let expected_token = self.config.auth_token;
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
@@ -736,6 +741,22 @@ impl RemoteWardHost {
                                         }
                                     }
 
+                                    ControlMessage::Clipboard {
+                                        serial, ack, text, ..
+                                    } if share && is_authorized_session => {
+                                        if clip_sid != active_sid {
+                                            clip_sid = active_sid;
+                                            clip = Some(crate::clipboard::Exchange::new());
+                                        }
+                                        if let Some(exchange) = clip.as_mut() {
+                                            exchange.receive(serial, ack, text);
+                                            if let Ok(bytes) =
+                                                exchange.packet(active_sid).to_packet()
+                                            {
+                                                let _ = socket.send_to(&bytes, src).await;
+                                            }
+                                        }
+                                    }
                                     ControlMessage::Ping {
                                         session_id: ping_sid,
                                         sequence,

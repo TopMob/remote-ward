@@ -9,6 +9,7 @@ rust-version.workspace = true
 description = "Host streaming server combining zero-copy screen capture, NVENC, WASAPI audio, and transport"
 
 [dependencies]
+clipboard-win = "5.4"
 core-protocol = { path = "../core-protocol" }
 core-transport = { path = "../core-transport" }
 host-capture = { path = "../host-capture" }

@@ -1,4 +1,5 @@
 pub mod audio_capture;
+pub mod clipboard;
 pub mod server;
 
 pub use audio_capture::WasapiAudioCapture;

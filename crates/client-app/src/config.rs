@@ -7,6 +7,64 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+use winit::keyboard::{KeyCode, ModifiersState};
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Binding {
+    pub key: KeyCode,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl Binding {
+    pub fn new(key: KeyCode, mods: ModifiersState) -> Self {
+        Self {
+            key,
+            ctrl: mods.control_key(),
+            shift: mods.shift_key(),
+            alt: mods.alt_key(),
+        }
+    }
+
+    pub fn label(self) -> String {
+        let mut label = String::new();
+        if self.ctrl {
+            label.push_str("Ctrl+");
+        }
+        if self.shift {
+            label.push_str("Shift+");
+        }
+        if self.alt {
+            label.push_str("Alt+");
+        }
+        label.push_str(
+            format!("{:?}", self.key)
+                .trim_start_matches("Key")
+                .trim_start_matches("Digit"),
+        );
+        label
+    }
+
+    pub fn valid(self) -> bool {
+        use KeyCode::*;
+        !matches!(
+            self.key,
+            Escape
+                | ControlLeft
+                | ControlRight
+                | ShiftLeft
+                | ShiftRight
+                | AltLeft
+                | AltRight
+                | SuperLeft
+                | SuperRight
+                | Pause
+        ) && !(self.ctrl && self.alt && self.key == Delete)
+            && crate::input_mapper::keycode_to_scancode(self.key).is_some()
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -17,6 +75,16 @@ fn default_cas() -> f32 {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub menu_binding: Option<Binding>,
+    #[serde(default)]
+    pub monitor_binding: Option<Binding>,
+    #[serde(default)]
+    pub clipboard: bool,
+    #[serde(default)]
+    pub menu_key: usize,
+    #[serde(default)]
+    pub monitor_key: usize,
     pub last_host_ip: String,
     pub recent_ips: Vec<String>,
     pub quality_preset: String,
@@ -50,12 +118,79 @@ impl Default for AppConfig {
             fastsync_tearing: true,
             selected_monitor: 0,
             audio_enabled: true,
+            clipboard: false,
+            menu_binding: None,
+            monitor_binding: None,
+            menu_key: 0,
+            monitor_key: 0,
             auth_token: 0,
         }
     }
 }
 
 impl AppConfig {
+    pub const MONITOR_KEYS: &[winit::keyboard::KeyCode] = &[
+        winit::keyboard::KeyCode::F8,
+        winit::keyboard::KeyCode::F1,
+        winit::keyboard::KeyCode::F2,
+        winit::keyboard::KeyCode::F3,
+        winit::keyboard::KeyCode::F4,
+        winit::keyboard::KeyCode::F5,
+        winit::keyboard::KeyCode::F6,
+        winit::keyboard::KeyCode::F7,
+        winit::keyboard::KeyCode::F9,
+        winit::keyboard::KeyCode::F10,
+        winit::keyboard::KeyCode::F11,
+        winit::keyboard::KeyCode::F12,
+    ];
+    pub fn monitor(&self) -> Binding {
+        let keys = Self::MONITOR_KEYS;
+        self.monitor_binding
+            .filter(|b| b.valid())
+            .unwrap_or_else(|| {
+                Binding::new(
+                    keys.get(self.monitor_key).copied().unwrap_or(keys[0]),
+                    ModifiersState::empty(),
+                )
+            })
+    }
+    pub const MENU_KEYS: &[winit::keyboard::KeyCode] = &[
+        winit::keyboard::KeyCode::KeyO,
+        winit::keyboard::KeyCode::KeyA,
+        winit::keyboard::KeyCode::KeyB,
+        winit::keyboard::KeyCode::KeyC,
+        winit::keyboard::KeyCode::KeyD,
+        winit::keyboard::KeyCode::KeyE,
+        winit::keyboard::KeyCode::KeyF,
+        winit::keyboard::KeyCode::KeyG,
+        winit::keyboard::KeyCode::KeyH,
+        winit::keyboard::KeyCode::KeyI,
+        winit::keyboard::KeyCode::KeyJ,
+        winit::keyboard::KeyCode::KeyK,
+        winit::keyboard::KeyCode::KeyL,
+        winit::keyboard::KeyCode::KeyM,
+        winit::keyboard::KeyCode::KeyN,
+        winit::keyboard::KeyCode::KeyP,
+        winit::keyboard::KeyCode::KeyQ,
+        winit::keyboard::KeyCode::KeyR,
+        winit::keyboard::KeyCode::KeyS,
+        winit::keyboard::KeyCode::KeyT,
+        winit::keyboard::KeyCode::KeyU,
+        winit::keyboard::KeyCode::KeyV,
+        winit::keyboard::KeyCode::KeyW,
+        winit::keyboard::KeyCode::KeyX,
+        winit::keyboard::KeyCode::KeyY,
+        winit::keyboard::KeyCode::KeyZ,
+    ];
+    pub fn menu(&self) -> Binding {
+        let keys = Self::MENU_KEYS;
+        self.menu_binding.filter(|b| b.valid()).unwrap_or_else(|| {
+            Binding::new(
+                keys.get(self.menu_key).copied().unwrap_or(keys[0]),
+                ModifiersState::CONTROL | ModifiersState::SHIFT,
+            )
+        })
+    }
     pub fn config_path() -> PathBuf {
         PathBuf::from("remote_ward_config.json")
     }

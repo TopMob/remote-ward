@@ -40,7 +40,15 @@ pub struct HostLiveInfo {
     pub auth_token: u64,
 }
 
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub enum ShortcutAction {
+    Menu,
+    Monitor,
+}
+
 pub struct LauncherUI {
+    pub recording: Option<ShortcutAction>,
+    pub binding_error: Option<&'static str>,
     pub active_tab: LauncherTab,
     pub manual_ip_input: String,
     pub auth_token_input: String,
@@ -69,6 +77,8 @@ impl LauncherUI {
             .unwrap_or_else(|_| vec![(0, 1920, 1080)]);
         let cached_codecs = MftVideoDecoder::supported_codecs();
         Self {
+            recording: None,
+            binding_error: None,
             active_tab: if config.is_host_mode {
                 LauncherTab::Host
             } else {
@@ -229,6 +239,8 @@ impl LauncherUI {
                             theme::mix(theme::TEXT_DIM, Color32::WHITE, sel_t.max(hover_t * 0.6)),
                         );
                         if response.clicked() {
+                            self.recording = None;
+                            self.binding_error = None;
                             self.active_tab = tab;
                             if matches!(tab, LauncherTab::Host | LauncherTab::Connect) {
                                 config.is_host_mode = tab == LauncherTab::Host;
@@ -838,6 +850,56 @@ impl LauncherUI {
                 ui.add_space(12.0);
                 self.draw_settings_render_card(ui, config);
             }
+            ui.add_space(12.0);
+            theme::card(theme::CARD_PADDING).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(theme::section_title("Сочетания клавиш"));
+                ui.add_space(8.0);
+                for (action, title, binding) in [
+                    (ShortcutAction::Menu, "Меню сессии", config.menu()),
+                    (
+                        ShortcutAction::Monitor,
+                        "Следующий монитор",
+                        config.monitor(),
+                    ),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(title);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let active = self.recording == Some(action);
+                            let label = if active {
+                                "Нажмите клавиши…".to_owned()
+                            } else {
+                                binding.label()
+                            };
+                            if ui
+                                .add_sized([168.0, 28.0], egui::Button::new(label))
+                                .clicked()
+                            {
+                                self.recording = (!active).then_some(action);
+                                self.binding_error = None;
+                            }
+                        });
+                    });
+                    if self.recording == Some(action) {
+                        if let Some(message) = self.binding_error {
+                            ui.colored_label(ui.visuals().error_fg_color, message);
+                        }
+                    }
+                }
+            });
+            ui.add_space(12.0);
+            theme::card(theme::CARD_PADDING).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(theme::section_title("Прочее"));
+                ui.add_space(8.0);
+                if ui
+                    .checkbox(&mut config.clipboard, "Общий буфер обмена")
+                    .changed()
+                {
+                    config.save();
+                }
+            });
         });
     }
 
@@ -1199,7 +1261,7 @@ impl LauncherUI {
                             ui.add_space(12.0);
 
                             if ui
-                                .button(RichText::new("Монитор (F8)").size(11.0))
+                                .button(RichText::new("Следующий монитор").size(11.0))
                                 .clicked()
                             {
                                 action = LauncherAction::SwitchMonitor;

@@ -149,8 +149,7 @@ pub struct RemoteWardClientApp {
     shortcut_error: Option<String>,
     mouse_captured: bool,
     held_mouse: HeldMouseButtons,
-    pub ctrl_down: bool,
-    pub shift_down: bool,
+    modifiers: winit::keyboard::ModifiersState,
     pub last_monitor_switch: Instant,
     pub last_hud_present: Instant,
     pub last_renderer_retry: Instant,
@@ -196,8 +195,7 @@ impl RemoteWardClientApp {
             shortcut_error: None,
             mouse_captured: false,
             held_mouse: HeldMouseButtons::default(),
-            ctrl_down: false,
-            shift_down: false,
+            modifiers: Default::default(),
             last_monitor_switch: now - Duration::from_secs(1),
             last_hud_present: now - Duration::from_secs(1),
             last_renderer_retry: now - Duration::from_secs(1),
@@ -589,8 +587,7 @@ impl RemoteWardClientApp {
 
     fn toggle_hud_overlay(&mut self) {
         let opening = !self.launcher_ui.show_overlay;
-        self.ctrl_down = false;
-        self.shift_down = false;
+        self.modifiers = Default::default();
         self.launcher_ui.show_overlay = opening;
         self.sync_stream_input();
         if opening {
@@ -598,7 +595,7 @@ impl RemoteWardClientApp {
             self.last_hud_present = Instant::now() - Duration::from_millis(32);
         }
         if self.launcher_ui.show_overlay {
-            tracing::info!("HUD Оверлей ОТКРЫТ (Ctrl+Shift+O): курсор освобожден для UI");
+            tracing::info!("HUD Оверлей ОТКРЫТ: курсор освобожден для UI");
         } else {
             tracing::info!("HUD Оверлей ЗАКРЫТ: курсор возвращен в стрим");
         }
@@ -610,8 +607,7 @@ impl RemoteWardClientApp {
             notify.notify_waiters();
         }
         self.release_held_inputs();
-        self.ctrl_down = false;
-        self.shift_down = false;
+        self.modifiers = Default::default();
 
         if let Some(ref session) = self.session {
             let _ = session.control_tx.send(ControlMessage::Disconnect {
@@ -795,10 +791,11 @@ impl ApplicationHandler for RemoteWardClientApp {
         // #25: Перехватываем Ctrl+Shift+O, Esc (при открытом оверлее) и потерю фокуса ДО egui_winit_state,
         // чтобы виджеты egui не могли поглотить системные хоткеи HUD или оставить залипшие клавиши.
         match &event {
+            WindowEvent::ModifiersChanged(mods) => self.modifiers = mods.state(),
             WindowEvent::Focused(true) => self.sync_stream_input(),
             WindowEvent::Focused(false) => {
-                self.ctrl_down = false;
-                self.shift_down = false;
+                self.modifiers = Default::default();
+                self.launcher_ui.recording = None;
                 self.release_held_inputs();
             }
             WindowEvent::KeyboardInput {
@@ -810,41 +807,55 @@ impl ApplicationHandler for RemoteWardClientApp {
                         if !forward_input || shortcuts::injected_window_input() {
                             return;
                         }
-                        if key_code == KeyCode::F8 {
-                            if is_pressed
-                                && self.last_monitor_switch.elapsed() >= Duration::from_millis(300)
-                            {
-                                self.last_monitor_switch = Instant::now();
-                                if let Some(session) = &self.session {
-                                    session.switch_monitor();
-                                }
-                            }
-                        } else {
-                            self.keyboard
-                                .window_key(key_code, is_pressed, key_event.repeat);
+                        self.keyboard
+                            .window_key(key_code, is_pressed, key_event.repeat);
+                        return;
+                    }
+                    let binding = crate::config::Binding::new(key_code, self.modifiers);
+                    if let Some(action) = self.launcher_ui.recording {
+                        use crate::launcher::ShortcutAction;
+                        if !is_pressed || key_event.repeat {
+                            return;
                         }
+                        if key_code == KeyCode::Escape {
+                            self.launcher_ui.recording = None;
+                            return;
+                        }
+                        if matches!(
+                            key_code,
+                            KeyCode::ControlLeft
+                                | KeyCode::ControlRight
+                                | KeyCode::ShiftLeft
+                                | KeyCode::ShiftRight
+                                | KeyCode::AltLeft
+                                | KeyCode::AltRight
+                        ) {
+                            return;
+                        }
+                        if !binding.valid() || self.modifiers.super_key() {
+                            self.launcher_ui.binding_error = Some("Выберите другое сочетание");
+                            return;
+                        }
+                        let other = match action {
+                            ShortcutAction::Menu => self.app_config.monitor(),
+                            ShortcutAction::Monitor => self.app_config.menu(),
+                        };
+                        if binding == other {
+                            self.launcher_ui.binding_error = Some("Сочетание уже занято");
+                            return;
+                        }
+                        match action {
+                            ShortcutAction::Menu => self.app_config.menu_binding = Some(binding),
+                            ShortcutAction::Monitor => {
+                                self.app_config.monitor_binding = Some(binding)
+                            }
+                        }
+                        self.app_config.save();
+                        self.launcher_ui.recording = None;
                         return;
                     }
-                    if key_code == KeyCode::ControlLeft || key_code == KeyCode::ControlRight {
-                        self.ctrl_down = is_pressed;
-                    }
-                    if key_code == KeyCode::ShiftLeft || key_code == KeyCode::ShiftRight {
-                        self.shift_down = is_pressed;
-                    }
-
-                    if self.ctrl_down
-                        && self.shift_down
-                        && key_code == KeyCode::KeyO
-                        && is_pressed
-                        && !key_event.repeat
-                        && self.session.is_some()
-                    {
-                        self.toggle_hud_overlay();
-                        return;
-                    }
-
                     if is_overlay
-                        && key_code == KeyCode::Escape
+                        && (key_code == KeyCode::Escape || binding == self.app_config.menu())
                         && is_pressed
                         && !key_event.repeat
                         && self.session.is_some()
@@ -972,6 +983,14 @@ impl ApplicationHandler for RemoteWardClientApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.maintain_keyboard_worker();
+        if self.keyboard.take_monitor()
+            && self.last_monitor_switch.elapsed() >= Duration::from_millis(300)
+        {
+            if let Some(session) = &self.session {
+                self.last_monitor_switch = Instant::now();
+                session.switch_monitor();
+            }
+        }
         if self.keyboard.hud_requested() && !self.launcher_ui.show_overlay {
             self.toggle_hud_overlay();
         }
@@ -998,6 +1017,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                             let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
                         }
                         self.keyboard.reset();
+                        self.keyboard.configure(&self.app_config);
                         self.session = Some(session);
                         self.sync_stream_input();
                     }
@@ -1166,8 +1186,9 @@ impl ApplicationHandler for RemoteWardClientApp {
                 });
                 if let Some(ref window) = self.window {
                     window.set_title(&format!(
-                        "Remote-Ward | {} FPS [FastSync] | RTT: {:.1} мс | Декод: {:.1} мс (Ctrl+Shift+O: меню)",
-                        self.last_fps, rtt_ms, self.last_decode_ms
+                        "Remote-Ward | {} FPS [FastSync] | RTT: {:.1} мс | Декод: {:.1} мс ({}: меню)",
+                        self.last_fps, rtt_ms, self.last_decode_ms,
+                        self.app_config.menu().label()
                     ));
                 }
             }
@@ -1247,6 +1268,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                             fps: self.app_config.target_fps,
                             preferred_codec: self.app_config.preferred_codec,
                             monitor_index: self.app_config.selected_monitor,
+                            clipboard: self.app_config.clipboard,
                             auth_token: self.app_config.auth_token,
                             ..Default::default()
                         };
@@ -1570,12 +1592,24 @@ async fn spawn_streaming_pipeline(
     let is_running_ctrl_rx = Arc::clone(&is_running);
     let cancel_ctrl_rx = Arc::clone(&cancel_notify);
     let ctrl_socket_rx = Arc::clone(&control_socket);
+    let share = config.clipboard;
     let current_rtt_rx = Arc::clone(&current_rtt_us);
     tokio::spawn(async move {
         let mut buf = [0u8; 2048];
+        let mut clip = share.then(host_server::clipboard::Exchange::new);
+        let mut poll = tokio::time::interval(Duration::from_millis(120));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while is_running_ctrl_rx.load(Ordering::Acquire) {
             let recv_res = tokio::select! {
                 _ = cancel_ctrl_rx.notified() => break,
+                _ = poll.tick(), if share => {
+                    if let Some(exchange) = clip.as_mut() {
+                        if let Ok(bytes) = exchange.packet(session_id).to_packet() {
+                            let _ = ctrl_socket_rx.send_to(&bytes, host_ctrl_addr).await;
+                        }
+                    }
+                    continue;
+                }
                 res = ctrl_socket_rx.recv_from(&mut buf) => res,
             };
             match recv_res {
@@ -1588,6 +1622,13 @@ async fn spawn_streaming_pipeline(
                             continue;
                         }
                         match msg {
+                            ControlMessage::Clipboard {
+                                serial, ack, text, ..
+                            } => {
+                                if let Some(exchange) = clip.as_mut() {
+                                    exchange.receive(serial, ack, text);
+                                }
+                            }
                             ControlMessage::SwitchMonitorAck {
                                 monitor_index,
                                 width,

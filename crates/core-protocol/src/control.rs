@@ -214,6 +214,12 @@ pub enum ControlMessage {
         session_id: u64,
         enabled: bool,
     },
+    Clipboard {
+        session_id: u64,
+        serial: u64,
+        ack: u64,
+        text: Option<String>,
+    },
 }
 
 impl ControlMessage {
@@ -269,7 +275,9 @@ impl ControlMessage {
             Self::Pong { session_id, .. } => Some(*session_id),
             Self::SwitchMonitor { session_id, .. } => Some(*session_id),
             Self::SwitchMonitorAck { session_id, .. } => Some(*session_id),
-            Self::SetLocalCursor { session_id, .. } => Some(*session_id),
+            Self::Clipboard { session_id, .. } | Self::SetLocalCursor { session_id, .. } => {
+                Some(*session_id)
+            }
         }
     }
 }

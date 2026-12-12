@@ -1,3 +1,4 @@
+use crate::config::Binding;
 use crate::input_mapper::keycode_to_scancode;
 use core_protocol::InputEvent;
 use host_server::host_input::injector::REMOTE_WARD_KEYBOARD_TAG;
@@ -36,6 +37,10 @@ pub(crate) struct Report {
 }
 
 struct Route {
+    menu: Binding,
+    monitor: Binding,
+    monitor_pending: bool,
+    monitor_held: bool,
     #[cfg(test)]
     report: Report,
     tx: Option<UnboundedSender<InputEvent>>,
@@ -47,6 +52,10 @@ impl Default for Route {
         Self {
             #[cfg(test)]
             report: Report::default(),
+            menu: crate::config::AppConfig::default().menu(),
+            monitor: crate::config::AppConfig::default().monitor(),
+            monitor_pending: false,
+            monitor_held: false,
             tx: None,
             down: [[false; 256]; 2],
         }
@@ -107,22 +116,34 @@ impl Route {
         let Some(&held) = self.down[extended as usize].get(scan as usize) else {
             return false;
         };
+        let monitor_key = keycode_to_scancode(self.monitor.key) == Some((scan, extended));
+        if monitor_key && self.monitor_held {
+            self.monitor_held = is_down;
+            return true;
+        }
         if !is_down && !held {
             return false;
         }
         let ctrl = self.down[0][0x1d] || self.down[1][0x1d];
         let shift = self.down[0][0x2a] || self.down[0][0x36];
         let alt = self.down[0][0x38] || self.down[1][0x38];
-        #[cfg(test)]
         let win = self.down[1][0x5b] || self.down[1][0x5c];
-        match (scan, extended) {
-            (0x42, false) => return false, // F8 stays with winit.
-            (0x53, true) if ctrl && alt && !held => return false,
-            (0x18, false) if ctrl && shift && !held => {
+        if (scan, extended) == (0x53, true) && ctrl && alt && !held {
+            return false;
+        }
+        let matches_mods = |b: Binding| !win && (ctrl, shift, alt) == (b.ctrl, b.shift, b.alt);
+        if is_down && !held {
+            if monitor_key && matches_mods(self.monitor) {
+                self.monitor_pending = true;
+                self.monitor_held = true;
+                return true;
+            }
+            if keycode_to_scancode(self.menu.key) == Some((scan, extended))
+                && matches_mods(self.menu)
+            {
                 hud.store(true, Ordering::Release);
                 return true;
             }
-            _ => {}
         }
         let Some(tx) = &self.tx else {
             return false;
@@ -151,6 +172,8 @@ impl Route {
     }
 
     fn release(&mut self) {
+        self.monitor_pending = false;
+        self.monitor_held = false;
         let Some(tx) = self.tx.take() else {
             return;
         };
@@ -188,6 +211,16 @@ pub(super) struct Capture {
 }
 
 impl Capture {
+    pub(super) fn configure(&self, cfg: &crate::config::AppConfig) {
+        let mut route = self.route.lock();
+        route.menu = cfg.menu();
+        route.monitor = cfg.monitor();
+    }
+
+    pub(super) fn take_monitor(&self) -> bool {
+        std::mem::take(&mut self.route.lock().monitor_pending)
+    }
+
     pub(super) fn reset(&self) {
         self.pause();
         CALLBACKS.store(0, Ordering::Relaxed);
@@ -818,10 +851,43 @@ mod tests {
     }
 
     #[test]
+    fn custom_shortcuts_survive_save_and_require_exact_modifiers() {
+        use crate::config::AppConfig;
+        use winit::keyboard::ModifiersState;
+        let cfg = AppConfig {
+            menu_binding: Some(Binding::new(KeyCode::KeyM, ModifiersState::ALT)),
+            monitor_binding: Some(Binding::new(KeyCode::ArrowRight, ModifiersState::CONTROL)),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let (capture, mut rx) = setup();
+        capture.configure(&serde_json::from_str(&json).unwrap());
+        capture.window_key(KeyCode::ArrowRight, true, false);
+        capture.window_key(KeyCode::ArrowRight, false, false);
+        assert!(!capture.take_monitor());
+        for down in [true, false] {
+            assert_eq!(rx.try_recv().unwrap(), InputEvent::keyboard(0x4d, down, true));
+        }
+        capture.window_key(KeyCode::ControlLeft, true, false);
+        capture.window_key(KeyCode::ArrowRight, true, false);
+        assert!(capture.take_monitor());
+        capture.window_key(KeyCode::ArrowRight, true, true);
+        assert!(!capture.take_monitor());
+        capture.window_key(KeyCode::ControlLeft, false, false);
+        capture.window_key(KeyCode::ArrowRight, false, false);
+        capture.window_key(KeyCode::AltLeft, true, false);
+        capture.window_key(KeyCode::KeyM, true, false);
+        assert!(capture.hud_requested());
+        capture.pause();
+    }
+
+    #[test]
     fn hud_and_monitor_controls_stay_local() {
         let (capture, mut rx) = setup();
         let plain = KBDLLHOOKSTRUCT_FLAGS(0);
-        assert_eq!(invoke(WM_KEYDOWN, key(0x42, plain)), LRESULT(0));
+        assert_eq!(invoke(WM_KEYDOWN, key(0x42, plain)), LRESULT(1));
+        assert!(capture.take_monitor());
+        assert_eq!(invoke(WM_KEYUP, key(0x42, LLKHF_UP)), LRESULT(1));
         for scan in [0x1d, 0x36] {
             assert_eq!(invoke(WM_KEYDOWN, key(scan, plain)), LRESULT(1));
             assert_eq!(

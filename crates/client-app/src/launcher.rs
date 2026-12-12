@@ -1699,6 +1699,9 @@ impl LauncherUI {
                             ui.label(if report.focused { "Окно в фокусе" } else { "Нет фокуса" });
                             ui.label(if report.active { "Захват включён" } else { "Захват на паузе" });
                         });
+                        ui.label(format!("Поток {}   ·   Вход Win32 {}   ·   Доступ к состоянию {}   ·   Восстановлений {}",
+                            if report.pump_alive { "отвечает" } else { "нет сигнала" },
+                            report.callbacks, report.routed, report.repairs));
                         ui.label(format!("Вызовы хука {}   ·   Заблокировано {}   ·   Через окно {}   ·   Пропуски Win/Alt {}",
                             report.received,report.suppressed,report.fallback,report.missed));
                         ui.label(format!("Отсев по фокусу {}   ·   Программные {}   ·   Неверный код {}   ·   Занято {}",

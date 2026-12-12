@@ -55,6 +55,10 @@ pub(crate) struct Report {
     pub alt_tab: u64,
     pub fallback: u64,
     pub missed: u64,
+    pub callbacks: u64,
+    pub routed: u64,
+    pub repairs: u64,
+    pub pump_alive: bool,
     pub received: u64,
     pub focus_rejected: u64,
     pub filtered: u64,
@@ -191,13 +195,20 @@ pub(super) struct Capture {
     installed: AtomicBool,
     open_hud: AtomicBool,
     busy: AtomicU64,
+    window_presses: AtomicU64,
+    repairs: AtomicU64,
+    heartbeat: Mutex<Option<Instant>>,
     route: Mutex<Route>,
 }
 
 impl Capture {
     pub(super) fn reset(&self) {
         self.pause();
+        CALLBACKS.store(0, Ordering::Relaxed);
+        ROUTED.store(0, Ordering::Relaxed);
         self.busy.store(0, Ordering::Relaxed);
+        self.repairs.store(0, Ordering::Relaxed);
+        self.window_presses.store(0, Ordering::Relaxed);
         self.route.lock().report = Report::default();
     }
 
@@ -205,10 +216,12 @@ impl Capture {
         if !self.enabled.load(Ordering::Acquire) {
             self.route.lock().tx = Some(tx.clone());
             self.enabled.store(true, Ordering::Release);
+            MEASURING.store(true, Ordering::Release);
         }
     }
 
     pub(super) fn pause(&self) {
+        MEASURING.store(false, Ordering::Release);
         if self.enabled.swap(false, Ordering::AcqRel) {
             // Complete any in-flight send before enqueueing all releases.
             self.route.lock().release();
@@ -231,6 +244,9 @@ impl Capture {
         let Some((scan, extended)) = keycode_to_scancode(code) else {
             return;
         };
+        if down && !repeat {
+            self.window_presses.fetch_add(1, Ordering::Relaxed);
+        }
         let mut route = self.route.lock();
         if down
             && !repeat
@@ -260,6 +276,13 @@ impl Capture {
 
     pub(super) fn snapshot(&self, focused: bool, transport: &Transport) -> Report {
         Report {
+            callbacks: CALLBACKS.load(Ordering::Relaxed),
+            routed: ROUTED.load(Ordering::Relaxed),
+            repairs: self.repairs.load(Ordering::Relaxed),
+            pump_alive: self
+                .heartbeat
+                .lock()
+                .is_some_and(|last| last.elapsed().as_secs() < 2),
             installed: self.installed.load(Ordering::Acquire),
             focused,
             active: self.active(),
@@ -338,7 +361,16 @@ fn keyboard_focus() -> HWND {
     unsafe { GetForegroundWindow() }
 }
 
+// One hook per application. Count before TLS lookup to detect missing callbacks
+// separately from rejected events. Never store key identities or timestamps.
+static MEASURING: AtomicBool = AtomicBool::new(false);
+static CALLBACKS: AtomicU64 = AtomicU64::new(0);
+static ROUTED: AtomicU64 = AtomicU64::new(0);
+
 unsafe extern "system" fn callback(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if MEASURING.load(Ordering::Relaxed) {
+        CALLBACKS.fetch_add(1, Ordering::Relaxed);
+    }
     // SAFETY: Windows supplies a live KBDLLHOOKSTRUCT for HC_ACTION. No pointer escapes.
     unsafe {
         dispatch(code, w, l, keyboard_focus, || {
@@ -368,6 +400,9 @@ unsafe fn dispatch(
                 let Some((window, capture)) = slot.as_ref() else {
                     return false;
                 };
+                if MEASURING.load(Ordering::Relaxed) {
+                    ROUTED.fetch_add(1, Ordering::Relaxed);
+                }
                 // Do not inspect keys while the launcher, another app or the HUD owns input.
                 if !capture.active() {
                     return false;
@@ -473,6 +508,41 @@ impl Drop for WakeTimer {
     }
 }
 
+/// Windows may silently remove a timed-out low-level hook. Only re-register
+/// on the worker after two physical downs through winit without callback
+/// activity. A live callback (even a filtered one) rules out hook removal.
+#[derive(Default)]
+struct HookHealth {
+    previous_callbacks: u64,
+    previous_presses: u64,
+    misses: u64,
+    last_attempt: Option<Instant>,
+}
+
+impl HookHealth {
+    fn needs_repair(&mut self, now: Instant, active: bool, callbacks: u64, presses: u64) -> bool {
+        let new_presses = presses.saturating_sub(self.previous_presses);
+        let silent = callbacks == self.previous_callbacks;
+        self.previous_callbacks = callbacks;
+        self.previous_presses = presses;
+        if !active || !silent {
+            self.misses = 0;
+            return false;
+        }
+        self.misses = self.misses.saturating_add(new_presses);
+        if self.misses < 2
+            || self
+                .last_attempt
+                .is_some_and(|t| now.duration_since(t).as_secs() < 3)
+        {
+            return false;
+        }
+        self.last_attempt = Some(now);
+        self.misses = 0;
+        true
+    }
+}
+
 fn pump(active: &AtomicBool, id: &AtomicU32, capture: &Capture) -> windows::core::Result<()> {
     let mut msg = MSG::default();
     // SAFETY: initialize this thread's message queue before publishing its ID. msg is writable.
@@ -494,8 +564,10 @@ fn pump(active: &AtomicBool, id: &AtomicU32, capture: &Capture) -> windows::core
     // SAFETY: the executable module and static callback outlive the worker.
     let module = unsafe { GetModuleHandleW(None) }?;
     // SAFETY: the thread owns ROUTE and pumps messages until the RAII guard unhooks.
-    let _guard =
-        Installed(unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(callback), module, 0) }?);
+    let install =
+        || unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(callback), module, 0) }.map(Installed);
+    let mut guard = install()?;
+    let mut health = HookHealth::default();
     capture.installed.store(true, Ordering::Release);
     while active.load(Ordering::SeqCst) {
         // SAFETY: msg is writable. This thread owns no windows. GetMessage dispatches
@@ -503,6 +575,22 @@ fn pump(active: &AtomicBool, id: &AtomicU32, capture: &Capture) -> windows::core
         match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
             -1 => return Err(windows::core::Error::from_win32()),
             0 => break,
+            _ if msg.message == WM_TIMER && msg.wParam.0 == timer => {
+                let now = Instant::now();
+                *capture.heartbeat.lock() = Some(now);
+                if health.needs_repair(
+                    now,
+                    capture.active(),
+                    CALLBACKS.load(Ordering::Relaxed),
+                    capture.window_presses.load(Ordering::Relaxed),
+                ) {
+                    // Install first so a failure cannot leave a gap between hooks.
+                    // Both handles belong to this same message loop.
+                    let replacement = install()?;
+                    drop(std::mem::replace(&mut guard, replacement));
+                    capture.repairs.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             _ => {
                 // SAFETY: GetMessageW returned a valid message from this worker's queue.
                 unsafe {
@@ -548,6 +636,74 @@ mod tests {
                 || LRESULT(0),
             )
         }
+    }
+
+    #[test]
+    fn recovery_requires_silence_and_does_not_loop() {
+        let mut h = HookHealth::default();
+        let now = Instant::now();
+        assert!(!h.needs_repair(now, true, 0, 1));
+        assert!(h.needs_repair(now, true, 0, 2));
+        assert!(!h.needs_repair(now, true, 0, 5));
+        assert!(!h.needs_repair(now, true, 1, 6));
+        let later = now + std::time::Duration::from_secs(4);
+        assert!(!h.needs_repair(later, true, 1, 7));
+        assert!(!h.needs_repair(later, false, 1, 9));
+        assert!(!h.needs_repair(later, true, 1, 9));
+        assert!(h.needs_repair(later, true, 1, 11));
+    }
+
+    #[test]
+    #[ignore = "Interactive desktop only: sends one tagged F24 release, run alone"]
+    fn win32_callback_reaches_dispatch() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        let capture = Arc::new(Capture::default());
+        let mut worker = ShortcutHook::install(HWND::default(), capture.clone()).unwrap();
+        let start = Instant::now();
+        while !capture.installed.load(Ordering::Acquire)
+            && !worker.finished()
+            && start.elapsed().as_secs() < 3
+        {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(capture.installed.load(Ordering::Acquire));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        capture.reset();
+        capture.resume(&tx);
+        // Simulate two missed physical downs on the fallback path only.
+        // No physical input is captured because the test HWND is null.
+        for _ in 0..2 {
+            capture.window_key(KeyCode::SuperLeft, true, false);
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while capture.repairs.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(capture.repairs.load(Ordering::Acquire), 1);
+        let release = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_F24,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    dwExtraInfo: REMOTE_WARD_KEYBOARD_TAG,
+                    ..Default::default()
+                },
+            },
+        };
+        // SAFETY: the initialized INPUT lives for the full synchronous call.
+        let sent = unsafe { SendInput(&[release], std::mem::size_of::<INPUT>() as i32) };
+        thread::sleep(std::time::Duration::from_millis(150));
+        capture.pause();
+        let report = capture.snapshot(false, &Transport::default());
+        assert!(report.pump_alive);
+        let callbacks = CALLBACKS.load(Ordering::Relaxed);
+        let routed = ROUTED.load(Ordering::Relaxed);
+        eprintln!("sent={sent} callbacks={callbacks} routed={routed} report={report:?}");
+        assert_eq!(worker.stop(), None);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(sent, 1);
+        assert!(callbacks > 0 && routed > 0 && report.received > 0);
     }
 
     #[test]

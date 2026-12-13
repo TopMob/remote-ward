@@ -248,7 +248,17 @@ Minimum lab coverage includes NVIDIA-only, AMD discrete and APU, Intel integrate
 
 ## 8. Delivery plan
 
-Each row is a milestone. Split changes into independently testable reviews. Preserve the previous working path behind a reversible selector until the new one qualifies. Start with **P0**. Work on one milestone at a time unless explicitly requested otherwise.
+Each row is a milestone. Split changes into independently testable reviews. Preserve the previous working path behind a reversible selector until the new one qualifies. Work on one milestone at a time unless explicitly requested otherwise.
+
+### Checkpoint — P4 in progress, 2026-12-13
+
+| Area | Implemented and verified locally | Remaining evidence or work |
+|---|---|---|
+| Host | [Encoder pipeline](crates/host-encode/src/pipeline.rs) checks refresh output before accepting newly opened native BGRA and scaled NV12 routes. D3D11 tests exercise failure and fallback with test encoders. Video Processor and compute conversion run on Intel. | NVENC remains the only production encoder. Verify native, 540p and 720p refresh on NVIDIA with both capture backends. Intel conversion results establish no encoding capability. |
+| Client | [Decoder probes](crates/client-app/src/decoder/probe.rs) cache delivery paths per renderer. New profiles use Auto. Existing profiles preserve explicit preferences. The 320×240 fixture supplies a warm decode-call median and output checks. | Measure full-size throughput, latency tails and presentation. Texture delivery alone leaves acceleration unknown. |
+| Startup | [Client negotiation](crates/client-app/src/app/handshake.rs) retains v1 wire layouts. A rejected decoder open removes the selected codec and requests a fresh session on the same ports. UDP loopback covers delayed replies, cancellation, exhaustion, legacy settings and forced HEVC rejection followed by real Windows H.264 output. | v1 releases are best effort. Host media can start before client readiness. No live codec switch, transactional rollback or stream epoch exists yet. |
+
+**Resume here.** Start with §5.2 wire fixtures and a pure state machine for version selection, prepare, ready, commit and acknowledgment. Exercise duplicate, delayed, rejected and lost messages before connecting the endpoints. Keep v1 startup as a compatibility path. Gate v2 media and repair history by committed epoch and validate the first displayed refresh on each capture backend.
 
 | Phase | Prerequisite | Implementation sequence | Exit gate |
 |---|---|---|---|
@@ -267,9 +277,14 @@ Each row is a milestone. Split changes into independently testable reviews. Pres
 
 ```powershell
 cargo test --workspace --lib
-cargo test -p host-server --lib test_wgc_nvenc_pipeline -- --nocapture
+cargo test -p client-app --lib real_ -- --ignored --test-threads=1
+cargo test -p host-encode --lib processor:: -- --ignored --test-threads=1
+cargo test -p host-encode --test d3d11_pipeline -- --ignored --skip nvenc_scaled --test-threads=1
+# Additional NVIDIA checks
+cargo test -p host-encode --test d3d11_pipeline nvenc_scaled -- --ignored
+cargo test -p host-server --lib test_wgc_nvenc_pipeline -- --ignored --nocapture
 cargo test -p core-transport --test transport_stress
-cargo test -p client-app --test e2e_loopback_stress
+cargo test -p client-app --test e2e_loopback_stress --test video_baseline
 cargo build --release -p client-app -p host-server
 ```
 

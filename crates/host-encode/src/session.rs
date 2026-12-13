@@ -59,11 +59,18 @@ pub trait Encoder<T>: Send {
     ) -> Result<(bool, u64), EncodeError>;
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InputFormat {
+    Bgra,
+    Nv12,
+}
+
 pub trait EncoderFactory: Send + Sync {
     fn open(
         &self,
         device: &ID3D11Device,
         size: (u32, u32),
+        format: InputFormat,
         settings: Settings,
     ) -> Result<Box<dyn Encoder<ID3D11Texture2D>>, EncodeError>;
 }

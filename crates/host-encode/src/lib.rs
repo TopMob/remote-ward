@@ -5,7 +5,10 @@ pub use error::EncodeError;
 pub use nvenc::{EncodedFrame, NvencEncoder};
 
 mod pipeline;
+mod processor;
 mod session;
 mod worker;
 pub use pipeline::{CaptureFrame, Pipeline};
-pub use session::{AccessUnit, Encoder, EncoderFactory, FrameInfo, Generation, Output, Settings};
+pub use session::{
+    AccessUnit, Encoder, EncoderFactory, FrameInfo, Generation, InputFormat, Output, Settings,
+};

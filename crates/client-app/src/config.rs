@@ -88,6 +88,8 @@ pub struct AppConfig {
     pub last_host_ip: String,
     pub recent_ips: Vec<String>,
     pub quality_preset: String,
+    #[serde(default)]
+    pub stream_size: core_protocol::StreamSize,
     pub target_fps: u32,
     pub bitrate_mbps: u32,
     pub preferred_codec: VideoCodec,
@@ -110,6 +112,7 @@ impl Default for AppConfig {
             last_host_ip: "192.168.1.4".to_string(),
             recent_ips: vec!["192.168.1.4".to_string(), "127.0.0.1".to_string()],
             quality_preset: "Ultra (45 Mbps, 60 FPS)".to_string(),
+            stream_size: core_protocol::StreamSize::Native,
             target_fps: 60,
             bitrate_mbps: 45,
             preferred_codec: VideoCodec::H264,
@@ -408,7 +411,9 @@ mod tests {
         }"#;
         fs::write(&cfg_path, raw_json).unwrap();
 
-        let loaded = AppConfig::load_from_path(&cfg_path);
+        let mut loaded = AppConfig::load_from_path(&cfg_path);
+        assert_eq!(loaded.stream_size, core_protocol::StreamSize::Native);
+        loaded.stream_size = core_protocol::StreamSize::P540;
         assert_eq!(loaded.bitrate_mbps, 100);
         assert_eq!(loaded.target_fps, 144);
         assert_eq!(loaded.cas_sharpening, 1.0);
@@ -418,6 +423,7 @@ mod tests {
         assert!(!tmp_path.exists());
 
         let reloaded = AppConfig::load_from_path(&cfg_path);
+        assert_eq!(reloaded.stream_size, core_protocol::StreamSize::P540);
         assert_eq!(reloaded.bitrate_mbps, 100);
         assert_eq!(reloaded.target_fps, 144);
         assert_eq!(reloaded.cas_sharpening, 1.0);

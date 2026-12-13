@@ -1,7 +1,8 @@
+use crate::{processor::Processor, InputFormat};
 use crate::{
     session::Session, worker::Worker, EncodeError, EncoderFactory, FrameInfo, Output, Settings,
 };
-use core_protocol::VideoCodec;
+use core_protocol::{StreamSize, VideoCodec};
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Graphics::{
@@ -41,6 +42,8 @@ impl<'a> CaptureFrame<'a> {
 }
 
 enum Execution {
+    Scaled(Session<ID3D11Texture2D>, Processor),
+    ScaledWorker(Worker<ID3D11Texture2D>, Processor),
     Direct(Session<ID3D11Texture2D>),
     Worker(Worker<ID3D11Texture2D>, ID3D11DeviceContext),
 }
@@ -77,6 +80,7 @@ impl Cadence {
 
 pub struct Pipeline {
     cadence: Cadence,
+    limit: StreamSize,
     factories: Vec<Box<dyn EncoderFactory>>,
     active: Option<(VideoCodec, Execution)>,
     source: Option<(ID3D11Device, (u32, u32), bool)>,
@@ -97,6 +101,7 @@ impl Pipeline {
     pub fn new(factory: Box<dyn EncoderFactory>, threaded: bool) -> Self {
         Self {
             cadence: Cadence::default(),
+            limit: StreamSize::Native,
             factories: vec![factory],
             active: None,
             source: None,
@@ -108,7 +113,10 @@ impl Pipeline {
         self.factories.push(factory);
     }
     pub fn uses_worker(&self) -> bool {
-        matches!(self.active, Some((_, Execution::Worker(..))))
+        matches!(
+            self.active,
+            Some((_, Execution::Worker(..) | Execution::ScaledWorker(..)))
+        )
     }
 
     pub fn admit(&mut self, session: u64, fps: u32, timestamp_us: u64) -> bool {
@@ -124,6 +132,17 @@ impl Pipeline {
         self.idle();
         self.source = None;
     }
+    pub fn limit(&self) -> StreamSize {
+        self.limit
+    }
+
+    pub fn set_limit(&mut self, limit: StreamSize) {
+        if self.limit != limit {
+            self.idle();
+            self.limit = limit;
+        }
+    }
+
     pub fn dimensions(&self) -> Option<(u32, u32)> {
         self.source.as_ref().map(|(_, size, _)| *size)
     }
@@ -175,23 +194,75 @@ impl Pipeline {
         }
         let (device, size, reusable) = self.source.as_ref().ok_or(EncodeError::DeviceLost)?;
         self.active = None;
+        let dst = self.limit.fit(*size);
+        let processor = if dst != *size {
+            match Processor::new(device, *size, dst, settings.fps) {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    self.retry = Some((settings.codec, Instant::now() + Duration::from_secs(2)));
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        let format = if processor.is_some() {
+            InputFormat::Nv12
+        } else {
+            InputFormat::Bgra
+        };
         let mut failure = EncodeError::EncoderNotFound(settings.codec);
-        let backend =
-            self.factories
-                .iter()
-                .find_map(|factory| match factory.open(device, *size, settings) {
-                    Ok(encoder) => Some(encoder),
-                    Err(error) => {
-                        tracing::debug!(%error,"encoder candidate unavailable");
-                        failure = error;
-                        None
+        let backend = self.factories.iter().find_map(|factory| {
+            let candidate = factory
+                .open(device, dst, format, settings)
+                .and_then(|mut encoder| {
+                    // Check registration, mapping and completion on the actual NV12
+                    // surface before advertising this mode. Discard the probe unit.
+                    if let Some(p) = &processor {
+                        let mut probe = Vec::new();
+                        let (keyframe, _) = encoder.encode(p.output(), true, true, &mut probe)?;
+                        if !keyframe || probe.is_empty() {
+                            return Err(EncodeError::Unsupported("incomplete NV12 refresh"));
+                        }
                     }
+                    Ok(encoder)
                 });
+            match candidate {
+                Ok(encoder) => Some(encoder),
+                Err(error) => {
+                    tracing::debug!(%error,"encoder candidate unavailable");
+                    failure = error;
+                    None
+                }
+            }
+        });
         let Some(backend) = backend else {
             self.retry = Some((settings.codec, Instant::now() + Duration::from_secs(2)));
             return Err(failure);
         };
         let session = Session::new(backend, settings);
+        if let Some(mut processor) = processor {
+            let slots = if self.threaded && *reusable {
+                processor
+                    .worker_slots(device)
+                    .map_err(|error| {
+                        tracing::warn!(%error,"using synchronous NV12 conversion");
+                    })
+                    .ok()
+            } else {
+                None
+            };
+            let execution = match slots {
+                Some(slots) => Execution::ScaledWorker(
+                    Worker::start(session, slots).map_err(EncodeError::WorkerStart)?,
+                    processor,
+                ),
+                None => Execution::Scaled(session, processor),
+            };
+            self.active = Some((settings.codec, execution));
+            self.retry = None;
+            return Ok(());
+        }
         // Desktop Duplication must not race bitstream locking on a shared device.
         let textures = if self.threaded && *reusable {
             match worker_surfaces(device, *size) {
@@ -225,6 +296,14 @@ impl Pipeline {
         self.bind(frame)?;
         self.prepare(info.settings)?;
         let result = match &mut self.active.as_mut().unwrap().1 {
+            Execution::ScaledWorker(worker, processor) => {
+                worker.submit(info, output.clone(), |owned| {
+                    processor.convert_into(frame.texture, owned)
+                })
+            }
+            Execution::Scaled(session, processor) => processor
+                .convert(frame.texture)
+                .and_then(|surface| session.process(surface, true, info, output)),
             Execution::Direct(session) => {
                 session.process(frame.texture, frame.reusable, info, output)
             }
@@ -234,6 +313,7 @@ impl Pipeline {
                 unsafe {
                     context.CopyResource(owned, frame.texture);
                 }
+                Ok(())
             }),
         };
         if let Err(ref error) = result {

@@ -184,6 +184,7 @@ pub struct RemoteWardClientApp {
     keyboard: Arc<shortcuts::Capture>,
     shortcut_error: Option<String>,
     mouse_captured: bool,
+    cursor_in_bar: bool,
     held_mouse: HeldMouseButtons,
     modifiers: winit::keyboard::ModifiersState,
     pub last_monitor_switch: Instant,
@@ -230,6 +231,7 @@ impl RemoteWardClientApp {
             keyboard: Arc::default(),
             shortcut_error: None,
             mouse_captured: false,
+            cursor_in_bar: false,
             held_mouse: HeldMouseButtons::default(),
             modifiers: Default::default(),
             last_monitor_switch: now - Duration::from_secs(1),
@@ -964,17 +966,13 @@ impl ApplicationHandler for RemoteWardClientApp {
                 if let Some(ref session) = self.session {
                     if forward_input && !self.mouse_captured {
                         let (ox, oy, tw, th) = self.get_letterbox();
-                        let (fw, fh) = if self.last_frame_size.0 > 0 && self.last_frame_size.1 > 0 {
-                            (self.last_frame_size.0 as f64, self.last_frame_size.1 as f64)
-                        } else {
-                            (2560.0, 1440.0)
-                        };
-
-                        if tw > 0.0 && th > 0.0 {
-                            let norm_x = ((position.x - ox) / tw).clamp(0.0, 1.0);
-                            let norm_y = ((position.y - oy) / th).clamp(0.0, 1.0);
-                            let host_x = (norm_x * (fw - 1.0)).round() as u32;
-                            let host_y = (norm_y * (fh - 1.0)).round() as u32;
+                        let pixel = cursor_pixel(
+                            (position.x, position.y),
+                            (ox, oy, tw, th),
+                            self.last_frame_size,
+                        );
+                        self.cursor_in_bar = pixel.is_none();
+                        if let Some((host_x, host_y)) = pixel {
                             let _ = session.input_tx.send(InputEvent::MouseMoveAbsolute {
                                 x: host_x,
                                 y: host_y,
@@ -990,7 +988,11 @@ impl ApplicationHandler for RemoteWardClientApp {
                 ..
             } => {
                 if let Some(ref session) = self.session {
-                    if forward_input {
+                    if forward_input
+                        && (self.mouse_captured
+                            || !self.cursor_in_bar
+                            || btn_state == ElementState::Released)
+                    {
                         let mb = match button {
                             WinitMouseButton::Left => MouseButton::Left,
                             WinitMouseButton::Right => MouseButton::Right,
@@ -1012,7 +1014,7 @@ impl ApplicationHandler for RemoteWardClientApp {
 
             WindowEvent::MouseWheel { delta, .. } => {
                 if let Some(ref session) = self.session {
-                    if forward_input {
+                    if forward_input && (self.mouse_captured || !self.cursor_in_bar) {
                         let (delta_x, delta_y) = match delta {
                             winit::event::MouseScrollDelta::LineDelta(x, y) => {
                                 ((x * 120.0) as i16, (y * 120.0) as i16)
@@ -1493,6 +1495,21 @@ fn send_pending_nacks(
     *last_nack_instant = Instant::now();
 }
 
+fn cursor_pixel(
+    (x, y): (f64, f64),
+    (ox, oy, w, h): (f64, f64, f64, f64),
+    (fw, fh): (u32, u32),
+) -> Option<(u32, u32)> {
+    let axis = |v: f64, origin: f64, extent: f64, pixels: u32| {
+        let local = v - origin;
+        if pixels == 0 || extent < 1. || !(0.0..extent).contains(&local) {
+            return None;
+        }
+        Some(((local / (extent - 1.).max(1.)).min(1.) * (pixels - 1) as f64).round() as u32)
+    };
+    Some((axis(x, ox, w, fw)?, axis(y, oy, h, fh)?))
+}
+
 fn validate_reply(
     reply: &core_protocol::ServerHello,
     offered: &[VideoCodec],
@@ -1607,6 +1624,7 @@ async fn spawn_streaming_pipeline(
             supports_nack: true,
         },
         target_bitrate,
+        config.stream_size,
     );
     let hello_bytes = hello.to_packet().map_err(|e| format!("{:?}", e))?;
 
@@ -1645,6 +1663,9 @@ async fn spawn_streaming_pipeline(
                             session_id: 0,
                             reason,
                         }) if reason == "no_common_codec" => {
+                            if config.stream_size != core_protocol::StreamSize::Native {
+                                return Err("Хост не смог подготовить видео. Попробуйте исходное разрешение.".into());
+                            }
                             return Err("Нет общего видеокодека с хостом".into());
                         }
                         _ => {}
@@ -1666,6 +1687,9 @@ async fn spawn_streaming_pipeline(
         Some(h) => h,
         None => {
             is_running.store(false, Ordering::SeqCst);
+            if matches!(hello, ControlMessage::ClientHelloWithSize { .. }) {
+                return Err("Хост не ответил. Проверьте подключение и обновите хост для изменения разрешения.".into());
+            }
             if matches!(hello, ControlMessage::ClientHelloWithRate { .. }) {
                 return Err("Хост не ответил. Проверьте подключение и версию хоста. Для выбранных FPS или битрейта нужен обновлённый хост.".into());
             }
@@ -1678,6 +1702,10 @@ async fn spawn_streaming_pipeline(
     }
 
     validate_reply(&server_hello, &offered, target_fps)?;
+    let dimensions = (server_hello.width, server_hello.height);
+    if config.stream_size.fit(dimensions) != dimensions {
+        return Err("Хост превысил выбранное разрешение видео".into());
+    }
     let session_id = server_hello.session_id;
     let negotiated_codec = server_hello.selected_codec;
     let shared_device_ok = routes.contains(&(negotiated_codec, true));
@@ -1726,6 +1754,7 @@ async fn spawn_streaming_pipeline(
     let is_running_ctrl_rx = Arc::clone(&is_running);
     let cancel_ctrl_rx = Arc::clone(&cancel_notify);
     let ctrl_socket_rx = Arc::clone(&control_socket);
+    let size_limit = config.stream_size;
     let share = config.clipboard;
     let current_rtt_rx = Arc::clone(&current_rtt_us);
     tokio::spawn(async move {
@@ -1770,7 +1799,9 @@ async fn spawn_streaming_pipeline(
                                 ..
                             } => {
                                 current_monitor_shared_ctrl.store(monitor_index, Ordering::Relaxed);
-                                if core_protocol::valid_stream_size(width, height) {
+                                if core_protocol::valid_stream_size(width, height)
+                                    && size_limit.fit((width, height)) == (width, height)
+                                {
                                     let _ = monitor_resize_tx.send((width, height));
                                 }
                             }
@@ -2469,6 +2500,15 @@ mod tests {
 #[cfg(test)]
 mod receive_tests {
     use super::*;
+    #[test]
+    fn cursor_ignores_bars_and_preserves_corners() {
+        let map = |x, y| cursor_pixel((x, y), (10., 20., 1280., 720.), (960, 540));
+        assert_eq!(map(9., 20.), None);
+        assert_eq!(map(10., 740.), None);
+        assert_eq!(map(10., 20.), Some((0, 0)));
+        assert_eq!(map(1289., 739.), Some((959, 539)));
+    }
+
     #[test]
     fn handshake_validates_exact_stream_before_allocation() {
         let reply = core_protocol::ServerHello {

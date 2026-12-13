@@ -1013,6 +1013,21 @@ impl LauncherUI {
                         }
                     }
                 });
+
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    use core_protocol::StreamSize;
+                    ui.label(theme::dim("Разрешение:"));
+                    for (size, label) in [
+                        (StreamSize::Native, "Исходное"),
+                        (StreamSize::P720, "720p"),
+                        (StreamSize::P540, "540p"),
+                    ] {
+                        if ui.selectable_value(&mut config.stream_size, size, label).changed() {
+                            config.save();
+                        }
+                    }
+                });
             });
     }
 

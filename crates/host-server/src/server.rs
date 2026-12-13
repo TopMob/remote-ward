@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
 use core_protocol::{
-    ControlMessage, FramePacketizer, InputPacket, ServerHello, VideoCodec, PROTOCOL_VERSION,
+    ControlMessage, FramePacketizer, InputPacket, ServerHello, StreamSize, VideoCodec,
+    PROTOCOL_VERSION,
 };
 use core_transport::{CongestionConfig, CongestionController, PacedSender};
 use host_capture::{CaptureBackend, ScreenCaptureSession};
@@ -103,6 +104,7 @@ pub struct ServerState {
     pub initial_bitrate_kbps: u32,
     pub target_bitrate_kbps: Arc<AtomicU32>,
     pub target_fps: Arc<AtomicU32>,
+    pub stream_size: Arc<RwLock<StreamSize>>,
     pub display_width: Arc<AtomicU32>,
     pub display_height: Arc<AtomicU32>,
     pub target_monitor_index: Arc<AtomicU32>,
@@ -123,6 +125,14 @@ fn select_codec(
         .find(|c| hello.supported_codecs.contains(c) && open(*c))
 }
 
+fn source_pixel(pixel: u32, coded: u32, source: u32) -> u32 {
+    if coded < 2 || source < 2 {
+        return 0;
+    }
+    let span = u64::from(coded - 1);
+    ((u64::from(pixel.min(coded - 1)) * u64::from(source - 1) + span / 2) / span) as u32
+}
+
 fn prepare_session(
     state: &ServerState,
     video: &Mutex<Pipeline>,
@@ -130,7 +140,7 @@ fn prepare_session(
     src: SocketAddr,
     expected_token: u64,
     fps: u32,
-    requested_rate: Option<u32>,
+    (requested_rate, size): (Option<u32>, StreamSize),
 ) -> Result<(u64, VideoCodec, u32, u32), &'static str> {
     if hello.protocol_version != u32::from(PROTOCOL_VERSION) {
         return Err("incompatible protocol");
@@ -158,6 +168,7 @@ fn prepare_session(
     if !core_protocol::valid_stream_size(w, h) {
         return Err("invalid capture dimensions");
     }
+    let (w, h) = size.fit((w, h));
     let video_addr = if hello.video_port == 0 {
         src
     } else {
@@ -170,6 +181,7 @@ fn prepare_session(
         && endpoint == Some(src)
         && *state.client_endpoint.read() == Some(video_addr)
         && state.target_fps.load(Ordering::Relaxed) == fps
+        && slot.limit() == size
         && requested_rate.is_none_or(|rate| rate == state.congestion.read().bitrate_ceiling())
         && slot
             .codec()
@@ -181,6 +193,8 @@ fn prepare_session(
         return Ok((active, slot.codec().ok_or("no common encoder")?, w, h));
     }
     let sid = generate_nonzero_random_u64().map_err(|_| "session ID unavailable")?;
+    let previous = slot.limit();
+    slot.set_limit(size);
     let codec = select_codec(hello, |codec| {
         match slot.prepare(Settings {
             codec,
@@ -194,7 +208,11 @@ fn prepare_session(
             }
         }
     })
-    .ok_or("no common encoder")?;
+    .ok_or_else(|| {
+        slot.set_limit(previous);
+        "no common encoder"
+    })?;
+    *state.stream_size.write() = size;
     *state.last_client_activity.lock() = Instant::now();
     *state.client_control_endpoint.write() = Some(src);
     *state.client_endpoint.write() = Some(video_addr);
@@ -241,6 +259,7 @@ impl RemoteWardHost {
             initial_bitrate_kbps: initial_bitrate,
             target_bitrate_kbps: Arc::new(AtomicU32::new(initial_bitrate)),
             target_fps: Arc::new(AtomicU32::new(config.fps)),
+            stream_size: Default::default(),
             display_width: Arc::new(AtomicU32::new(0)),
             display_height: Arc::new(AtomicU32::new(0)),
             target_monitor_index: Arc::new(AtomicU32::new(config.monitor_index)),
@@ -592,9 +611,18 @@ impl RemoteWardHost {
                                 if is_authorized_endpoint {
                                     let active_sid = state.session_id.load(Ordering::SeqCst);
                                     if active_sid != 0 {
-                                        if let Ok(input_pkt) = InputPacket::from_packet(data) {
+                                        if let Ok(mut input_pkt) = InputPacket::from_packet(data) {
                                             if input_pkt.session_id == active_sid {
                                                 *state.last_client_activity.lock() = Instant::now();
+                                                if let core_protocol::InputEvent::MouseMoveAbsolute { x, y } = &mut input_pkt.event {
+                                                    let size = *state.stream_size.read();
+                                                    if size != StreamSize::Native {
+                                                        let (_,_,w,h) = injector.region_snapshot();
+                                                        let (cw,ch) = size.fit((w,h));
+                                                        *x = source_pixel(*x,cw,w);
+                                                        *y = source_pixel(*y,ch,h);
+                                                    }
+                                                }
                                                 if let Err(e) = injector.inject(&input_pkt.event) {
                                                     tracing::trace!(
                                                         "Ошибка инжекции ввода: {:?}",
@@ -624,14 +652,20 @@ impl RemoteWardHost {
                                     *state.last_client_activity.lock() = Instant::now();
                                 }
 
-                                let initial_rate = match &ctrl_msg {
+                                let initial_limits = match &ctrl_msg {
+                                    ControlMessage::ClientHelloWithSize {
+                                        video_kbps,
+                                        size,
+                                        ..
+                                    } => (Some(*video_kbps), *size),
                                     ControlMessage::ClientHelloWithRate { video_kbps, .. } => {
-                                        Some(*video_kbps)
+                                        (Some(*video_kbps), StreamSize::Native)
                                     }
-                                    _ => None,
+                                    _ => (None, StreamSize::Native),
                                 };
                                 match ctrl_msg {
                                     ControlMessage::ClientHello(hello)
+                                    | ControlMessage::ClientHelloWithSize { hello, .. }
                                     | ControlMessage::ClientHelloWithRate { hello, .. } => {
                                         let session_state = Arc::clone(&state);
                                         let slot = Arc::clone(&control_video);
@@ -646,7 +680,7 @@ impl RemoteWardHost {
                                                 src,
                                                 expected_token,
                                                 negotiated_fps,
-                                                initial_rate,
+                                                initial_limits,
                                             )
                                         })
                                         .await;
@@ -684,7 +718,10 @@ impl RemoteWardHost {
                                             let mon_idx =
                                                 state.target_monitor_index.load(Ordering::Relaxed);
                                             sync_injector_region_blocking(
-                                                &injector, mon_idx, real_w, real_h,
+                                                &injector,
+                                                mon_idx,
+                                                state.display_width.load(Ordering::Relaxed),
+                                                state.display_height.load(Ordering::Relaxed),
                                             )
                                             .await;
                                         }
@@ -1392,11 +1429,12 @@ impl RemoteWardHost {
                                 let client_target = *supervisor_state.client_control_endpoint.read();
                                 if let Some(target_addr) = client_target {
                                     let active_sid = supervisor_state.session_id.load(Ordering::Relaxed);
+                                    let (width,height) = supervisor_state.stream_size.read().fit((new_session.width,new_session.height));
                                     let ack = ControlMessage::SwitchMonitorAck {
                                         session_id: active_sid,
                                         monitor_index: target_monitor,
-                                        width: new_session.width,
-                                        height: new_session.height,
+                                        width,
+                                        height,
                                     };
                                     if let Ok(ack_pkt) = ack.to_packet() {
                                         let _ = control_socket_ack.send_to(&ack_pkt, target_addr).await;
@@ -1932,6 +1970,18 @@ mod tests {
     }
 
     #[test]
+    fn scaled_input_reaches_every_monitor_corner() {
+        for (w, h) in [(1920, 1080), (3440, 1440), (1080, 1920), (320, 240)] {
+            let (cw, ch) = StreamSize::P540.fit((w, h));
+            for (coded, source) in [(cw, w), (ch, h)] {
+                assert_eq!(source_pixel(0, coded, source), 0);
+                assert_eq!(source_pixel(coded - 1, coded, source), source - 1);
+                assert_eq!(source_pixel(u32::MAX, coded, source), source - 1);
+            }
+        }
+    }
+
+    #[test]
     fn failed_preparation_never_publishes_a_session() {
         let state = RemoteWardHost::new(HostConfig {
             auth_token: 42,
@@ -1945,18 +1995,42 @@ mod tests {
         };
         let src = SocketAddr::from(([127, 0, 0, 1], 8080));
         assert_eq!(
-            prepare_session(&state, &slot, &h, src, 42, 60, Some(2000)),
+            prepare_session(
+                &state,
+                &slot,
+                &h,
+                src,
+                42,
+                60,
+                (Some(2000), StreamSize::Native)
+            ),
             Err("waiting for capture device")
         );
         for invalid_rate in [0, 999, 100_001, u32::MAX] {
             assert_eq!(
-                prepare_session(&state, &slot, &h, src, 42, 60, Some(invalid_rate)),
+                prepare_session(
+                    &state,
+                    &slot,
+                    &h,
+                    src,
+                    42,
+                    60,
+                    (Some(invalid_rate), StreamSize::Native)
+                ),
                 Err("invalid video rate")
             );
         }
         h.protocol_version += 1;
         assert_eq!(
-            prepare_session(&state, &slot, &h, src, 42, 60, Some(2000)),
+            prepare_session(
+                &state,
+                &slot,
+                &h,
+                src,
+                42,
+                60,
+                (Some(2000), StreamSize::Native)
+            ),
             Err("incompatible protocol")
         );
         assert_eq!(state.session_id.load(Ordering::Acquire), 0);

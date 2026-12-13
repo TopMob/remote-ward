@@ -69,7 +69,7 @@ impl<T: Send + 'static> Worker<T> {
         &mut self,
         info: FrameInfo,
         output: Output,
-        copy: impl FnOnce(&T),
+        copy: impl FnOnce(&T) -> Result<(), EncodeError>,
     ) -> Result<(), EncodeError> {
         if !self.live.load(Ordering::Acquire) {
             return Err(EncodeError::WorkerStopped);
@@ -82,7 +82,10 @@ impl<T: Send + 'static> Worker<T> {
                 Err(TryRecvError::Disconnected) => return Err(EncodeError::WorkerStopped),
             },
         };
-        copy(&surface);
+        if let Err(error) = copy(&surface) {
+            self.spare = Some(surface);
+            return Err(error);
+        }
         match self.submit.as_ref().unwrap().try_send(Job {
             surface,
             info,
@@ -171,12 +174,24 @@ mod tests {
         let (delivered, results) = mpsc::sync_channel(2);
         let output: Output = Arc::new(move |u| delivered.send((u.bytes[0], u.keyframe)).is_ok());
         let timeout = Duration::from_secs(2);
+        // A failed conversion must return its slot without waking the encoder.
+        assert!(matches!(
+            worker.submit(info, output.clone(), |_| Err(EncodeError::DeviceLost)),
+            Err(EncodeError::DeviceLost)
+        ));
+        assert!(rx.try_recv().is_err());
         worker
-            .submit(info, output.clone(), |s| assert_eq!(*s, 1))
+            .submit(info, output.clone(), |s| {
+                assert_eq!(*s, 1);
+                Ok(())
+            })
             .unwrap();
         assert_eq!(rx.recv_timeout(timeout).unwrap(), 1);
         worker
-            .submit(info, output.clone(), |s| assert_eq!(*s, 2))
+            .submit(info, output.clone(), |s| {
+                assert_eq!(*s, 2);
+                Ok(())
+            })
             .unwrap();
         assert!(matches!(
             worker.submit(info, output, |_| panic!("reused live texture")),

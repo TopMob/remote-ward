@@ -2,6 +2,39 @@ use crate::frame::VideoCodec;
 use bincode::Options;
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamSize {
+    #[default]
+    Native,
+    P540,
+    P720,
+}
+
+impl StreamSize {
+    /// Fit the whole desktop inside an orientation-aware box without upscaling.
+    pub fn fit(self, (w, h): (u32, u32)) -> (u32, u32) {
+        let (long, short) = match self {
+            Self::Native => return (w, h),
+            Self::P540 => (960u32, 540u32),
+            Self::P720 => (1280, 720),
+        };
+        let (mw, mh) = if w >= h { (long, short) } else { (short, long) };
+        if w <= mw && h <= mh {
+            return (w, h);
+        }
+        let even = |value: u32, bound: u32, divisor: u32| {
+            let rounded = (u64::from(value) * u64::from(bound) + u64::from(divisor))
+                / (2 * u64::from(divisor));
+            (rounded as u32 * 2).max(2)
+        };
+        if u64::from(w) * u64::from(mh) >= u64::from(h) * u64::from(mw) {
+            (mw, even(h, mw, w))
+        } else {
+            (even(w, mh, h), mh)
+        }
+    }
+}
+
 /// Максимально допустимый размер полезной нагрузки управляющего пакета для защиты от OOM
 pub const MAX_CONTROL_PACKET_SIZE: u64 = 4096;
 
@@ -225,10 +258,22 @@ pub enum ControlMessage {
         hello: ClientHello,
         video_kbps: u32,
     },
+    ClientHelloWithSize {
+        hello: ClientHello,
+        video_kbps: u32,
+        size: StreamSize,
+    },
 }
 
 impl ControlMessage {
-    pub fn stream_request(hello: ClientHello, video_kbps: u32) -> Self {
+    pub fn stream_request(hello: ClientHello, video_kbps: u32, size: StreamSize) -> Self {
+        if size != StreamSize::Native {
+            return Self::ClientHelloWithSize {
+                hello,
+                video_kbps,
+                size,
+            };
+        }
         // Keep the original handshake for rates supported by legacy peers.
         if hello.target_fps < 30 || !(10_000..=60_000).contains(&video_kbps) {
             Self::ClientHelloWithRate { hello, video_kbps }
@@ -278,7 +323,9 @@ impl ControlMessage {
     /// Извлечь session_id из любого варианта ControlMessage (кроме Hello)
     pub fn session_id(&self) -> Option<u64> {
         match self {
-            Self::ClientHello(_) | Self::ClientHelloWithRate { .. } => None,
+            Self::ClientHello(_)
+            | Self::ClientHelloWithRate { .. }
+            | Self::ClientHelloWithSize { .. } => None,
             Self::ServerHello(h) => Some(h.session_id),
             Self::RequestKeyframe { session_id, .. } => Some(*session_id),
             Self::Nack { session_id, .. } => Some(*session_id),
@@ -382,7 +429,7 @@ mod tests {
                     ..Default::default()
                 };
                 let rate = crate::video_kbps(mbps);
-                let msg = ControlMessage::stream_request(hello.clone(), rate);
+                let msg = ControlMessage::stream_request(hello.clone(), rate, StreamSize::Native);
                 let bytes = msg.to_packet().unwrap();
                 let decoded = ControlMessage::from_packet(&bytes).unwrap();
                 assert_eq!(decoded.session_id(), None);
@@ -398,6 +445,24 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn scale_limits_are_even_and_orientation_aware() {
+        use StreamSize::*;
+        assert_eq!(P540.fit((1920, 1080)), (960, 540));
+        assert_eq!(P720.fit((1080, 1920)), (720, 1280));
+        assert_eq!(P720.fit((1600, 1200)), (960, 720));
+        assert_eq!(P720.fit((3440, 1440)), (1280, 536));
+        assert_eq!(P540.fit((320, 240)), (320, 240));
+        for size in [P540, P720] {
+            let request = ControlMessage::stream_request(ClientHello::default(), 2000, size);
+            let decoded = ControlMessage::from_packet(&request.to_packet().unwrap()).unwrap();
+            assert_eq!(decoded.session_id(), None);
+            assert!(
+                matches!(decoded,ControlMessage::ClientHelloWithSize{size:s,video_kbps:2000,..} if s==size)
+            );
         }
     }
 }

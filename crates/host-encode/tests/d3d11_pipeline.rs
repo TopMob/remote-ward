@@ -1,6 +1,7 @@
 use core_protocol::VideoCodec;
 use host_encode::{
-    CaptureFrame, EncodeError, Encoder, EncoderFactory, FrameInfo, Output, Pipeline, Settings,
+    CaptureFrame, EncodeError, Encoder, EncoderFactory, FrameInfo, InputFormat, Output, Pipeline,
+    Settings,
 };
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -11,7 +12,7 @@ use windows::core::Interface;
 use windows::Win32::Graphics::{
     Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0},
     Direct3D11::*,
-    Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+    Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
 };
 
 struct Missing(Arc<AtomicUsize>);
@@ -20,6 +21,7 @@ impl EncoderFactory for Missing {
         &self,
         _: &ID3D11Device,
         _: (u32, u32),
+        _: InputFormat,
         settings: Settings,
     ) -> Result<Box<dyn Encoder<ID3D11Texture2D>>, EncodeError> {
         self.0.fetch_add(1, Ordering::Relaxed);
@@ -54,10 +56,17 @@ impl EncoderFactory for ReadbackFactory {
         &self,
         device: &ID3D11Device,
         size: (u32, u32),
+        format: InputFormat,
         _: Settings,
     ) -> Result<Box<dyn Encoder<ID3D11Texture2D>>, EncodeError> {
-        assert_eq!(size, (320, 240));
+        let format = match format {
+            InputFormat::Bgra => DXGI_FORMAT_B8G8R8A8_UNORM,
+            InputFormat::Nv12 => DXGI_FORMAT_NV12,
+        };
         let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0,
+            Height: size.1,
+            Format: format,
             Usage: D3D11_USAGE_STAGING,
             CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
             ..desc()
@@ -94,7 +103,7 @@ impl Encoder<ID3D11Texture2D> for Readback {
         bytes: &mut Vec<u8>,
     ) -> Result<(bool, u64), EncodeError> {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: Map waits for the copy into staging. Read one BGRA pixel before Unmap.
+        // SAFETY: Map waits for the copy into staging. Read four bytes before Unmap.
         unsafe {
             self.context.CopyResource(&self.staging, input);
             self.context
@@ -110,12 +119,16 @@ impl Encoder<ID3D11Texture2D> for Readback {
 }
 
 fn source(level: u8) -> (ID3D11Device, ID3D11Texture2D) {
+    sized_source(level, 320, 240)
+}
+
+fn sized_source(level: u8, w: u32, h: u32) -> (ID3D11Device, ID3D11Texture2D) {
     let mut device = None;
     let mut texture = None;
-    let pixels = vec![level; 320 * 240 * 4];
+    let pixels = vec![level; (w * h * 4) as usize];
     let init = D3D11_SUBRESOURCE_DATA {
         pSysMem: pixels.as_ptr().cast(),
-        SysMemPitch: 320 * 4,
+        SysMemPitch: w * 4,
         ..Default::default()
     };
     // SAFETY: One tightly packed initialized subresource on the selected hardware device.
@@ -134,7 +147,15 @@ fn source(level: u8) -> (ID3D11Device, ID3D11Texture2D) {
         .unwrap();
         let device = device.unwrap();
         device
-            .CreateTexture2D(&desc(), Some(&init), Some(&mut texture))
+            .CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    ..desc()
+                },
+                Some(&init),
+                Some(&mut texture),
+            )
             .unwrap();
         (device, texture.unwrap())
     }
@@ -234,4 +255,104 @@ fn low_rate_admission_precedes_worker_copies() {
         delivered += 1;
     }
     assert_eq!(delivered, 15);
+}
+
+#[test]
+#[ignore = "requires D3D11 video processing"]
+fn scaled_pipeline_reuses_output_and_discards_probe() {
+    use core_protocol::StreamSize;
+    let active = Arc::new(AtomicUsize::new(0));
+    let mut pipeline = Pipeline::new(Box::new(ReadbackFactory(active.clone())), true);
+    let (device, texture) = sized_source(255, 1920, 1080);
+    let (tx, rx) = mpsc::channel();
+    let output: Output = Arc::new(move |u| tx.send((u.keyframe, u.bytes.to_vec())).is_ok());
+    for (limit, fps, reusable) in [
+        (StreamSize::P540, 15, true),
+        (StreamSize::P720, 30, false),
+        (StreamSize::Native, 60, false),
+    ] {
+        let frame = CaptureFrame {
+            texture: &texture,
+            device: &device,
+            size: (1920, 1080),
+            reusable,
+        };
+        pipeline.bind(&frame).unwrap();
+        pipeline.set_limit(limit);
+        let settings = Settings {
+            codec: VideoCodec::H264,
+            bitrate_kbps: 2000,
+            fps,
+        };
+        pipeline.prepare(settings).unwrap();
+        assert_eq!(pipeline.dimensions(), Some(frame.size));
+        assert_eq!(active.load(Ordering::Acquire), 1);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(pipeline.uses_worker(), reusable);
+        let mut handles = std::collections::HashSet::new();
+        for i in 0..4 {
+            pipeline
+                .submit(
+                    &frame,
+                    FrameInfo {
+                        session_id: 1,
+                        refresh: false,
+                        timestamp_us: i * 1_000_000 / fps as u64,
+                        settings,
+                    },
+                    &output,
+                )
+                .unwrap();
+            let (keyframe, bytes) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(keyframe, i == 0);
+            let scaled = limit != StreamSize::Native;
+            let white = if scaled { 235u8 } else { 255 };
+            assert!(bytes[..4].iter().all(|v| v.abs_diff(white) <= 2));
+            assert_eq!(bytes[4], u8::from(scaled));
+            let handle = usize::from_le_bytes(bytes[5..].try_into().unwrap());
+            assert_eq!(handle != texture.as_raw() as usize, scaled);
+            handles.insert(handle);
+        }
+        assert_eq!(handles.len(), if reusable { 2 } else { 1 });
+    }
+}
+
+#[test]
+#[ignore = "requires NVIDIA hardware with NVENC and D3D11 video processing"]
+fn nvenc_scaled_h264_refresh() {
+    let (device, texture) = sized_source(255, 1920, 1080);
+    let frame = CaptureFrame {
+        texture: &texture,
+        device: &device,
+        size: (1920, 1080),
+        reusable: true,
+    };
+    let mut pipeline = Pipeline::default();
+    let (tx, rx) = mpsc::channel();
+    let output: Output = Arc::new(move |u| tx.send((u.keyframe, u.bytes.len())).is_ok());
+    for (limit, fps) in [
+        (core_protocol::StreamSize::P540, 15),
+        (core_protocol::StreamSize::P720, 30),
+    ] {
+        pipeline.set_limit(limit);
+        let settings = Settings {
+            codec: VideoCodec::H264,
+            bitrate_kbps: 2000,
+            fps,
+        };
+        pipeline
+            .submit(
+                &frame,
+                FrameInfo {
+                    session_id: 1,
+                    refresh: false,
+                    timestamp_us: 0,
+                    settings,
+                },
+                &output,
+            )
+            .unwrap();
+        let (refresh, bytes) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(refresh && bytes > 0);
+    }
 }

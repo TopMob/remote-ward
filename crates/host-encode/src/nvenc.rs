@@ -109,6 +109,7 @@ pub struct NvencEncoder {
     fn_list: NV_ENCODE_API_FUNCTION_LIST,
     encoder_ptr: *mut c_void,
     device_ptr: *mut c_void,
+    input_format: NV_ENC_BUFFER_FORMAT,
     width: u32,
     height: u32,
     fps: u32,
@@ -200,16 +201,21 @@ impl crate::EncoderFactory for NvencFactory {
         &self,
         device: &ID3D11Device,
         (w, h): (u32, u32),
+        format: crate::InputFormat,
         settings: crate::Settings,
     ) -> Result<Box<dyn crate::Encoder<ID3D11Texture2D>>, EncodeError> {
-        Ok(Box::new(NvencEncoder::new(
-            device,
-            w,
-            h,
-            settings.fps,
-            settings.bitrate_kbps,
-            settings.codec,
-        )?))
+        // SAFETY: The typed device stays alive through initialization.
+        Ok(Box::new(unsafe {
+            NvencEncoder::open_device(
+                device.as_raw(),
+                w,
+                h,
+                settings.fps,
+                settings.bitrate_kbps,
+                settings.codec,
+                format,
+            )?
+        }))
     }
 }
 
@@ -245,6 +251,7 @@ fn probe_input(
     codec: GUID,
     width: u32,
     height: u32,
+    input_format: NV_ENC_BUFFER_FORMAT,
 ) -> Result<(), EncodeError> {
     let unsupported = EncodeError::Unsupported("NVENC capability API missing");
     let (Some(count_codecs), Some(get_codecs), Some(count_formats), Some(get_formats)) = (
@@ -289,10 +296,9 @@ fn probe_input(
         if get_formats(session, codec, formats.as_mut_ptr(), count, &mut written)
             != NVENCSTATUS::NV_ENC_SUCCESS
             || written > count
-            || !formats[..written as usize]
-                .contains(&NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB)
+            || !formats[..written as usize].contains(&input_format)
         {
-            return Err(EncodeError::Unsupported("NVENC ARGB input"));
+            return Err(EncodeError::Unsupported("NVENC input format"));
         }
     }
     let cap = |c| query_encode_cap(api, session, codec, c).max(0) as u32;
@@ -353,6 +359,32 @@ impl NvencEncoder {
         bitrate_kbps: u32,
         codec: VideoCodec,
     ) -> Result<Self, EncodeError> {
+        unsafe {
+            Self::open_device(
+                device_ptr,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                codec,
+                crate::InputFormat::Bgra,
+            )
+        }
+    }
+
+    unsafe fn open_device(
+        device_ptr: *mut c_void,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        codec: VideoCodec,
+        format: crate::InputFormat,
+    ) -> Result<Self, EncodeError> {
+        let input_format = match format {
+            crate::InputFormat::Bgra => NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB,
+            crate::InputFormat::Nv12 => NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12,
+        };
         if device_ptr.is_null() {
             return Err(EncodeError::MediaTypeConfigFailed(
                 "device_ptr равен null".into(),
@@ -421,7 +453,14 @@ impl NvencEncoder {
             VideoCodec::HEVC => NV_ENC_CODEC_HEVC_GUID,
         };
 
-        if let Err(error) = probe_input(&fn_list, encoder_ptr, encode_guid, width, height) {
+        if let Err(error) = probe_input(
+            &fn_list,
+            encoder_ptr,
+            encode_guid,
+            width,
+            height,
+            input_format,
+        ) {
             if let Some(destroy) = fn_list.nvEncDestroyEncoder {
                 // SAFETY: No buffers have been registered on this session yet.
                 unsafe {
@@ -728,6 +767,7 @@ impl NvencEncoder {
             fn_list,
             encoder_ptr,
             device_ptr,
+            input_format,
             width,
             height,
             fps: effective_fps,
@@ -1013,10 +1053,11 @@ impl NvencEncoder {
             version: NV_ENC_PIC_PARAMS_VER,
             inputWidth: self.width,
             inputHeight: self.height,
-            inputPitch: self.width * 4,
+            // The Direct3D resource owns its row layout.
+            inputPitch: 0,
             inputBuffer: input_buffer,
             outputBitstream: self.output_bitstream,
-            bufferFmt: NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB,
+            bufferFmt: self.input_format,
             pictureStruct: NV_ENC_PIC_STRUCT::NV_ENC_PIC_STRUCT_FRAME,
             inputTimeStamp: self.frame_count,
             encodePicFlags: if force_keyframe {
@@ -1177,9 +1218,10 @@ impl NvencEncoder {
             resourceType: NV_ENC_INPUT_RESOURCE_TYPE::NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX,
             width: self.width,
             height: self.height,
-            pitch: self.width * 4,
+            // The Direct3D resource owns its row layout.
+            pitch: 0,
             resourceToRegister: texture_ptr,
-            bufferFormat: NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB,
+            bufferFormat: self.input_format,
             ..Default::default()
         };
 

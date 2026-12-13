@@ -1,7 +1,7 @@
 use core_protocol::VideoCodec;
 use std::time::Instant;
 use thiserror::Error;
-use windows::core::{IUnknown_Vtbl, Interface, GUID, VARIANT};
+use windows::core::{AgileReference, Interface, GUID, VARIANT};
 use windows::Win32::Foundation::{S_FALSE, S_OK};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
@@ -12,19 +12,18 @@ use windows::Win32::Media::MediaFoundation::{
     ICodecAPI, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
     IMFTransform, MFCreateAlignedMemoryBuffer, MFCreateDXGIDeviceManager, MFCreateMediaType,
     MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFVideoArea,
-    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFT_MESSAGE_COMMAND_FLUSH,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_VERSION,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFT_INPUT_STREAM_DOES_NOT_ADDREF,
+    MFT_INPUT_STREAM_INFO, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_E_NOTACCEPTING,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_DEFAULT_STRIDE,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_VERSION,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 
-const CLSID_CMSH264DECODER_MFT: GUID = GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
-const CLSID_MSH265DECODER_MFT: GUID = GUID::from_u128(0x420a51a3_d601_46cf_ac41_371b7b122956);
+use windows::Win32::Media::MediaFoundation::{CLSID_MSH264DecoderMFT, CLSID_MSH265DecoderMFT};
 
 #[derive(Error, Debug)]
 pub enum DecodeError {
@@ -45,10 +44,17 @@ pub struct DecodedFrame {
     pub latency_us: u64,
 }
 
+/// Keep the allocator's sample alive until the renderer has submitted its copy.
+pub struct SurfaceLease {
+    _sample: AgileReference<IMFSample>,
+}
+
 pub enum DecodedFrameOutput {
     Gpu {
         texture: ID3D11Texture2D,
         subresource: u32,
+        lease: SurfaceLease,
+        crop: (u32, u32),
         width: u32,
         height: u32,
         decode_time_us: u64,
@@ -65,53 +71,29 @@ const _: fn() = || {
     assert_send::<DecodedFrameOutput>();
 };
 
-const INPUT_SAMPLE_POOL_MAX: usize = 8;
-
-/// Возвращает текущий COM reference count интерфейса без изменения итогового счетчика.
-#[inline]
-fn com_refcount<T: Interface>(iface: &T) -> u32 {
-    // SAFETY: `iface` — валидный COM-указатель; пара AddRef + Release оставляет итоговый счетчик
-    // неизменным, а Release возвращает актуальное число живых ссылок.
-    unsafe {
-        let raw = iface.as_raw();
-        let vtbl = *(raw as *const *const IUnknown_Vtbl);
-        ((*vtbl).AddRef)(raw);
-        ((*vtbl).Release)(raw)
-    }
-}
-
 struct InputSampleSlot {
     sample: IMFSample,
     buffer: IMFMediaBuffer,
     capacity: u32,
-    idle_sample_refs: u32,
-    idle_buffer_refs: u32,
 }
 
 impl InputSampleSlot {
-    fn new(capacity: u32) -> Result<Self, windows::core::Error> {
-        // SAFETY: MFCreateSample / MFCreateMemoryBuffer / AddBuffer вызываются после MFStartup.
+    fn new(capacity: u32, alignment: u32) -> Result<Self, windows::core::Error> {
+        // SAFETY: MF is active on this thread. The sample holds a reference to its buffer.
         unsafe {
-            let sample: IMFSample = MFCreateSample()?;
-            let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(capacity)?;
+            let sample = MFCreateSample()?;
+            let buffer = if alignment > 0 {
+                MFCreateAlignedMemoryBuffer(capacity, alignment)?
+            } else {
+                MFCreateMemoryBuffer(capacity)?
+            };
             sample.AddBuffer(&buffer)?;
-            let idle_sample_refs = com_refcount(&sample);
-            let idle_buffer_refs = com_refcount(&buffer);
             Ok(Self {
                 sample,
                 buffer,
                 capacity,
-                idle_sample_refs,
-                idle_buffer_refs,
             })
         }
-    }
-
-    /// Проверяет, что ни `IMFSample`, ни его `IMFMediaBuffer` не удерживаются MFT-декодером.
-    #[inline]
-    fn is_idle(&self) -> bool {
-        com_refcount(&self.sample) <= self.idle_sample_refs
-            && com_refcount(&self.buffer) <= self.idle_buffer_refs
     }
 }
 
@@ -364,8 +346,8 @@ pub struct MftVideoDecoder {
     codec: VideoCodec,
     output_stream_id: u32,
     frame_count: u64,
-    input_pool: Vec<InputSampleSlot>,
-    input_pool_cursor: usize,
+    input_slot: Option<InputSampleSlot>,
+    input_info: MFT_INPUT_STREAM_INFO,
     reusable_out_sample: Option<IMFSample>,
     reusable_out_buffer: Option<IMFMediaBuffer>,
     reusable_out_cap: u32,
@@ -503,6 +485,56 @@ fn configure_nv12_output_type(
     Ok(())
 }
 
+fn activate_decoder(codec: VideoCodec) -> Result<IMFTransform, DecodeError> {
+    use windows::Win32::Media::MediaFoundation::{
+        MFTEnumEx, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_FLAG_SYNCMFT, MFT_REGISTER_TYPE_INFO,
+    };
+    let (clsid, subtype) = match codec {
+        VideoCodec::H264 => (CLSID_MSH264DecoderMFT, MFVideoFormat_H264),
+        VideoCodec::HEVC => (CLSID_MSH265DecoderMFT, MFVideoFormat_HEVC),
+    };
+    // SAFETY: Both callers hold COM and Media Foundation startup guards.
+    if let Ok(transform) = unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER) } {
+        return Ok(transform);
+    }
+    // Store codecs can be discoverable through MF without a creatable COM class.
+    let input = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: subtype,
+    };
+    let mut list = std::ptr::null_mut();
+    let mut count = 0;
+    // SAFETY: MF allocates count activation references in a CoTaskMem array.
+    // Take and release every reference before freeing the backing array.
+    unsafe {
+        MFTEnumEx(
+            MFT_CATEGORY_VIDEO_DECODER,
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            Some(&input),
+            None,
+            &mut list,
+            &mut count,
+        )?;
+        if list.is_null() {
+            return Err(DecodeError::UnsupportedCodec(codec));
+        }
+        let mut selected = None;
+        for entry in std::slice::from_raw_parts_mut(list, count as usize) {
+            if let Some(activation) = entry.take() {
+                if selected.is_none() {
+                    if let Ok(decoder) = activation.ActivateObject::<IMFTransform>() {
+                        let _ = activation.DetachObject();
+                        selected = Some(decoder);
+                    }
+                }
+            }
+        }
+        windows::Win32::System::Com::CoTaskMemFree(Some(list.cast()));
+        selected.ok_or(DecodeError::UnsupportedCodec(codec))
+    }
+}
+
 impl MftVideoDecoder {
     #[inline]
     fn decoder(&self) -> &IMFTransform {
@@ -512,37 +544,90 @@ impl MftVideoDecoder {
     }
     /// Проверка доступности системного декодера MFT для данного кодека
     pub fn is_codec_supported(codec: VideoCodec) -> bool {
-        let clsid = match codec {
-            VideoCodec::H264 => CLSID_CMSH264DECODER_MFT,
-            VideoCodec::HEVC => CLSID_MSH265DECODER_MFT,
-        };
-
         std::thread::spawn(move || {
             let _com_guard = ComInitGuard::init_mta();
             let Ok(_mf_guard) = MfStartupGuard::startup() else {
                 return false;
             };
-            // SAFETY: COM и Media Foundation инициализированы guard-ами, которые освободятся после удаления IMFTransform.
-            let res: Result<IMFTransform, _> =
-                unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER) };
-            res.is_ok()
+            activate_decoder(codec).is_ok()
         })
         .join()
         .unwrap_or(false)
     }
 
-    /// Список аппаратно поддерживаемых кодеков на текущей системе клиента
+    /// Eight 320x240 limited-range frames alternating black and white, with
+    /// repeated parameter sets and an IDR every four frames. Each AU starts with AUD.
+    fn trial_decode(codec: VideoCodec, device: Option<ID3D11Device>) -> Result<bool, DecodeError> {
+        let (stream, aud): (&[u8], u8) = match codec {
+            VideoCodec::H264 => (include_bytes!("fixtures/levels.h264"), 9),
+            VideoCodec::HEVC => (include_bytes!("fixtures/levels.hevc"), 70),
+        };
+        let mut dec = Self::new_with_device(320, 240, codec, device)?;
+        let mut bytes = Vec::new();
+        let mut frames = 0;
+        let mut gpu_frames = 0;
+        let mut dark = false;
+        let mut light = false;
+        let mut start = 0;
+        for end in stream
+            .windows(5)
+            .enumerate()
+            .filter_map(|(i, b)| (i > 0 && b == [0, 0, 0, 1, aud]).then_some(i))
+            .chain(std::iter::once(stream.len()))
+        {
+            match dec.decode_into_output(&stream[start..end], &mut bytes)? {
+                Some(DecodedFrameOutput::Gpu {
+                    width: 320,
+                    height: 240,
+                    ..
+                }) => {
+                    frames += 1;
+                    gpu_frames += 1;
+                }
+                Some(DecodedFrameOutput::Cpu {
+                    width: 320,
+                    height: 240,
+                    ..
+                }) if bytes.len() == 320 * 240 * 3 / 2 => {
+                    dark |= bytes[0] < 40;
+                    light |= bytes[0] > 210;
+                    frames += 1;
+                }
+                Some(_) => return Ok(false),
+                None => {}
+            }
+            start = end;
+        }
+        tracing::debug!(?codec, frames, gpu_frames, "MFT sample output");
+        #[cfg(test)]
+        eprintln!("{codec:?} frames={frames} texture_outputs={gpu_frames}");
+        Ok(frames >= 2 && (gpu_frames == frames || (dark && light)))
+    }
+
+    /// Record the device path that actually delivered frames for each codec.
+    pub(crate) fn tested_codecs(device: Option<ID3D11Device>) -> Vec<(VideoCodec, bool)> {
+        [VideoCodec::H264, VideoCodec::HEVC]
+            .into_iter()
+            .filter_map(|codec| {
+                if device.is_some() && Self::trial_decode(codec, device.clone()).unwrap_or(false) {
+                    Some((codec, true))
+                } else if Self::trial_decode(codec, None).unwrap_or(false) {
+                    Some((codec, false))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Installed transforms only. Actual format setup occurs on the decoder thread.
     pub fn supported_codecs() -> Vec<VideoCodec> {
         let mut list = Vec::new();
         // Приоритет HEVC (если установлен кодек)
         if Self::is_codec_supported(VideoCodec::HEVC) {
             list.push(VideoCodec::HEVC);
         }
-        // H.264 доступен всегда во всех версиях Windows
         if Self::is_codec_supported(VideoCodec::H264) {
-            list.push(VideoCodec::H264);
-        }
-        if list.is_empty() {
             list.push(VideoCodec::H264);
         }
         list
@@ -561,14 +646,7 @@ impl MftVideoDecoder {
         let com_guard = ComInitGuard::init_mta();
         let mf_guard = MfStartupGuard::startup()?;
 
-        let clsid = match codec {
-            VideoCodec::H264 => CLSID_CMSH264DECODER_MFT,
-            VideoCodec::HEVC => CLSID_MSH265DECODER_MFT,
-        };
-
-        // SAFETY: COM и MF инициализированы через com_guard и mf_guard; при ошибке guard-ы корректно очистятся.
-        let decoder: IMFTransform =
-            unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER)? };
+        let decoder = activate_decoder(codec)?;
 
         let shared_device = d3d11_device.is_some();
         let active_device = match d3d11_device {
@@ -662,6 +740,12 @@ impl MftVideoDecoder {
         let mut layout = Nv12OutputLayout::from_dimensions(width, height);
         configure_nv12_output_type(&decoder, 0, &mut layout)?;
 
+        let mut input_info = MFT_INPUT_STREAM_INFO::default();
+        // SAFETY: Both media types are set, and the stream is the one configured above.
+        unsafe {
+            decoder.GetInputStreamInfo(0, &mut input_info)?;
+        }
+
         // 3. Уведомляем MFT о начале стриминга (требуется некоторым драйверным и встроенным декодерам)
         // SAFETY: decoder полностью настроен (input + output типы заданы).
         unsafe {
@@ -670,7 +754,7 @@ impl MftVideoDecoder {
         }
 
         tracing::info!(
-            "Аппаратный декодер Media Foundation MFT ({:?}) успешно настроен: visible={}x{}, coded={}x{} (stride={}, dxva={})",
+            "Декодер Media Foundation MFT ({:?}) успешно настроен: visible={}x{}, coded={}x{} (stride={}, dxva={})",
             codec,
             layout.visible_width,
             layout.visible_height,
@@ -690,8 +774,8 @@ impl MftVideoDecoder {
             codec,
             output_stream_id: 0,
             frame_count: 0,
-            input_pool: Vec::with_capacity(INPUT_SAMPLE_POOL_MAX),
-            input_pool_cursor: 0,
+            input_slot: None,
+            input_info,
             reusable_out_sample: None,
             reusable_out_buffer: None,
             reusable_out_cap: 0,
@@ -831,15 +915,19 @@ impl MftVideoDecoder {
                     if res.is_ok() && !raw_tex.is_null() {
                         // SAFETY: raw_tex валиден и владеет +1 COM-ссылкой, передаваемой в ID3D11Texture2D.
                         let texture = unsafe { ID3D11Texture2D::from_raw(raw_tex) };
-                        let subresource = unsafe { dxgi_buf.GetSubresourceIndex() }.unwrap_or(0);
-                        let decode_time_us = t0.elapsed().as_micros() as u64;
-                        return Ok(Some(DecodedFrameOutput::Gpu {
-                            texture,
-                            subresource,
-                            width: self.layout.visible_width,
-                            height: self.layout.visible_height,
-                            decode_time_us,
-                        }));
+                        let subresource = unsafe { dxgi_buf.GetSubresourceIndex()? };
+                        if let Ok(reference) = AgileReference::new(&sample) {
+                            let decode_time_us = t0.elapsed().as_micros() as u64;
+                            return Ok(Some(DecodedFrameOutput::Gpu {
+                                texture,
+                                subresource,
+                                lease: SurfaceLease { _sample: reference },
+                                crop: (self.layout.crop_x, self.layout.crop_y),
+                                width: self.layout.visible_width,
+                                height: self.layout.visible_height,
+                                decode_time_us,
+                            }));
+                        }
                     }
                 }
             }
@@ -871,42 +959,25 @@ impl MftVideoDecoder {
         }))
     }
 
-    /// Возвращает свободный (не удерживаемый MFT) входной слот из пула без аллокаций в установившемся режиме.
     fn acquire_input_slot(
         &mut self,
-        needed_len: u32,
+        needed: u32,
     ) -> Result<(IMFSample, IMFMediaBuffer), DecodeError> {
-        let pool_len = self.input_pool.len();
-        let mut first_small_idle_idx: Option<usize> = None;
-
-        for offset in 0..pool_len {
-            let idx = (self.input_pool_cursor + offset) % pool_len;
-            let slot = &self.input_pool[idx];
-            if slot.is_idle() {
-                if slot.capacity >= needed_len {
-                    self.input_pool_cursor = (idx + 1) % pool_len;
-                    return Ok((slot.sample.clone(), slot.buffer.clone()));
-                }
-                if first_small_idle_idx.is_none() {
-                    first_small_idle_idx = Some(idx);
-                }
-            }
+        let size = needed.max(self.input_info.cbSize).max(1);
+        let align = self.input_info.cbAlignment;
+        // Only transforms advertising synchronous consumption allow immediate reuse.
+        // Otherwise release our references after ProcessInput and let MF retire the allocation.
+        if self.input_info.dwFlags & MFT_INPUT_STREAM_DOES_NOT_ADDREF.0 as u32 == 0 {
+            let slot = InputSampleSlot::new(size, align)?;
+            return Ok((slot.sample, slot.buffer));
         }
-
-        let cap = needed_len.max(64 * 1024);
-        let new_slot = InputSampleSlot::new(cap)?;
-        let pair = (new_slot.sample.clone(), new_slot.buffer.clone());
-
-        if let Some(idx) = first_small_idle_idx {
-            // Пересоздаём свободный слот меньшей ёмкости на месте
-            self.input_pool[idx] = new_slot;
-            self.input_pool_cursor = (idx + 1) % self.input_pool.len();
-        } else if self.input_pool.len() < INPUT_SAMPLE_POOL_MAX {
-            self.input_pool.push(new_slot);
-            self.input_pool_cursor = 0;
-        }
-        // Если пул заполнен и все слоты заняты MFT, возвращаем временный буфер (освободится после MFT).
-        Ok(pair)
+        let slot = match &self.input_slot {
+            Some(slot) if slot.capacity >= size => slot,
+            _ => self
+                .input_slot
+                .insert(InputSampleSlot::new(size.max(65536), align)?),
+        };
+        Ok((slot.sample.clone(), slot.buffer.clone()))
     }
 
     fn decode_internal(
@@ -1058,7 +1129,7 @@ impl MftVideoDecoder {
 impl Drop for MftVideoDecoder {
     fn drop(&mut self) {
         // SAFETY: Все COM/MFT/D3D11 интерфейсы обязаны быть освобождены ДО Drop у _mf_guard и _com_guard.
-        self.input_pool.clear();
+        drop(self.input_slot.take());
         drop(self.reusable_out_buffer.take());
         drop(self.reusable_out_sample.take());
         drop(self.decoder.take());
@@ -1069,6 +1140,43 @@ impl Drop for MftVideoDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Windows H.264 media components"]
+    fn real_avc_shared_device() {
+        let device = create_video_d3d11_device().unwrap();
+        assert!(MftVideoDecoder::trial_decode(VideoCodec::H264, Some(device)).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires Windows H.264 media components"]
+    fn real_avc_retained_sample() {
+        let mut decoder = MftVideoDecoder::new(320, 240, VideoCodec::H264).unwrap();
+        decoder.input_info.dwFlags &= !(MFT_INPUT_STREAM_DOES_NOT_ADDREF.0 as u32);
+        let (held_sample, held_buffer) = decoder.acquire_input_slot(128).unwrap();
+        let (next_sample, next_buffer) = decoder.acquire_input_slot(128).unwrap();
+        assert_ne!(held_sample.as_raw(), next_sample.as_raw());
+        assert_ne!(held_buffer.as_raw(), next_buffer.as_raw());
+    }
+
+    #[test]
+    #[ignore = "requires Windows H.264 media components"]
+    fn real_avc_decode() {
+        assert!(MftVideoDecoder::trial_decode(VideoCodec::H264, None).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires Windows HEVC media components"]
+    fn real_hevc_shared_device() {
+        let device = create_video_d3d11_device().unwrap();
+        assert!(MftVideoDecoder::trial_decode(VideoCodec::HEVC, Some(device)).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires Windows HEVC media components"]
+    fn real_hevc_decode() {
+        assert!(MftVideoDecoder::trial_decode(VideoCodec::HEVC, None).unwrap());
+    }
 
     #[test]
     fn aperture_crops_coded_1088_to_visible_1080() {

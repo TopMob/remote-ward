@@ -259,6 +259,8 @@ dependencies = [
  "crossbeam-channel",
  "egui",
  "egui-winit",
+ "host-capture",
+ "host-encode",
  "host-server",
  "parking_lot",
  "serde",
@@ -699,6 +701,7 @@ dependencies = [
  "tracing",
  "windows 0.58.0",
  "windows-capture",
+ "windows-core 0.62.2",
 ]
 
 [[package]]

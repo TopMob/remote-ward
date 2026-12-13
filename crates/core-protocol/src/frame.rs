@@ -139,16 +139,16 @@ impl FramePacketizer {
         frame_data: &[u8],
         max_payload_size: usize,
         out_packets: &mut Vec<Vec<u8>>,
-    ) -> usize {
+    ) -> Result<usize, FramePacketizeError> {
         let mut count = 0usize;
-        for (header, chunk) in Self::packetize(
+        for (header, chunk) in Self::try_packetize(
             session_id,
             frame_id,
             timestamp_us,
             is_keyframe,
             frame_data,
             max_payload_size,
-        ) {
+        )? {
             if count == out_packets.len() {
                 out_packets.push(Vec::with_capacity(
                     super::packet::DatagramHeader::SIZE + max_payload_size.max(1),
@@ -160,7 +160,7 @@ impl FramePacketizer {
             buf.extend_from_slice(chunk);
             count += 1;
         }
-        count
+        Ok(count)
     }
 
     /// Разбиение кадра на готовые к отправке датаграммы (для тестов или фолбэка)
@@ -224,17 +224,34 @@ mod tests {
     }
 
     #[test]
+    fn pooled_packetization_rejects_overflow_before_mutating_pool() {
+        let data = vec![3; MAX_PACKETS_PER_FRAME + 1];
+        let mut pool = vec![vec![42]];
+        assert!(matches!(
+            FramePacketizer::packetize_into_pool(1, 1, 1, true, &data, 1, &mut pool),
+            Err(FramePacketizeError::TooManyPackets { .. })
+        ));
+        assert_eq!(pool, vec![vec![42]]);
+        assert_eq!(
+            FramePacketizer::packetize_into_pool(1, 1, 1, true, &data[1..], 1, &mut pool).unwrap(),
+            MAX_PACKETS_PER_FRAME
+        );
+    }
+
+    #[test]
     fn test_packetize_into_pool_reuses_capacity() {
         let mut pool: Vec<Vec<u8>> = Vec::new();
         let big_frame = vec![0xAB; 10 * 100];
         let big_count =
-            FramePacketizer::packetize_into_pool(77, 1, 1000, true, &big_frame, 100, &mut pool);
+            FramePacketizer::packetize_into_pool(77, 1, 1000, true, &big_frame, 100, &mut pool)
+                .unwrap();
         assert_eq!(big_count, 10);
         assert_eq!(pool.len(), 10);
 
         let small_frame = vec![0xCD; 2 * 100];
         let small_count =
-            FramePacketizer::packetize_into_pool(77, 2, 2000, false, &small_frame, 100, &mut pool);
+            FramePacketizer::packetize_into_pool(77, 2, 2000, false, &small_frame, 100, &mut pool)
+                .unwrap();
         assert_eq!(small_count, 2);
         // Ёмкость пула сохраняется после перехода от большого кадра к маленькому
         assert_eq!(pool.len(), 10);

@@ -10,19 +10,9 @@ use core_protocol::{
 };
 use core_transport::{CongestionConfig, CongestionController, PacedSender};
 use host_capture::{CaptureBackend, ScreenCaptureSession};
-use host_encode::NvencEncoder;
+use host_encode::{CaptureFrame, EncodeError, FrameInfo, Output, Pipeline, Settings};
 use host_input::WindowsInputInjector;
-
-type FrameCallback = Arc<
-    dyn Fn(
-            *mut std::ffi::c_void,
-            *mut std::ffi::c_void,
-            u32,
-            u32,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
-        + Send
-        + Sync,
->;
+type FrameCallback = host_capture::OnFrameCallback;
 
 pub struct HostConfig {
     pub clipboard: bool,
@@ -120,6 +110,96 @@ pub struct ServerState {
     pub congestion: Arc<RwLock<CongestionController>>,
 }
 
+fn select_codec(
+    hello: &core_protocol::ClientHello,
+    mut open: impl FnMut(VideoCodec) -> bool,
+) -> Option<VideoCodec> {
+    let mut candidates = [VideoCodec::H264, VideoCodec::HEVC];
+    if hello.preferred_codec == Some(VideoCodec::HEVC) {
+        candidates.reverse();
+    }
+    candidates
+        .into_iter()
+        .find(|c| hello.supported_codecs.contains(c) && open(*c))
+}
+
+fn prepare_session(
+    state: &ServerState,
+    video: &Mutex<Pipeline>,
+    hello: &core_protocol::ClientHello,
+    src: SocketAddr,
+    expected_token: u64,
+    fps: u32,
+) -> Result<(u64, VideoCodec, u32, u32), &'static str> {
+    if hello.protocol_version != u32::from(PROTOCOL_VERSION) {
+        return Err("incompatible protocol");
+    }
+    if hello.target_fps != 0 && hello.target_fps != fps {
+        return Err("invalid frame rate");
+    }
+    if hello.screen_width == 0
+        || hello.screen_height == 0
+        || !hello.dpi_scale.is_finite()
+        || hello.dpi_scale <= 0.0
+    {
+        return Err("invalid display");
+    }
+    let _guard = state.session_lifecycle_lock.lock();
+    let endpoint = *state.client_control_endpoint.read();
+    let elapsed = state.last_client_activity.lock().elapsed();
+    should_accept_client_hello(expected_token, hello.client_token, endpoint, src, elapsed)?;
+    let mut slot = video.lock();
+    let (w, h) = slot.dimensions().ok_or("waiting for capture device")?;
+    if !core_protocol::valid_stream_size(w, h) {
+        return Err("invalid capture dimensions");
+    }
+    let video_addr = if hello.video_port == 0 {
+        src
+    } else {
+        SocketAddr::new(src.ip(), hello.video_port)
+    };
+    // A delayed reply may race a retransmitted hello. Reuse an identical live
+    // session so the client can safely consume either response.
+    let active = state.session_id.load(Ordering::Acquire);
+    if active != 0
+        && endpoint == Some(src)
+        && *state.client_endpoint.read() == Some(video_addr)
+        && state.target_fps.load(Ordering::Relaxed) == fps
+        && slot
+            .codec()
+            .is_some_and(|codec| hello.supported_codecs.contains(&codec))
+        && elapsed < Duration::from_secs(2)
+    {
+        *state.last_client_activity.lock() = Instant::now();
+        state.force_keyframe.store(true, Ordering::Release);
+        return Ok((active, slot.codec().ok_or("no common encoder")?, w, h));
+    }
+    let sid = generate_nonzero_random_u64().map_err(|_| "session ID unavailable")?;
+    let codec = select_codec(hello, |codec| {
+        match slot.prepare(Settings {
+            codec,
+            fps,
+            bitrate_kbps: state.initial_bitrate_kbps,
+        }) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(?codec,%error,"encoder unavailable");
+                false
+            }
+        }
+    })
+    .ok_or("no common encoder")?;
+    *state.last_client_activity.lock() = Instant::now();
+    *state.client_control_endpoint.write() = Some(src);
+    *state.client_endpoint.write() = Some(video_addr);
+    *state.selected_codec.write() = codec;
+    reset_session_congestion(state);
+    state.target_fps.store(fps, Ordering::Relaxed);
+    state.force_keyframe.store(true, Ordering::Release);
+    state.session_id.store(sid, Ordering::Release);
+    Ok((sid, codec, w, h))
+}
+
 pub struct RemoteWardHost {
     config: HostConfig,
     state: Arc<ServerState>,
@@ -192,7 +272,7 @@ impl RemoteWardHost {
             .ok()
             .and_then(|res| res.ok())
             .and_then(|mut list| list.drain(..).next().map(|a| a.description))
-            .unwrap_or_else(|| "NVIDIA GPU (NVENC)".to_string());
+            .unwrap_or_else(|| "GPU".to_string());
 
         tracing::info!("============================================================");
         tracing::info!(
@@ -436,6 +516,9 @@ impl RemoteWardHost {
                 })?
         };
 
+        let video = Arc::new(Mutex::new(Pipeline::default()));
+        let control_video = Arc::clone(&video);
+
         // Фоновая задача обработки управляющих сообщений и ввода
         let control_task = {
             let socket = Arc::clone(&control_socket);
@@ -531,96 +614,41 @@ impl RemoteWardHost {
 
                                 match ctrl_msg {
                                     ControlMessage::ClientHello(hello) => {
-                                        let handshake_res: Result<
-                                            (u64, VideoCodec),
-                                            Option<&'static str>,
-                                        > = {
-                                            let _session_guard =
-                                                state.session_lifecycle_lock.lock();
-                                            let existing_ctrl =
-                                                *state.client_control_endpoint.read();
-                                            let last_elapsed =
-                                                state.last_client_activity.lock().elapsed();
-                                            if let Err(reason) = should_accept_client_hello(
-                                                expected_token,
-                                                hello.client_token,
-                                                existing_ctrl,
+                                        let session_state = Arc::clone(&state);
+                                        let slot = Arc::clone(&control_video);
+                                        let request = hello.clone();
+                                        let negotiated_fps =
+                                            negotiate_client_fps(hello.target_fps, config_fps);
+                                        let prepared = tokio::task::spawn_blocking(move || {
+                                            prepare_session(
+                                                &session_state,
+                                                &slot,
+                                                &request,
                                                 src,
-                                                last_elapsed,
-                                            ) {
-                                                Err(Some(reason))
-                                            } else {
-                                                match generate_nonzero_random_u64() {
-                                                    Ok(new_sid) => {
-                                                        // Выбираем лучший кодек из поддерживаемых клиентом (учитывая preferred_codec)
-                                                        let selected = match hello.preferred_codec {
-                                                            Some(pref)
-                                                                if hello
-                                                                    .supported_codecs
-                                                                    .contains(&pref) =>
-                                                            {
-                                                                pref
-                                                            }
-                                                            _ if hello
-                                                                .supported_codecs
-                                                                .contains(&VideoCodec::HEVC) =>
-                                                            {
-                                                                VideoCodec::HEVC
-                                                            }
-                                                            _ => VideoCodec::H264,
-                                                        };
-
-                                                        let client_video_addr =
-                                                            if hello.video_port > 0 {
-                                                                SocketAddr::new(
-                                                                    src.ip(),
-                                                                    hello.video_port,
-                                                                )
-                                                            } else {
-                                                                src
-                                                            };
-
-                                                        *state.last_client_activity.lock() =
-                                                            Instant::now();
-                                                        *state.client_control_endpoint.write() =
-                                                            Some(src);
-                                                        *state.client_endpoint.write() =
-                                                            Some(client_video_addr);
-                                                        *state.selected_codec.write() = selected;
-                                                        state
-                                                            .session_id
-                                                            .store(new_sid, Ordering::SeqCst);
-                                                        reset_session_congestion(&state);
-                                                        // Форсируем первый I-кадр (IDR) для немедленного отображения
-                                                        state
-                                                            .force_keyframe
-                                                            .store(true, Ordering::SeqCst);
-
-                                                        Ok((new_sid, selected))
-                                                    }
-                                                    Err(err) => {
-                                                        tracing::error!(
-                                                            "Сбой CSPRNG при генерации session_id для {}: {} — handshake прерван",
-                                                            src,
-                                                            err
-                                                        );
-                                                        Err(None)
+                                                expected_token,
+                                                negotiated_fps,
+                                            )
+                                        })
+                                        .await;
+                                        let (new_sid, selected, real_w, real_h) = match prepared {
+                                            Ok(Ok(plan)) => plan,
+                                            Ok(Err(reason)) => {
+                                                tracing::warn!(%src, reason, "ClientHello rejected");
+                                                if reason == "no common encoder" {
+                                                    let rejection = ControlMessage::Disconnect {
+                                                        session_id: 0,
+                                                        reason: "no_common_codec".into(),
+                                                    };
+                                                    if let Ok(bytes) = rejection.to_packet() {
+                                                        let _ = socket.send_to(&bytes, src).await;
                                                     }
                                                 }
-                                            }
-                                        };
-
-                                        let (new_sid, selected) = match handshake_res {
-                                            Ok(pair) => pair,
-                                            Err(Some(reason)) => {
-                                                tracing::warn!(
-                                                    "Отклонён ClientHello от {}: {}",
-                                                    src,
-                                                    reason
-                                                );
                                                 continue;
                                             }
-                                            Err(None) => continue,
+                                            Err(err) => {
+                                                tracing::error!(%err, "encoder setup failed");
+                                                continue;
+                                            }
                                         };
 
                                         tracing::info!(
@@ -632,8 +660,6 @@ impl RemoteWardHost {
                                         );
 
                                         // Синхронизируем инжектор ввода с координатами и разрешением активного монитора хоста
-                                        let real_w = state.display_width.load(Ordering::Relaxed);
-                                        let real_h = state.display_height.load(Ordering::Relaxed);
                                         if real_w > 0 && real_h > 0 {
                                             let mon_idx =
                                                 state.target_monitor_index.load(Ordering::Relaxed);
@@ -651,8 +677,6 @@ impl RemoteWardHost {
                                             };
 
                                         let client_refresh_rate = hello.display_refresh_rate;
-                                        let negotiated_fps =
-                                            negotiate_client_fps(hello.target_fps, config_fps);
 
                                         let strategy = if is_local_lan {
                                             if negotiated_fps >= 90 || client_refresh_rate >= 90 {
@@ -679,16 +703,8 @@ impl RemoteWardHost {
                                             session_id: new_sid,
                                             selected_codec: selected,
                                             strategy,
-                                            width: if real_w > 0 {
-                                                real_w
-                                            } else {
-                                                hello.screen_width
-                                            },
-                                            height: if real_h > 0 {
-                                                real_h
-                                            } else {
-                                                hello.screen_height
-                                            },
+                                            width: real_w,
+                                            height: real_h,
                                             target_fps: negotiated_fps,
                                             nack_enabled: hello.supports_nack,
                                         });
@@ -921,10 +937,11 @@ impl RemoteWardHost {
         };
 
         // 3. Запуск конвейера захвата и кодирования кадров
-        let bitrate_kbps = self.config.bitrate_kbps;
 
         // Структура исходящего кадра для развязки захвата экрана и сетевой отправки с пейсингом
         struct OutgoingVideoFrame {
+            generation: host_encode::Generation,
+            session_id: u64,
             frame_id: u32,
             packet_count: usize,
             packets: Vec<Vec<u8>>,
@@ -950,6 +967,7 @@ impl RemoteWardHost {
         let paced_sender_worker = Arc::clone(&paced_sender);
 
         let packet_pool_tx_capture = packet_pool_tx.clone();
+        let sender_state = Arc::clone(&self.state);
         let video_sender_thread = std::thread::Builder::new()
             .name("video-sender".into())
             .spawn(move || {
@@ -957,6 +975,13 @@ impl RemoteWardHost {
                 while is_running_sender.load(Ordering::Relaxed) {
                     match sender_rx.blocking_recv() {
                         Some(frame) => {
+                            if !frame.generation.is_active()
+                                || frame.session_id
+                                    != sender_state.session_id.load(Ordering::Acquire)
+                            {
+                                let _ = packet_pool_tx.try_send(frame.packets);
+                                continue;
+                            }
                             if let Err(e) = paced_sender_worker.send_frame_packets(
                                 frame.frame_id,
                                 &frame.packets[..frame.packet_count],
@@ -971,27 +996,12 @@ impl RemoteWardHost {
                 }
             })?;
 
-        let encoder_lock: Arc<Mutex<Option<NvencEncoder>>> = Arc::new(Mutex::new(None));
         let capture_paused = Arc::new(AtomicBool::new(false));
-        let cache_nvenc_resources = Arc::new(AtomicBool::new(false));
-        let tracking_lock = Arc::new(Mutex::new(EncoderTrackingState::new(
-            VideoCodec::H264,
-            bitrate_kbps,
-            self.config.fps,
-            Duration::from_secs(2),
-        )));
-        let encode_buf_lock = Arc::new(Mutex::new(Vec::<u8>::with_capacity(256 * 1024)));
-        let packet_pool_rx_lock = Arc::new(Mutex::new(packet_pool_rx));
-
-        let encoder_clone = Arc::clone(&encoder_lock);
-        let supervisor_encoder = Arc::clone(&encoder_lock);
+        let reusable_surface = Arc::new(AtomicBool::new(false));
+        let encoder_clone = Arc::clone(&video);
         let capture_paused_clone = Arc::clone(&capture_paused);
-        let cache_nvenc_resources_clone = Arc::clone(&cache_nvenc_resources);
-        let tracking_clone = Arc::clone(&tracking_lock);
-        let supervisor_tracking = Arc::clone(&tracking_lock);
-        let encode_buf_clone = Arc::clone(&encode_buf_lock);
-        let packet_pool_rx_clone = Arc::clone(&packet_pool_rx_lock);
-        let sender_tx_capture = sender_tx.clone();
+        let reusable_surface_clone = Arc::clone(&reusable_surface);
+        let send_capacity = sender_tx.clone();
         let stream_start_instant = Instant::now();
 
         // 4. Запуск фонового захвата системного звука Windows (WASAPI Loopback)
@@ -1027,254 +1037,121 @@ impl RemoteWardHost {
             }
         };
 
-        // 5. Пайплайн захвата экрана (WGC) и кодирования (NVENC)
+        let output_state = Arc::clone(&self.state);
+        let output_tx = sender_tx.downgrade();
+        let packet_pool = Mutex::new(packet_pool_rx);
+        let output: Output = Arc::new(move |unit| {
+            if !output_state.is_running.load(Ordering::Acquire)
+                || output_state.session_id.load(Ordering::Acquire) != unit.session_id
+            {
+                return false;
+            }
+            let Some(target_addr) = *output_state.client_endpoint.read() else {
+                return false;
+            };
+            let Some(tx) = output_tx.upgrade() else {
+                return false;
+            };
+            let Ok(permit) = tx.try_reserve() else {
+                return false;
+            };
+            let mut packets = packet_pool
+                .lock()
+                .try_recv()
+                .unwrap_or_else(|_| Vec::with_capacity(PREALLOCATED_PACKETS_PER_FRAME));
+            // There is one producer per stream. Commit the wire ID only after packetization.
+            let frame_id = output_state.frame_counter.load(Ordering::Relaxed) as u32;
+            let packet_count = match FramePacketizer::packetize_into_pool(
+                unit.session_id,
+                frame_id,
+                unit.timestamp_us,
+                unit.keyframe,
+                unit.bytes,
+                core_protocol::DEFAULT_MAX_PAYLOAD_SIZE,
+                &mut packets,
+            ) {
+                Ok(n) if n > 0 => n,
+                failure => {
+                    let _ = packet_pool_tx_capture.try_send(packets);
+                    tracing::warn!(?failure, "discarded invalid video unit");
+                    return false;
+                }
+            };
+            tracing::trace!(
+                frame_id,
+                pts_us = unit.timestamp_us,
+                encode_us = unit.encode_us,
+                bytes = unit.bytes.len(),
+                keyframe = unit.keyframe,
+                "encoded"
+            );
+            output_state.frame_counter.fetch_add(1, Ordering::Relaxed);
+            permit.send(OutgoingVideoFrame {
+                generation: unit.generation,
+                session_id: unit.session_id,
+                frame_id,
+                packet_count,
+                packets,
+                target_addr,
+            });
+            true
+        });
+
         let state_capture = Arc::clone(&self.state);
         let injector_frame = Arc::clone(&self.input_injector);
-        let on_frame: FrameCallback = Arc::new(move |texture_raw, device_raw, width, height| {
-            let mut enc_guard = encoder_clone.lock();
-            if capture_paused_clone.load(Ordering::SeqCst) {
-                return Ok(());
-            }
-            let mut tracking = tracking_clone.lock();
-            let current_target_bitrate = state_capture.target_bitrate_kbps.load(Ordering::Relaxed);
-            let current_target_fps = state_capture.target_fps.load(Ordering::Relaxed);
-            let now = Instant::now();
-
-            // Инициализация или переинициализация энкодера при смене разрешения/смене устройства D3D11/первом кадре
-            let need_reinit = match enc_guard.as_ref() {
-                Some(enc) => enc.dimensions() != (width, height) || enc.device_ptr() != device_raw,
-                None => true,
-            };
-
-            if need_reinit {
-                let codec = *state_capture.selected_codec.read();
-                let target_sig = (width, height, device_raw as usize, codec);
-                if tracking.init_cooldown.is_cooling_down(now)
-                    && tracking.failed_init_target == Some(target_sig)
-                {
-                    return Ok(());
-                }
-
-                tracing::info!(
-                    "(Пере)инициализация энкодера GPU для разрешения {}x{}...",
-                    width,
-                    height
-                );
-                // Освобождаем старую сессию NVENC до создания новой
-                *enc_guard = None;
-                let mon_idx = state_capture.target_monitor_index.load(Ordering::Relaxed);
-                sync_injector_region(&injector_frame, mon_idx, width, height);
-                tracking.last_codec = codec;
-                // SAFETY: `device_raw` — валидный указатель на `ID3D11Device`,
-                // переданный из активного синхронного колбэка сессии захвата WGC/DXGI.
-                match unsafe {
-                    NvencEncoder::new_from_raw_device(
-                        device_raw,
-                        width,
-                        height,
-                        current_target_fps,
-                        current_target_bitrate,
-                        codec,
-                    )
-                } {
-                    Ok(enc) => {
-                        *enc_guard = Some(enc);
-                        tracking.last_bitrate_kbps = current_target_bitrate;
-                        tracking.last_fps = current_target_fps;
-                        tracking.init_cooldown.reset();
-                        tracking.reconfig_cooldown.reset();
-                        tracking.failed_init_target = None;
-                        state_capture.display_width.store(width, Ordering::Relaxed);
-                        state_capture
-                            .display_height
-                            .store(height, Ordering::Relaxed);
-                        tracing::info!(
-                            "Аппаратный энкодер NVENC успешно привязан: {}x{} @ {} FPS (битрейт: {} кбит/с)",
-                            width, height, current_target_fps, current_target_bitrate
-                        );
-                    }
-                    Err(e) => {
-                        tracking.init_cooldown.trigger(now);
-                        tracking.failed_init_target = Some(target_sig);
-                        tracing::error!("Ошибка инициализации NvencEncoder: {:?}", e);
-                        return Err(Box::new(std::io::Error::other(format!(
-                            "Encoder init failed: {:?}",
-                            e
-                        ))));
-                    }
-                }
-            }
-
-            // Проверяем, есть ли авторизованная активная сессия (active_sid != 0) и подключённый клиент
-            let active_sid = state_capture.session_id.load(Ordering::SeqCst);
-            if active_sid == 0 {
-                return Ok(());
-            }
-            let client_addr = *state_capture.client_endpoint.read();
-            let target_addr = match client_addr {
-                Some(addr) => addr,
-                None => return Ok(()), // Холостой режим при отсутствии клиентов
-            };
-
-            // Проверяем смену кодека на лету до заимствования `encoder`
-            let current_codec = *state_capture.selected_codec.read();
-            if current_codec != tracking.last_codec {
-                let target_sig = (width, height, device_raw as usize, current_codec);
-                if tracking.init_cooldown.is_cooling_down(now)
-                    && tracking.failed_init_target == Some(target_sig)
-                {
-                    return Ok(());
-                }
-
-                tracing::info!(
-                    "Смена кодека на лету: {:?} -> {:?}",
-                    tracking.last_codec,
-                    current_codec
-                );
-                // Освобождаем существующую сессию NVENC до создания новой (лимит сессий/VRAM GeForce)
-                *enc_guard = None;
-                // SAFETY: `device_raw` — валидный указатель на `ID3D11Device`,
-                // переданный из активного синхронного колбэка сессии захвата WGC/DXGI.
-                match unsafe {
-                    NvencEncoder::new_from_raw_device(
-                        device_raw,
-                        width,
-                        height,
-                        current_target_fps,
-                        current_target_bitrate,
-                        current_codec,
-                    )
-                } {
-                    Ok(new_enc) => {
-                        *enc_guard = Some(new_enc);
-                        tracking.last_codec = current_codec;
-                        tracking.last_bitrate_kbps = current_target_bitrate;
-                        tracking.last_fps = current_target_fps;
-                        tracking.init_cooldown.reset();
-                        tracking.reconfig_cooldown.reset();
-                        tracking.failed_init_target = None;
-                    }
-                    Err(e) => {
-                        tracking.init_cooldown.trigger(now);
-                        tracking.failed_init_target = Some(target_sig);
-                        tracing::error!(
-                            "Ошибка переинициализации NVENC на кодек {:?}: {:?}",
-                            current_codec,
-                            e
-                        );
-                        return Ok(());
-                    }
-                }
-            }
-
-            let encoder = match enc_guard.as_mut() {
-                Some(e) => e,
-                None => return Ok(()),
-            };
-
-            {
-                let fps_changed = current_target_fps != tracking.last_fps;
-                let bitrate_dropped =
-                    tracking.last_bitrate_kbps >= current_target_bitrate.saturating_add(2_000);
-                let bitrate_grew =
-                    current_target_bitrate >= tracking.last_bitrate_kbps.saturating_add(3_000);
-
-                if (fps_changed || bitrate_dropped || bitrate_grew)
-                    && !tracking.reconfig_cooldown.is_cooling_down(now)
-                {
-                    // Динамическое изменение битрейта и частоты кадров с гистерезисом (ABR и авто-согласование)
-                    if let Err(e) = encoder.reconfigure(current_target_bitrate, current_target_fps)
-                    {
-                        tracking.reconfig_cooldown.trigger(now);
-                        tracing::warn!(
-                            "Не удалось динамически перенастроить NVENC ({} кбит/с @ {} FPS): {:?}",
-                            current_target_bitrate,
-                            current_target_fps,
-                            e
-                        );
-                    } else {
-                        tracking.last_bitrate_kbps = current_target_bitrate;
-                        tracking.last_fps = current_target_fps;
-                        tracking.reconfig_cooldown.reset();
-                    }
-                }
-            }
-
-            // Проверяем заполненность канала отправки ДО вызова NVENC, чтобы не сдвигать
-            // бесконечную DPB-цепочку (0xFFFFFFFF) и не тратить `force_keyframe` на кадр, который будет отброшен
-            if sender_tx_capture.capacity() == 0 {
-                tracing::debug!("Очередь видеопакетов заполнена, пропуск кадра до кодирования");
-                return Ok(());
-            }
-
-            let force_idr = state_capture.force_keyframe.swap(false, Ordering::SeqCst);
-            let frame_id = state_capture.frame_counter.fetch_add(1, Ordering::SeqCst);
-
-            // Монотонная метка времени в микросекундах
+        let on_frame: FrameCallback = Arc::new(move |texture, device, width, height| {
             let timestamp_us = stream_start_instant.elapsed().as_micros() as u64;
-
-            let cache_reg = cache_nvenc_resources_clone.load(Ordering::Relaxed);
-            let mut encode_buf = encode_buf_clone.lock();
-            // Кодирование кадра на GPU в NVENC без аллокаций в переиспользуемый буфер
-            // Для WGC swapchain pool кэшируем регистрацию с COM AddRef; для DXGI разрегистрируем до ReleaseFrame()
-            // SAFETY: `texture_raw` — валидный `ID3D11Texture2D` текущего кадра, созданный на том же
-            // `ID3D11Device`, что и `encoder`, и остающийся живым на всё время синхронного колбэка.
-            match unsafe {
-                encoder.encode_frame_raw_into_ex(texture_raw, force_idr, cache_reg, &mut encode_buf)
-            } {
-                Ok((is_kf, _lat_us)) => {
-                    let mut packets = packet_pool_rx_clone
-                        .lock()
-                        .try_recv()
-                        .unwrap_or_else(|_| Vec::with_capacity(PREALLOCATED_PACKETS_PER_FRAME));
-
-                    // Фрагментация на UDP-датаграммы MTU 1380 с переиспользованием пула буферов
-                    let packet_count = FramePacketizer::packetize_into_pool(
-                        active_sid,
-                        frame_id as u32,
-                        timestamp_us,
-                        is_kf,
-                        &encode_buf,
-                        core_protocol::DEFAULT_MAX_PAYLOAD_SIZE,
-                        &mut packets,
-                    );
-
-                    if frame_id == 0 || is_kf {
-                        tracing::info!(
-                            "Отправлен {} #{}: {} байт ({} пакетов) клиенту {}",
-                            if is_kf { "KEYFRAME" } else { "кадр" },
-                            frame_id,
-                            encode_buf.len(),
-                            packet_count,
-                            target_addr
-                        );
-                    }
-
-                    // Неблокирующая передача в асинхронный поток отправки — WGC завершается мгновенно (< 1.5 мс)
-                    let outgoing = OutgoingVideoFrame {
-                        frame_id: frame_id as u32,
-                        packet_count,
-                        packets,
-                        target_addr,
-                    };
-                    if let Err(err) = sender_tx_capture.try_send(outgoing) {
-                        if let tokio::sync::mpsc::error::TrySendError::Full(dropped) = err {
-                            let _ = packet_pool_tx_capture.try_send(dropped.packets);
-                            state_capture.force_keyframe.store(true, Ordering::SeqCst);
-                        }
-                        tracing::debug!(
-                            "Очередь видеопакетов заполнена, пропуск кадра #{}",
-                            frame_id
-                        );
-                    }
+            let Some(mut slot) = encoder_clone.try_lock() else {
+                return Ok(());
+            };
+            if capture_paused_clone.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            // SAFETY: Both capture backends lend the device and texture only for this callback.
+            let frame = unsafe {
+                CaptureFrame::borrow(
+                    &texture,
+                    &device,
+                    (width, height),
+                    reusable_surface_clone.load(Ordering::Acquire),
+                )?
+            };
+            if slot.bind(&frame)? {
+                state_capture.display_width.store(width, Ordering::Relaxed);
+                state_capture
+                    .display_height
+                    .store(height, Ordering::Relaxed);
+                sync_injector_region(
+                    &injector_frame,
+                    state_capture.target_monitor_index.load(Ordering::Relaxed),
+                    width,
+                    height,
+                );
+            }
+            let session_id = state_capture.session_id.load(Ordering::Acquire);
+            if session_id == 0 || send_capacity.capacity() == 0 {
+                return Ok(());
+            }
+            let settings = Settings {
+                codec: *state_capture.selected_codec.read(),
+                fps: state_capture.target_fps.load(Ordering::Relaxed),
+                bitrate_kbps: state_capture.target_bitrate_kbps.load(Ordering::Relaxed),
+            };
+            let refresh = state_capture.force_keyframe.swap(false, Ordering::AcqRel);
+            let info = FrameInfo {
+                session_id,
+                timestamp_us,
+                refresh,
+                settings,
+            };
+            if let Err(error) = slot.submit(&frame, info, &output) {
+                if refresh || !matches!(error, EncodeError::Busy) {
+                    state_capture.force_keyframe.store(true, Ordering::Release);
                 }
-                Err(e) => {
-                    tracing::warn!("Ошибка кодирования кадра #{}: {:?}", frame_id, e);
-                    // Сбрасываем энкодер для немедленной переинициализации на новом устройстве при сбросе GPU драйвера (TDR / Device Removed)
-                    *enc_guard = None;
+                if !matches!(error, EncodeError::Busy) {
+                    tracing::warn!(%error,"video submission failed");
                 }
             }
-
             Ok(())
         });
 
@@ -1282,7 +1159,7 @@ impl RemoteWardHost {
         let initial_monitor = self.state.target_monitor_index.load(Ordering::Relaxed);
         let initial_cursor = self.state.local_cursor_enabled.load(Ordering::Relaxed);
 
-        cache_nvenc_resources.store(false, Ordering::SeqCst);
+        reusable_surface.store(false, Ordering::SeqCst);
         let mut capture_session: Option<ScreenCaptureSession> = match start_capture_blocking(
             initial_monitor,
             !initial_cursor,
@@ -1295,9 +1172,9 @@ impl RemoteWardHost {
             Err(e) => {
                 self.state.is_running.store(false, Ordering::SeqCst);
                 self.input_injector.release_all();
-                cache_nvenc_resources.store(false, Ordering::SeqCst);
+                reusable_surface.store(false, Ordering::SeqCst);
                 capture_paused.store(true, Ordering::SeqCst);
-                *supervisor_encoder.lock() = None;
+                video.lock().reset();
                 drop(on_frame);
                 drop(sender_tx);
                 shutdown_tasks_and_threads(
@@ -1314,7 +1191,7 @@ impl RemoteWardHost {
             let sess = capture_session.as_ref().expect("just initialized");
             (sess.backend, sess.width, sess.height)
         };
-        cache_nvenc_resources.store(init_backend == CaptureBackend::Wgc, Ordering::SeqCst);
+        reusable_surface.store(init_backend == CaptureBackend::Wgc, Ordering::SeqCst);
 
         self.state.display_width.store(init_w, Ordering::Relaxed);
         self.state.display_height.store(init_h, Ordering::Relaxed);
@@ -1349,6 +1226,14 @@ impl RemoteWardHost {
                         break;
                     }
 
+                    if supervisor_state.session_id.load(Ordering::Acquire) == 0 {
+                        if let Some(mut slot) = video.try_lock() {
+                            if supervisor_state.session_id.load(Ordering::Acquire) == 0 {
+                                slot.idle();
+                            }
+                        }
+                    }
+
                     // 1. Обработка неожиданного закрытия WGC (on_closed) с автоперезапуском / failover на DXGI
                     if capture_session.as_ref().is_some_and(ScreenCaptureSession::is_closed) {
                         let was_wgc = capture_session
@@ -1362,10 +1247,9 @@ impl RemoteWardHost {
                             force_dxgi
                         );
 
-                        cache_nvenc_resources.store(false, Ordering::SeqCst);
+                        reusable_surface.store(false, Ordering::SeqCst);
                         capture_paused.store(true, Ordering::SeqCst);
-                        *supervisor_encoder.lock() = None;
-                        supervisor_tracking.lock().reset_cooldowns();
+                        video.lock().reset();
                         stop_capture_blocking(capture_session.take()).await;
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         capture_paused.store(false, Ordering::SeqCst);
@@ -1379,7 +1263,7 @@ impl RemoteWardHost {
                         .await
                         {
                             Ok(restarted) => {
-                                cache_nvenc_resources.store(
+                                reusable_surface.store(
                                     restarted.backend == CaptureBackend::Wgc,
                                     Ordering::SeqCst,
                                 );
@@ -1428,12 +1312,11 @@ impl RemoteWardHost {
                             "Динамическое переключение источника захвата: монитор #{} -> #{}, аппаратный курсор клиента: {} -> {}",
                             current_monitor, target_monitor, current_cursor, target_cursor
                         );
-                        // Сначала приостанавливаем обработку кадров и сбрасываем NVENC, пока D3D11 устройство и
+                        // Сначала приостанавливаем обработку кадров и сбрасываем кодировщик, пока D3D11 устройство и
                         // текстуры активной сессии захвата ещё живы (иначе nvEncUnregisterResource попадёт на освобождённые ресурсы)
-                        cache_nvenc_resources.store(false, Ordering::SeqCst);
+                        reusable_surface.store(false, Ordering::SeqCst);
                         capture_paused.store(true, Ordering::SeqCst);
-                        *supervisor_encoder.lock() = None;
-                        supervisor_tracking.lock().reset_cooldowns();
+                        video.lock().reset();
                         stop_capture_blocking(capture_session.take()).await;
 
                         // Даем 50 мс для полного завершения потока WGC и освобождения ресурсов GPU
@@ -1453,7 +1336,7 @@ impl RemoteWardHost {
                         .await
                         {
                             Ok(new_session) => {
-                                cache_nvenc_resources.store(
+                                reusable_surface.store(
                                     new_session.backend == CaptureBackend::Wgc,
                                     Ordering::SeqCst,
                                 );
@@ -1508,7 +1391,7 @@ impl RemoteWardHost {
                                 .await
                                 {
                                     Ok(fallback_session) => {
-                                        cache_nvenc_resources.store(
+                                        reusable_surface.store(
                                             fallback_session.backend == CaptureBackend::Wgc,
                                             Ordering::SeqCst,
                                         );
@@ -1554,7 +1437,7 @@ impl RemoteWardHost {
                         .await
                         {
                             Ok(recovered) => {
-                                cache_nvenc_resources.store(
+                                reusable_surface.store(
                                     recovered.backend == CaptureBackend::Wgc,
                                     Ordering::SeqCst,
                                 );
@@ -1599,11 +1482,11 @@ impl RemoteWardHost {
 
         self.state.is_running.store(false, Ordering::SeqCst);
         self.input_injector.release_all();
-        // Явный порядок остановки: сначала запрещаем создание новых сессий NVENC и уничтожаем
-        // текущий NvencEncoder ДО остановки capture_session (чтобы не зависеть от обратного порядка Drop).
-        cache_nvenc_resources.store(false, Ordering::SeqCst);
+        // Явный порядок остановки: сначала запрещаем создание новых сессий кодирования и уничтожаем
+        // текущий кодировщик ДО остановки capture_session (чтобы не зависеть от обратного порядка Drop).
+        reusable_surface.store(false, Ordering::SeqCst);
         capture_paused.store(true, Ordering::SeqCst);
-        *supervisor_encoder.lock() = None;
+        video.lock().reset();
         stop_capture_blocking(capture_session.take()).await;
         // Освобождаем последний отправитель video-sender канала (on_frame + sender_tx) до join.
         drop(on_frame);
@@ -1949,67 +1832,6 @@ async fn shutdown_tasks_and_threads<const T: usize, const H: usize>(
     .await;
 }
 
-/// Счётчик временного отката (cooldown) для предотвращения повторения сбоев NVENC на 60-144 FPS.
-struct RetryCooldown {
-    retry_after: Option<Instant>,
-    backoff: Duration,
-}
-
-impl RetryCooldown {
-    fn new(backoff: Duration) -> Self {
-        Self {
-            retry_after: None,
-            backoff,
-        }
-    }
-
-    fn is_cooling_down(&self, now: Instant) -> bool {
-        self.retry_after.is_some_and(|until| now < until)
-    }
-
-    fn trigger(&mut self, now: Instant) {
-        self.retry_after = Some(now + self.backoff);
-    }
-
-    fn reset(&mut self) {
-        self.retry_after = None;
-    }
-}
-
-/// Отслеживание активных параметров NVENC и cooldown-таймеров переинициализации/перенастройки.
-struct EncoderTrackingState {
-    last_codec: VideoCodec,
-    last_bitrate_kbps: u32,
-    last_fps: u32,
-    init_cooldown: RetryCooldown,
-    reconfig_cooldown: RetryCooldown,
-    failed_init_target: Option<(u32, u32, usize, VideoCodec)>,
-}
-
-impl EncoderTrackingState {
-    fn new(
-        initial_codec: VideoCodec,
-        initial_bitrate_kbps: u32,
-        initial_fps: u32,
-        backoff: Duration,
-    ) -> Self {
-        Self {
-            last_codec: initial_codec,
-            last_bitrate_kbps: initial_bitrate_kbps,
-            last_fps: initial_fps,
-            init_cooldown: RetryCooldown::new(backoff),
-            reconfig_cooldown: RetryCooldown::new(backoff),
-            failed_init_target: None,
-        }
-    }
-
-    fn reset_cooldowns(&mut self) {
-        self.init_cooldown.reset();
-        self.reconfig_cooldown.reset();
-        self.failed_init_target = None;
-    }
-}
-
 fn sync_injector_region(
     injector: &WindowsInputInjector,
     monitor_index: u32,
@@ -2028,6 +1850,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires an active desktop and NVIDIA NVENC"]
     fn test_wgc_nvenc_pipeline() {
         use std::sync::atomic::{AtomicU32, Ordering};
         use std::time::Duration;
@@ -2035,44 +1858,31 @@ mod tests {
         let encoded_count = Arc::new(AtomicU32::new(0));
         let ec = Arc::clone(&encoded_count);
 
-        let encoder_opt = Arc::new(std::sync::Mutex::new(None));
-        let enc_clone = Arc::clone(&encoder_opt);
-
-        let session = ScreenCaptureSession::start(move |tex, dev, w, h| {
-            let mut enc_guard = enc_clone.lock().unwrap();
-            if enc_guard.is_none() {
-                println!("Init Nvenc with dev={:?}, {}x{}", dev, w, h);
-                // SAFETY: `dev` передан из активного синхронного колбэка сессии захвата.
-                match unsafe {
-                    NvencEncoder::new_from_raw_device(dev, w, h, 60, 20_000, VideoCodec::H264)
-                } {
-                    Ok(e) => {
-                        println!("Nvenc created successfully!");
-                        *enc_guard = Some(e);
-                    }
-                    Err(err) => {
-                        println!("Nvenc creation failed: {:?}", err);
-                        return Err(Box::new(std::io::Error::other(format!("{:?}", err))));
-                    }
-                }
+        let encoder = Mutex::new(Pipeline::default());
+        let output: Output = Arc::new(move |unit| {
+            if !unit.bytes.is_empty() {
+                ec.fetch_add(1, Ordering::SeqCst);
             }
-
-            if let Some(ref mut encoder) = *enc_guard {
-                // SAFETY: `tex` валиден в пределах синхронного колбэка и создан на устройстве `dev`.
-                match unsafe { encoder.encode_frame_raw(tex, false) } {
-                    Ok(frame) => {
-                        println!(
-                            "Frame encoded: len={}, keyframe={}",
-                            frame.data.len(),
-                            frame.is_keyframe
-                        );
-                        ec.fetch_add(1, Ordering::SeqCst);
-                    }
-                    Err(err) => {
-                        println!("Frame encode failed: {:?}", err);
-                    }
-                }
-            }
+            true
+        });
+        let session = host_capture::WgcCaptureSession::start(move |tex, dev, w, h| {
+            // SAFETY: WGC owns both pointers during the callback.
+            let frame = unsafe { CaptureFrame::borrow(&tex, &dev, (w, h), true)? };
+            let settings = Settings {
+                codec: VideoCodec::H264,
+                fps: 60,
+                bitrate_kbps: 20000,
+            };
+            encoder.lock().submit(
+                &frame,
+                FrameInfo {
+                    session_id: 1,
+                    timestamp_us: 0,
+                    refresh: false,
+                    settings,
+                },
+                &output,
+            )?;
             Ok(())
         });
 
@@ -2081,13 +1891,62 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1500));
                 let count = encoded_count.load(Ordering::SeqCst);
                 println!("Frames successfully encoded by NVENC in 1.5s: {}", count);
-                *encoder_opt.lock().unwrap() = None;
                 s.stop();
+                assert!(count > 0, "no encoded frames");
             }
             Err(e) => {
-                println!("Capture session start failed: {:?}", e);
+                panic!("Capture session start failed: {:?}", e);
             }
         }
+    }
+
+    #[test]
+    fn failed_preparation_never_publishes_a_session() {
+        let state = RemoteWardHost::new(HostConfig {
+            auth_token: 42,
+            ..HostConfig::default()
+        })
+        .state();
+        let slot = Mutex::new(Pipeline::default());
+        let mut h = core_protocol::ClientHello {
+            client_token: 42,
+            ..Default::default()
+        };
+        let src = SocketAddr::from(([127, 0, 0, 1], 8080));
+        assert_eq!(
+            prepare_session(&state, &slot, &h, src, 42, 60),
+            Err("waiting for capture device")
+        );
+        h.protocol_version += 1;
+        assert_eq!(
+            prepare_session(&state, &slot, &h, src, 42, 60),
+            Err("incompatible protocol")
+        );
+        assert_eq!(state.session_id.load(Ordering::Acquire), 0);
+        assert!(state.client_endpoint.read().is_none());
+        assert!(state.client_control_endpoint.read().is_none());
+    }
+
+    #[test]
+    fn codec_selection_requires_both_peers() {
+        let mut h = core_protocol::ClientHello {
+            preferred_codec: Some(VideoCodec::HEVC),
+            supported_codecs: vec![VideoCodec::HEVC, VideoCodec::H264],
+            ..Default::default()
+        };
+        let mut attempts = Vec::new();
+        assert_eq!(
+            select_codec(&h, |c| {
+                attempts.push(c);
+                c == VideoCodec::H264
+            }),
+            Some(VideoCodec::H264)
+        );
+        assert_eq!(attempts, h.supported_codecs);
+        h.supported_codecs.truncate(1);
+        assert_eq!(select_codec(&h, |c| c == VideoCodec::H264), None);
+        h.supported_codecs.clear();
+        assert_eq!(select_codec(&h, |_| panic!("unadvertised codec")), None);
     }
 
     #[test]
@@ -2369,21 +2228,6 @@ mod tests {
         assert_eq!(state.session_id.load(Ordering::SeqCst), 0);
         assert_eq!(*state.client_endpoint.read(), None);
         assert_eq!(*state.client_control_endpoint.read(), None);
-    }
-
-    #[test]
-    fn test_retry_cooldown_backoff() {
-        let mut cd = RetryCooldown::new(Duration::from_secs(2));
-        let t0 = Instant::now();
-        assert!(!cd.is_cooling_down(t0));
-
-        cd.trigger(t0);
-        assert!(cd.is_cooling_down(t0));
-        assert!(cd.is_cooling_down(t0 + Duration::from_millis(1999)));
-        assert!(!cd.is_cooling_down(t0 + Duration::from_secs(2)));
-
-        cd.reset();
-        assert!(!cd.is_cooling_down(t0));
     }
 
     #[test]

@@ -12,6 +12,8 @@ description = "Zero-copy Windows Graphics Capture (WGC) and DXGI Desktop Duplica
 thiserror = { workspace = true }
 tracing = { workspace = true }
 windows-capture = "2.0"
+# Match the COM wrapper used by windows-capture at the callback boundary.
+capture-core = { package = "windows-core", version = "0.62" }
 
 [dependencies.windows]
 workspace = true

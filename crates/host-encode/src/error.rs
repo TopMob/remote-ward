@@ -2,6 +2,16 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum EncodeError {
+    #[error("unsupported encode configuration: {0}")]
+    Unsupported(&'static str),
+    #[error("encoder busy")]
+    Busy,
+    #[error("capture device unavailable")]
+    DeviceLost,
+    #[error("encoder worker stopped")]
+    WorkerStopped,
+    #[error("cannot start encoder worker: {0}")]
+    WorkerStart(std::io::Error),
     #[error("Ошибка Windows API: {0}")]
     Windows(#[from] windows::core::Error),
 

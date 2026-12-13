@@ -34,6 +34,8 @@ logs/
 *.h264
 *.h265
 *.hevc
+!crates/client-app/src/fixtures/levels.hevc
+!crates/client-app/src/fixtures/levels.h264
 *.ivf
 *.mp4
 *.mkv

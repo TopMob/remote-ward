@@ -10,6 +10,15 @@ pub use frame::*;
 pub use input::*;
 pub use packet::*;
 
+/// Maximum 8K UHD pixel budget for 8-bit 4:2:0, including portrait displays.
+pub fn valid_stream_size(width: u32, height: u32) -> bool {
+    (2..=8192).contains(&width)
+        && (2..=8192).contains(&height)
+        && width % 2 == 0
+        && height % 2 == 0
+        && width * height <= 8192 * 4320
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

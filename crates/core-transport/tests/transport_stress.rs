@@ -676,7 +676,8 @@ fn test_process_packet_into_zero_allocation_reuse_stress() {
             &frame_data,
             DEFAULT_MAX_PAYLOAD_SIZE,
             &mut pkt_pool,
-        );
+        )
+        .unwrap();
 
         let mut completed = false;
         for pkt in &pkt_pool[..pkt_count] {

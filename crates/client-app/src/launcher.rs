@@ -964,7 +964,7 @@ impl LauncherUI {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(theme::dim("Кодек:"));
                     let is_h264 = config.preferred_codec == core_protocol::VideoCodec::H264;
-                    if ui.selectable_label(is_h264, "H.264 (NVENC)").clicked() {
+                    if ui.selectable_label(is_h264, "H.264").clicked() {
                         config.preferred_codec = core_protocol::VideoCodec::H264;
                         Self::mark_custom_if_needed(config);
                         config.save();

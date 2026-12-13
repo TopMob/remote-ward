@@ -3,7 +3,7 @@ pub(crate) mod shortcuts;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Notify};
 use winit::application::ApplicationHandler;
@@ -72,6 +72,8 @@ pub enum StreamFrameData {
     Gpu {
         texture: ID3D11Texture2D,
         subresource: u32,
+        lease: crate::decoder::SurfaceLease,
+        crop: (u32, u32),
     },
     Cpu {
         data: Vec<u8>,
@@ -85,7 +87,41 @@ pub struct StreamFrame {
     pub payload: StreamFrameData,
 }
 
+#[derive(Default)]
+struct VideoMetrics {
+    kbps: AtomicU32,
+    decode_us: AtomicU32,
+    render_us: AtomicU32,
+}
+
+#[derive(Default)]
+struct ReceiveWindow {
+    bytes: u64,
+    previous: Option<(u64, Instant)>,
+    jitter_us: f64,
+}
+
+impl ReceiveWindow {
+    fn complete(&mut self, pts: u64, now: Instant, bytes: usize) {
+        self.bytes += bytes as u64;
+        if let Some((prev, arrival)) = self.previous {
+            if pts <= prev {
+                return;
+            }
+            let delta = now.duration_since(arrival).as_micros() as u64;
+            let variation = delta.abs_diff(pts - prev);
+            self.jitter_us += (variation as f64 - self.jitter_us) / 16.0;
+        }
+        self.previous = Some((pts, now));
+    }
+
+    fn take_kbps(&mut self, elapsed: Duration) -> u32 {
+        (std::mem::take(&mut self.bytes) as f64 * 0.008 / elapsed.as_secs_f64()).round() as u32
+    }
+}
+
 pub struct StreamingSession {
+    metrics: Arc<VideoMetrics>,
     pub session_id: u64,
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
     pub control_tx: mpsc::UnboundedSender<ControlMessage>,
@@ -564,7 +600,9 @@ impl RemoteWardClientApp {
         });
         let fps = self.last_fps;
         let decode_ms = self.last_decode_ms;
-        let bitrate = self.app_config.bitrate_mbps as f32;
+        let bitrate = self.session.as_ref().map_or(0.0, |s| {
+            s.metrics.kbps.load(Ordering::Relaxed) as f32 / 1000.0
+        });
 
         if let (Some(ref window), Some(ref mut state)) = (&self.window, &mut self.egui_winit_state)
         {
@@ -643,6 +681,24 @@ impl RemoteWardClientApp {
             return;
         }
 
+        let Some(monitor) = self
+            .window
+            .as_ref()
+            .and_then(|w| w.current_monitor().or_else(|| w.primary_monitor()))
+        else {
+            self.launcher_ui.error_message = Some("Не удалось определить монитор".into());
+            return;
+        };
+        let size = monitor.size();
+        let display = (
+            size.width,
+            size.height,
+            monitor
+                .refresh_rate_millihertz()
+                .unwrap_or(0)
+                .div_ceil(1000),
+            monitor.scale_factor() as f32,
+        );
         self.connecting_target = Some(target_endpoint.clone());
         self.launcher_ui.error_message = None;
 
@@ -659,6 +715,7 @@ impl RemoteWardClientApp {
             let res = spawn_streaming_pipeline(
                 target_endpoint,
                 &config_clone,
+                display,
                 d3d11_device,
                 is_running,
                 cancel_notify,
@@ -1018,6 +1075,9 @@ impl ApplicationHandler for RemoteWardClientApp {
                         }
                         self.keyboard.reset();
                         self.keyboard.configure(&self.app_config);
+                        self.frames_rendered = 0;
+                        self.last_fps = 0;
+                        self.last_stats_instant = Instant::now();
                         self.session = Some(session);
                         self.sync_stream_input();
                     }
@@ -1097,24 +1157,28 @@ impl ApplicationHandler for RemoteWardClientApp {
 
                 let cas_strength = self.app_config.cas_sharpening;
                 let fastsync_tearing = self.app_config.fastsync_tearing;
+                let render_start = Instant::now();
                 let mut draw_res: Option<Result<(), windows::core::Error>> = None;
 
                 if let Some(ref mut d3d11) = self.renderer {
-                    self.frames_rendered += 1;
                     d3d11.set_cas_strength(cas_strength);
                     d3d11.set_fastsync_enabled(fastsync_tearing);
                     match frame.payload {
                         StreamFrameData::Gpu {
                             texture,
                             subresource,
+                            lease,
+                            crop,
                         } => {
                             draw_res = Some(d3d11.draw_nv12_texture(
                                 &texture,
                                 subresource,
+                                crop,
                                 frame.width,
                                 frame.height,
                             ));
                             drop(texture);
+                            drop(lease);
                         }
                         StreamFrameData::Cpu { data } => {
                             draw_res = Some(d3d11.draw_nv12(&data, frame.width, frame.height));
@@ -1129,6 +1193,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                     }
                 }
 
+                let drew_frame = matches!(draw_res, Some(Ok(())));
                 if let Some(Err(e)) = draw_res {
                     if self.handle_renderer_error("video draw", &e) {
                         return;
@@ -1144,6 +1209,26 @@ impl ApplicationHandler for RemoteWardClientApp {
                     )
                 {
                     self.last_hud_present = Instant::now();
+                    if drew_frame {
+                        self.frames_rendered += 1;
+                        if let Some(session) = &self.session {
+                            let render_us =
+                                render_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                            session
+                                .metrics
+                                .render_us
+                                .store(render_us, Ordering::Relaxed);
+                            session.metrics.decode_us.store(
+                                frame.latency_us.min(u32::MAX as u64) as u32,
+                                Ordering::Relaxed,
+                            );
+                            tracing::trace!(
+                                render_us,
+                                decode_us = frame.latency_us,
+                                "present submitted"
+                            );
+                        }
+                    }
                 }
             } else if self.launcher_ui.show_overlay
                 && self.last_hud_present.elapsed() >= Duration::from_millis(16)
@@ -1178,7 +1263,9 @@ impl ApplicationHandler for RemoteWardClientApp {
 
             // Статистика FPS
             if self.last_stats_instant.elapsed() >= Duration::from_secs(1) {
-                self.last_fps = self.frames_rendered as u32;
+                self.last_fps = (self.frames_rendered as f64
+                    / self.last_stats_instant.elapsed().as_secs_f64())
+                .round() as u32;
                 self.frames_rendered = 0;
                 self.last_stats_instant = Instant::now();
                 let rtt_ms = self.session.as_ref().map_or(0.0, |s| {
@@ -1341,6 +1428,8 @@ fn dispatch_decoded_output(
         DecodedFrameOutput::Gpu {
             texture,
             subresource,
+            lease,
+            crop,
             width,
             height,
             decode_time_us,
@@ -1353,6 +1442,8 @@ fn dispatch_decoded_output(
                 payload: StreamFrameData::Gpu {
                     texture,
                     subresource,
+                    lease,
+                    crop,
                 },
             });
         }
@@ -1406,15 +1497,39 @@ fn send_pending_nacks(
     *last_nack_instant = Instant::now();
 }
 
-/// Асинхронное создание и запуск всех сетевых компонентов стрима
+fn validate_reply(
+    reply: &core_protocol::ServerHello,
+    offered: &[VideoCodec],
+    fps: u32,
+) -> Result<(), String> {
+    if reply.protocol_version != u32::from(core_protocol::PROTOCOL_VERSION) {
+        return Err("Несовместимая версия хоста".into());
+    }
+    if !offered.contains(&reply.selected_codec) {
+        return Err("Хост выбрал недоступный декодер".into());
+    }
+    if reply.session_id == 0
+        || !core_protocol::valid_stream_size(reply.width, reply.height)
+        || reply.target_fps != fps
+        || !(30..=144).contains(&reply.target_fps)
+    {
+        return Err("Хост вернул некорректные параметры видео".into());
+    }
+    Ok(())
+}
+
 async fn spawn_streaming_pipeline(
     host_endpoint: String,
     config: &AppConfig,
+    display: (u32, u32, u32, f32),
     d3d11_device: Option<ID3D11Device>,
     is_running: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
 ) -> Result<StreamingSession, String> {
     let host_video_port = 48000u16;
+    let metrics = Arc::new(VideoMetrics::default());
+    let rx_metrics = Arc::clone(&metrics);
+    let ping_origin = Instant::now();
     let current_rtt_us = Arc::new(AtomicU32::new(0));
 
     // 0. Асинхронное разрешение имени хоста или IP-адреса без блокировки UI-потока
@@ -1470,19 +1585,27 @@ async fn spawn_streaming_pipeline(
     let target_bitrate = config.bitrate_mbps.saturating_mul(1000).max(10_000);
     let target_fps = config.target_fps;
 
+    let probe_device = d3d11_device.clone();
+    let routes = tokio::task::spawn_blocking(move || MftVideoDecoder::tested_codecs(probe_device))
+        .await
+        .map_err(|e| e.to_string())?;
+    let offered: Vec<_> = routes.iter().map(|&(codec, _)| codec).collect();
+    if offered.is_empty() {
+        return Err("Нет доступных видеодекодеров Media Foundation".into());
+    }
     let hello = ControlMessage::ClientHello(ClientHello {
         client_name: "remote-ward-client".into(),
         client_version: "0.1.0".into(),
         protocol_version: core_protocol::PROTOCOL_VERSION as u32,
         client_token: config.auth_token,
-        supported_codecs: MftVideoDecoder::supported_codecs(),
+        supported_codecs: offered.clone(),
         preferred_codec: Some(config.preferred_codec),
-        screen_width: 2560,
-        screen_height: 1440,
+        screen_width: display.0,
+        screen_height: display.1,
         target_fps,
-        display_refresh_rate: target_fps,
+        display_refresh_rate: display.2,
         supports_tearing: config.fastsync_tearing,
-        dpi_scale: 1.0,
+        dpi_scale: display.3,
         video_port: local_video_port,
         supports_nack: true,
     });
@@ -1514,14 +1637,18 @@ async fn spawn_streaming_pipeline(
                     if src != host_ctrl_addr {
                         continue;
                     }
-                    if let Ok(ControlMessage::ServerHello(h)) =
-                        ControlMessage::from_packet(&handshake_buf[..len])
-                    {
-                        if h.session_id == 0 {
-                            continue;
+                    match ControlMessage::from_packet(&handshake_buf[..len]) {
+                        Ok(ControlMessage::ServerHello(h)) if h.session_id != 0 => {
+                            server_hello_opt = Some(h);
+                            break;
                         }
-                        server_hello_opt = Some(h);
-                        break;
+                        Ok(ControlMessage::Disconnect {
+                            session_id: 0,
+                            reason,
+                        }) if reason == "no_common_codec" => {
+                            return Err("Нет общего видеокодека с хостом".into());
+                        }
+                        _ => {}
                     }
                 }
                 _ => break,
@@ -1548,11 +1675,14 @@ async fn spawn_streaming_pipeline(
         return Err("Подключение отменено".to_string());
     }
 
-    let session_id = server_hello.session_id.max(1);
+    validate_reply(&server_hello, &offered, target_fps)?;
+    let session_id = server_hello.session_id;
     let negotiated_codec = server_hello.selected_codec;
-    let negotiated_width = server_hello.width.max(640);
-    let negotiated_height = server_hello.height.max(480);
-    let negotiated_fps = server_hello.target_fps.max(30);
+    let shared_device_ok = routes.contains(&(negotiated_codec, true));
+    let d3d11_device = d3d11_device.filter(|_| shared_device_ok);
+    let negotiated_width = server_hello.width;
+    let negotiated_height = server_hello.height;
+    let negotiated_fps = server_hello.target_fps;
 
     tracing::info!(
         "Хост подтвердил сеанс [session_id={}]: {} [{}x{} @ {} FPS, кодек={:?}]",
@@ -1636,19 +1766,20 @@ async fn spawn_streaming_pipeline(
                                 ..
                             } => {
                                 current_monitor_shared_ctrl.store(monitor_index, Ordering::Relaxed);
-                                if width > 0 && height > 0 {
+                                if core_protocol::valid_stream_size(width, height) {
                                     let _ = monitor_resize_tx.send((width, height));
                                 }
                             }
                             ControlMessage::Pong {
                                 send_timestamp_us, ..
                             } => {
-                                let now_us = SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_micros()
-                                    as u64;
-                                let rtt = now_us.saturating_sub(send_timestamp_us) as u32;
+                                let now_us = ping_origin.elapsed().as_micros() as u64;
+                                let Some(rtt) = now_us
+                                    .checked_sub(send_timestamp_us)
+                                    .and_then(|d| u32::try_from(d).ok())
+                                else {
+                                    continue;
+                                };
                                 current_rtt_rx.store(rtt, Ordering::Relaxed);
                             }
                             _ => {}
@@ -1680,10 +1811,7 @@ async fn spawn_streaming_pipeline(
                 break;
             }
             seq = seq.wrapping_add(1);
-            let now_us = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_micros() as u64;
+            let now_us = ping_origin.elapsed().as_micros() as u64;
             let ping = ControlMessage::Ping {
                 session_id,
                 sequence: seq,
@@ -1753,23 +1881,11 @@ async fn spawn_streaming_pipeline(
         let _ = buf_pool_tx.try_send(Vec::with_capacity(initial_prealloc_size));
     }
     let buf_pool_tx_session = buf_pool_tx.clone();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
 
     std::thread::Builder::new()
         .name("video-decoder".into())
         .spawn(move || {
-            // SAFETY: Инициализация COM MTA для MFT декодера в системном потоке
-            unsafe {
-                let _ = windows::Win32::System::Com::CoInitializeEx(
-                    None,
-                    windows::Win32::System::Com::COINIT_MULTITHREADED,
-                );
-            }
-
-            let effective_codec = if MftVideoDecoder::is_codec_supported(negotiated_codec) {
-                negotiated_codec
-            } else {
-                VideoCodec::H264
-            };
             let mut active_width = initial_width;
             let mut active_height = initial_height;
             let mut prealloc_size = initial_prealloc_size;
@@ -1777,11 +1893,14 @@ async fn spawn_streaming_pipeline(
             let mut decoder_opt = create_mft_decoder(
                 active_width,
                 active_height,
-                effective_codec,
+                negotiated_codec,
                 negotiated_fps,
                 active_d3d11_device.as_ref(),
             );
 
+            if ready_tx.send(decoder_opt.is_some()).is_err() || decoder_opt.is_none() {
+                return;
+            }
             let mut last_decode_warn = Instant::now() - Duration::from_secs(5);
             let mut suppressed_decode_warns = 0u32;
             const DECODER_RESET_COOLDOWN: Duration = Duration::from_millis(400);
@@ -1792,7 +1911,7 @@ async fn spawn_streaming_pipeline(
                     Some(assembled_frame) => {
                         while let Ok(new_device) = device_reset_rx.try_recv() {
                             decoder_opt = None;
-                            active_d3d11_device = new_device;
+                            active_d3d11_device = new_device.filter(|_|shared_device_ok);
                         }
 
                         let mut monitor_switched = false;
@@ -1857,7 +1976,7 @@ async fn spawn_streaming_pipeline(
                                         if let Some(mut new_dec) = create_mft_decoder(
                                             active_width,
                                             active_height,
-                                            effective_codec,
+                                            negotiated_codec,
                                             negotiated_fps,
                                             active_d3d11_device.as_ref(),
                                         ) {
@@ -1899,7 +2018,7 @@ async fn spawn_streaming_pipeline(
                             if let Some(mut new_dec) = create_mft_decoder(
                                 active_width,
                                 active_height,
-                                effective_codec,
+                                negotiated_codec,
                                 negotiated_fps,
                                 active_d3d11_device.as_ref(),
                             ) {
@@ -1933,21 +2052,31 @@ async fn spawn_streaming_pipeline(
                     None => break,
                 }
             }
-
-            // SAFETY: Все COM-объекты декодера (IMFTransform / ID3D11Device) обязаны быть освобождены ДО CoUninitialize()
-            drop(decoder_opt);
-            drop(active_d3d11_device);
-
-            // SAFETY: Деинициализация COM-апартаментов при завершении потока декодера
-            unsafe {
-                windows::Win32::System::Com::CoUninitialize();
-            }
         })
         .map_err(|e| {
             is_running.store(false, Ordering::SeqCst);
             cancel_notify.notify_waiters();
             format!("Не удалось запустить поток декодера: {:?}", e)
         })?;
+
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(5), ready_rx).await,
+        Ok(Ok(true))
+    ) {
+        is_running.store(false, Ordering::Release);
+        cancel_notify.notify_waiters();
+        if let Ok(bytes) = (ControlMessage::Disconnect {
+            session_id,
+            reason: "decoder_init_failed".into(),
+        })
+        .to_packet()
+        {
+            let _ = control_socket.send_to(&bytes, host_ctrl_addr).await;
+        }
+        return Err(format!(
+            "Не удалось открыть декодер {negotiated_codec:?} для {initial_width}×{initial_height}"
+        ));
+    }
 
     // 10. Задача отправки команд управления (NACK/IDR/ClientStats)
     let ctrl_socket_cmds = Arc::clone(&control_socket);
@@ -1988,8 +2117,9 @@ async fn spawn_streaming_pipeline(
             let mut latest_rx_frame_id: Option<u32> = None;
             let mut last_frame_id_opt: Option<u32> = None;
             let mut waiting_for_clean_keyframe = false;
-            let mut packets_received_window = 0u32;
-            let mut packets_lost_window = 0u32;
+            let mut window = ReceiveWindow::default();
+            let mut previous_complete = None;
+            let mut sequence_gaps = 0u64;
             let mut nack_sent_window = 0u32;
             let mut last_stats_sent = Instant::now();
             let mut last_nack_instant = Instant::now() - Duration::from_millis(50);
@@ -2002,7 +2132,18 @@ async fn spawn_streaming_pipeline(
                 }
 
                 if last_stats_sent.elapsed() >= Duration::from_millis(1000) {
-                    let total_pkts = packets_received_window.saturating_add(packets_lost_window);
+                    let (packets_lost_window, total_pkts) = reassembler.take_fragment_counts();
+                    let kbps = window.take_kbps(last_stats_sent.elapsed());
+                    rx_metrics.kbps.store(kbps, Ordering::Relaxed);
+                    let gaps = std::mem::take(&mut sequence_gaps);
+                    tracing::debug!(
+                        kbps,
+                        gaps,
+                        missing = packets_lost_window,
+                        expected = total_pkts,
+                        jitter_us = window.jitter_us,
+                        "video receive"
+                    );
                     let loss_rate = if total_pkts >= 50 {
                         packets_lost_window as f32 / total_pkts as f32
                     } else {
@@ -2011,14 +2152,12 @@ async fn spawn_streaming_pipeline(
                     let _ = control_cmd_tx_rx.send(ControlMessage::ClientStats {
                         session_id,
                         rtt_us: current_rtt_stats.load(Ordering::Relaxed),
-                        jitter_us: 0,
-                        decode_latency_us: 0,
-                        render_latency_us: 0,
+                        jitter_us: window.jitter_us.round() as u32,
+                        decode_latency_us: rx_metrics.decode_us.swap(0, Ordering::Relaxed),
+                        render_latency_us: rx_metrics.render_us.swap(0, Ordering::Relaxed),
                         packet_loss_rate: loss_rate,
                         nack_sent_count: nack_sent_window,
                     });
-                    packets_received_window = 0;
-                    packets_lost_window = 0;
                     nack_sent_window = 0;
                     last_stats_sent = Instant::now();
                 }
@@ -2073,7 +2212,6 @@ async fn spawn_streaming_pipeline(
                             continue;
                         }
 
-                        packets_received_window = packets_received_window.saturating_add(1);
                         latest_rx_frame_id = Some(match latest_rx_frame_id {
                             Some(prev) if !core_transport::is_newer_frame(pkt_fid, prev) => prev,
                             _ => pkt_fid,
@@ -2082,11 +2220,26 @@ async fn spawn_streaming_pipeline(
                         let datagram = &buf[..len];
                         match reassembler.process_packet(datagram) {
                             Ok(Some(assembled_frame)) => {
-                                if assembled_frame.is_keyframe {
-                                    waiting_for_clean_keyframe = false;
-                                    last_frame_id_opt = Some(assembled_frame.frame_id);
-                                    let _ = raw_frame_tx.try_send(assembled_frame);
-                                } else {
+                                let fid = assembled_frame.frame_id;
+                                if previous_complete
+                                    .is_none_or(|old| core_transport::is_newer_frame(fid, old))
+                                {
+                                    if let Some(old) = previous_complete {
+                                        sequence_gaps += u64::from(fid.wrapping_sub(old) - 1);
+                                    }
+                                    previous_complete = Some(fid);
+                                }
+                                window.complete(
+                                    assembled_frame.timestamp_us,
+                                    Instant::now(),
+                                    assembled_frame.data.len(),
+                                );
+                                tracing::trace!(
+                                    frame_id = fid,
+                                    pts_us = assembled_frame.timestamp_us,
+                                    "reassembled"
+                                );
+                                if !assembled_frame.is_keyframe {
                                     let is_gap = match last_frame_id_opt {
                                         Some(last_id) => core_transport::is_newer_frame(
                                             assembled_frame.frame_id,
@@ -2097,15 +2250,6 @@ async fn spawn_streaming_pipeline(
 
                                     if is_gap {
                                         waiting_for_clean_keyframe = true;
-                                        let gap = last_frame_id_opt.map_or(1, |lid| {
-                                            assembled_frame
-                                                .frame_id
-                                                .wrapping_sub(lid.wrapping_add(1))
-                                                .max(1)
-                                        });
-                                        packets_lost_window = packets_lost_window
-                                            .saturating_add(gap.saturating_mul(20));
-
                                         if last_idr_request.elapsed() >= Duration::from_millis(50) {
                                             let _ =
                                                 control_cmd_tx_rx
@@ -2121,22 +2265,20 @@ async fn spawn_streaming_pipeline(
                                     if waiting_for_clean_keyframe {
                                         continue;
                                     }
-
-                                    let fid = assembled_frame.frame_id;
-                                    if raw_frame_tx.try_send(assembled_frame).is_ok() {
-                                        last_frame_id_opt = Some(fid);
-                                    } else {
-                                        waiting_for_clean_keyframe = true;
-                                        if last_idr_request.elapsed() >= Duration::from_millis(50) {
-                                            let _ =
-                                                control_cmd_tx_rx
-                                                    .send(ControlMessage::RequestKeyframe {
-                                                    session_id,
-                                                    reason:
-                                                        core_protocol::KeyframeReason::DecoderReset,
-                                                });
-                                            last_idr_request = Instant::now();
-                                        }
+                                }
+                                if raw_frame_tx.try_send(assembled_frame).is_ok() {
+                                    waiting_for_clean_keyframe = false;
+                                    last_frame_id_opt = Some(fid);
+                                } else {
+                                    waiting_for_clean_keyframe = true;
+                                    if last_idr_request.elapsed() >= Duration::from_millis(50) {
+                                        let _ = control_cmd_tx_rx.send(
+                                            ControlMessage::RequestKeyframe {
+                                                session_id,
+                                                reason: core_protocol::KeyframeReason::DecoderReset,
+                                            },
+                                        );
+                                        last_idr_request = Instant::now();
                                     }
                                 }
                             }
@@ -2194,6 +2336,7 @@ async fn spawn_streaming_pipeline(
         is_running,
         cancel_notify,
         current_rtt_us,
+        metrics,
         current_monitor_shared,
     })
 }
@@ -2316,5 +2459,61 @@ mod tests {
             !registered(6),
             "raw keyboard conflicts with the hook: {devices:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod receive_tests {
+    use super::*;
+    #[test]
+    fn handshake_validates_exact_stream_before_allocation() {
+        let reply = core_protocol::ServerHello {
+            session_id: 1,
+            width: 320,
+            height: 240,
+            ..Default::default()
+        };
+        let validate = |v: &core_protocol::ServerHello| validate_reply(v, &[VideoCodec::H264], 60);
+        assert!(validate(&reply).is_ok());
+        for invalid in [
+            core_protocol::ServerHello {
+                protocol_version: 2,
+                ..reply.clone()
+            },
+            core_protocol::ServerHello {
+                selected_codec: VideoCodec::HEVC,
+                ..reply.clone()
+            },
+            core_protocol::ServerHello {
+                target_fps: 30,
+                ..reply.clone()
+            },
+            core_protocol::ServerHello {
+                width: u32::MAX,
+                ..reply.clone()
+            },
+            core_protocol::ServerHello {
+                height: 239,
+                ..reply.clone()
+            },
+            core_protocol::ServerHello {
+                session_id: 0,
+                ..reply.clone()
+            },
+        ] {
+            assert!(validate(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn goodput_and_jitter_use_deltas_and_ignore_old_timestamps() {
+        let start = Instant::now();
+        let mut w = ReceiveWindow::default();
+        w.complete(100, start, 1000);
+        w.complete(1100, start + Duration::from_micros(1160), 1000);
+        w.complete(1, start + Duration::from_micros(1200), 500);
+        assert_eq!(w.jitter_us, 10.0);
+        assert_eq!(w.take_kbps(Duration::from_millis(2000)), 10);
+        assert_eq!(w.take_kbps(Duration::from_secs(1)), 0);
     }
 }

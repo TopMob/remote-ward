@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Remote-Ward · Desktop motion fixture</title>
+<style>
+  body { margin: 0; background: #101520; overflow: hidden }
+  canvas { display: block; width: 100vw; height: 100vh }
+</style>
+<canvas width="1920" height="1080" aria-label="Color bars, fine text and scrolling test grid"></canvas>
+<script>
+"use strict";
+const ctx = document.querySelector("canvas").getContext("2d", {alpha: false});
+const colors = ["#fff","#ff0","#0ff","#0f0","#f0f","#f00","#00f","#000"];
+const grid = document.createElement("canvas");
+grid.width = 1920;
+grid.height = 864;
+const g = grid.getContext("2d");
+g.font = "16px Consolas, monospace";
+for (let row = 0; row < 24; row++) {
+  for (let col = 0; col < 12; col++) {
+    g.fillStyle = (row + col) % 2 ? "#111927" : "#1d3146";
+    g.fillRect(col*160, row*36, 160, 36);
+    g.fillStyle = ["#f0f5ff","#ff9066","#63eed3"][(row + col)%3];
+    g.fillText("Aa 09 | " + (row*12+col), col*160+10, row*36+23);
+  }
+}
+function draw(time) {
+  const frame = Math.floor(time*60/1000) % 600;
+  colors.forEach((color, i) => {
+    ctx.fillStyle = color;
+    ctx.fillRect(i*240, 0, 240, 216);
+  });
+  const shift = (frame * 6) % 864;
+  ctx.drawImage(grid,0,shift,1920,864-shift,0,216,1920,864-shift);
+  ctx.drawImage(grid,0,1080-shift);
+  ctx.fillStyle = "#ffca45";
+  ctx.fillRect(frame*3, 560, 120, 120);
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script>
+</html>

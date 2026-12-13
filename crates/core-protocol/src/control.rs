@@ -287,6 +287,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hello_v1_golden_packets() {
+        let client = ControlMessage::ClientHello(ClientHello {
+            client_name: "C".into(),
+            client_version: "1".into(),
+            client_token: 7,
+            supported_codecs: vec![VideoCodec::H264, VideoCodec::HEVC],
+            preferred_codec: Some(VideoCodec::HEVC),
+            ..Default::default()
+        });
+        let server = ControlMessage::ServerHello(ServerHello {
+            server_name: "S".into(),
+            server_version: "1".into(),
+            session_id: 9,
+            selected_codec: VideoCodec::HEVC,
+            ..Default::default()
+        });
+        for (msg, hex) in [
+            (
+                client,
+                concat!(
+                    "01 00000000 0100000000000000 43 0100000000000000 31 ",
+                    "01000000 0700000000000000 0200000000000000 00000000 01000000 01 01000000 ",
+                    "80070000 38040000 3c000000 3c000000 01 0000803f 80bb 01"
+                ),
+            ),
+            (
+                server,
+                concat!(
+                    "01 01000000 0100000000000000 53 0100000000000000 31 ",
+                    "01000000 0900000000000000 01000000 01000000 80070000 38040000 3c000000 01"
+                ),
+            ),
+        ] {
+            let hex = hex.replace(' ', "");
+            let bytes: Vec<_> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect();
+            assert_eq!(msg.to_packet().unwrap(), bytes);
+            assert_eq!(
+                ControlMessage::from_packet(&bytes)
+                    .unwrap()
+                    .to_packet()
+                    .unwrap(),
+                bytes
+            );
+        }
+    }
+
+    #[test]
     fn control_message_bincode_v1_variants_roundtrip() {
         let pong = ControlMessage::Pong {
             session_id: 17,

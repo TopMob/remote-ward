@@ -25,6 +25,8 @@
 *.jpg binary
 *.jpeg binary
 *.ico binary
+*.h264 binary
+*.hevc binary
 *.webp binary
 *.dll binary
 *.exe binary

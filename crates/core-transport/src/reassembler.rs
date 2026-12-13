@@ -33,6 +33,10 @@ pub fn is_newer_frame(new_id: u32, old_id: u32) -> bool {
 
 /// Высокопроизводительный сборщик фрагментированных видеокадров с жесткими лимитами памяти
 pub struct FrameReassembler {
+    // Count each observed frame only when complete or retired. Entirely absent
+    // frames have no fragment count in v1 and cannot contribute to this ratio.
+    expected_fragments: u64,
+    missing_fragments: u64,
     /// Очередь неполных кадров, строго отсортированная по frame_id
     pending_frames: BTreeMap<u32, PartialFrame>,
     max_frame_age: Duration,
@@ -66,6 +70,8 @@ impl FrameReassembler {
         let max_pending_frames = 8; // Не более 8 неполных кадров одновременно
         Self {
             pending_frames: BTreeMap::new(),
+            expected_fragments: 0,
+            missing_fragments: 0,
             max_frame_age,
             latest_completed_frame_id: 0,
             has_completed_any: false,
@@ -158,6 +164,8 @@ impl FrameReassembler {
 
     /// Привязка сборщика к конкретному идентификатору сессии
     pub fn set_expected_session_id(&mut self, session_id: Option<u64>) {
+        self.expected_fragments = 0;
+        self.missing_fragments = 0;
         self.expected_session_id = session_id;
         let old_frames = std::mem::take(&mut self.pending_frames);
         for (_, frame) in old_frames {
@@ -189,6 +197,21 @@ impl FrameReassembler {
         self.process_packet_core(packet_bytes, out_frame, false)
     }
 
+    fn retire_incomplete(&mut self, frame: PartialFrame) {
+        self.expected_fragments += u64::from(frame.total_packets);
+        self.missing_fragments += u64::from(frame.total_packets - frame.received_packets);
+        self.recycle_frame_chunks(frame);
+    }
+
+    /// Missing and expected fragments of retired frames after selective repair.
+    pub fn take_fragment_counts(&mut self) -> (u64, u64) {
+        self.cleanup_stale_frames();
+        (
+            std::mem::take(&mut self.missing_fragments),
+            std::mem::take(&mut self.expected_fragments),
+        )
+    }
+
     fn evict_for_capacity(&mut self) {
         self.cleanup_stale_frames();
         if self.pending_frames.len() >= self.max_pending_frames {
@@ -209,7 +232,7 @@ impl FrameReassembler {
                 });
             if let Some(oldest_id) = oldest_id_opt {
                 if let Some(evicted) = self.pending_frames.remove(&oldest_id) {
-                    self.recycle_frame_chunks(evicted);
+                    self.retire_incomplete(evicted);
                 }
             }
         }
@@ -234,7 +257,7 @@ impl FrameReassembler {
         }
         while let Some(id) = self.evict_ids.pop() {
             if let Some(evicted) = self.pending_frames.remove(&id) {
-                self.recycle_frame_chunks(evicted);
+                self.retire_incomplete(evicted);
             }
         }
     }
@@ -353,6 +376,7 @@ impl FrameReassembler {
                     }
                     out_frame.data.extend_from_slice(payload);
 
+                    self.expected_fragments += u64::from(total_packets);
                     self.finalize_completed_frame(frame_id, is_keyframe);
                     return Ok(true);
                 }
@@ -445,6 +469,7 @@ impl FrameReassembler {
                 partial.chunks,
             );
 
+            self.expected_fragments += u64::from(total_packets);
             self.finalize_completed_frame(frame_id, is_keyframe);
             return Ok(true);
         }
@@ -602,7 +627,7 @@ impl FrameReassembler {
         }
         while let Some(id) = self.evict_ids.pop() {
             if let Some(evicted) = self.pending_frames.remove(&id) {
-                self.recycle_frame_chunks(evicted);
+                self.retire_incomplete(evicted);
             }
         }
     }
@@ -612,6 +637,25 @@ impl FrameReassembler {
 mod tests {
     use super::*;
     use core_protocol::FramePacketizer;
+
+    #[test]
+    fn fragment_counts_ignore_duplicates_and_credit_repairs() {
+        let mut r = FrameReassembler::new(Duration::from_secs(5));
+        let packets = |id| FramePacketizer::packetize_to_datagrams(1, id, 1, true, &[1; 10], 4);
+        let a = packets(1);
+        for i in [2, 0, 0] {
+            r.process_packet(&a[i]).unwrap();
+        }
+        assert_eq!(r.take_fragment_counts(), (0, 0));
+        r.process_packet(&a[1]).unwrap();
+        assert_eq!(r.take_fragment_counts(), (0, 3));
+        r.process_packet(&packets(2)[0]).unwrap();
+        for p in packets(5) {
+            r.process_packet(&p).unwrap();
+        }
+        assert_eq!(r.take_fragment_counts(), (2, 6));
+        assert_eq!(r.take_fragment_counts(), (0, 0));
+    }
 
     #[test]
     fn test_reassemble_in_order() {

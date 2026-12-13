@@ -56,12 +56,9 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
     ) -> Result<(), Self::Error> {
         let width = frame.width();
         let height = frame.height();
-        // SAFETY: `frame.as_raw_texture()` и `frame.device()` возвращают ссылки на COM-обёрнутые
-        // указатели ID3D11Texture2D/ID3D11Device (представленные одним указателем *mut c_void).
-        // Указатели валидны на время синхронного вызова callback в on_frame_arrived.
-        let texture_raw: *mut std::ffi::c_void =
-            unsafe { std::mem::transmute_copy(frame.as_raw_texture()) };
-        let device_raw: *mut std::ffi::c_void = unsafe { std::mem::transmute_copy(frame.device()) };
+        use capture_core::Interface;
+        let texture_raw = frame.as_raw_texture().as_raw();
+        let device_raw = frame.device().as_raw();
 
         if let Err(e) = (self.callback)(texture_raw, device_raw, width, height) {
             let now = Instant::now();

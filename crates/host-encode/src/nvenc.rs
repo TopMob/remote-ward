@@ -70,6 +70,41 @@ struct RegisteredTexture {
     _texture_ref: ID3D11Texture2D,
 }
 
+/// Only mark a stream entry point when the first coded slice is IDR and
+/// its in-band parameter sets precede it. NVENC produces Annex B units.
+fn has_refresh_headers(codec: VideoCodec, data: &[u8]) -> bool {
+    let mut headers = 0;
+    for (i, prefix) in data.windows(3).enumerate() {
+        if prefix != [0, 0, 1] {
+            continue;
+        }
+        let Some(&byte) = data.get(i + 3) else {
+            return false;
+        };
+        if byte & 0x80 != 0 {
+            return false;
+        }
+        match codec {
+            VideoCodec::H264 => match byte & 31 {
+                7 => headers |= 1,
+                8 => headers |= 2,
+                5 => return headers == 3 && data.len() > i + 4,
+                1..=4 => return false,
+                _ => {}
+            },
+            VideoCodec::HEVC => match (byte >> 1) & 63 {
+                32 => headers |= 1,
+                33 => headers |= 2,
+                34 => headers |= 4,
+                19 | 20 => return headers == 7 && data.len() > i + 5,
+                0..=31 => return false,
+                _ => {}
+            },
+        }
+    }
+    false
+}
+
 pub struct NvencEncoder {
     fn_list: NV_ENCODE_API_FUNCTION_LIST,
     encoder_ptr: *mut c_void,
@@ -77,6 +112,7 @@ pub struct NvencEncoder {
     width: u32,
     height: u32,
     fps: u32,
+    codec: VideoCodec,
     encode_guid: GUID,
     preset_guid: GUID,
     selected_tuning: NV_ENC_TUNING_INFO,
@@ -157,6 +193,128 @@ fn query_encode_cap(
     }
 }
 
+pub struct NvencFactory;
+
+impl crate::EncoderFactory for NvencFactory {
+    fn open(
+        &self,
+        device: &ID3D11Device,
+        (w, h): (u32, u32),
+        settings: crate::Settings,
+    ) -> Result<Box<dyn crate::Encoder<ID3D11Texture2D>>, EncodeError> {
+        Ok(Box::new(NvencEncoder::new(
+            device,
+            w,
+            h,
+            settings.fps,
+            settings.bitrate_kbps,
+            settings.codec,
+        )?))
+    }
+}
+
+impl crate::Encoder<ID3D11Texture2D> for NvencEncoder {
+    fn reconfigure(&mut self, settings: crate::Settings) -> Result<(), EncodeError> {
+        self.reconfigure(settings.bitrate_kbps, settings.fps)
+    }
+    fn encode(
+        &mut self,
+        frame: &ID3D11Texture2D,
+        refresh: bool,
+        reusable: bool,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(bool, u64), EncodeError> {
+        // SAFETY: The texture is borrowed until synchronous completion. Only
+        // reusable surfaces may retain a registration beyond this call.
+        unsafe { self.encode_frame_raw_into_ex(frame.as_raw(), refresh, reusable, bytes) }
+    }
+}
+
+fn check_driver_version(version: u32) -> Result<(), EncodeError> {
+    // NvEncodeAPIGetMaxSupportedVersion uses major << 4 | minor, unlike the session ABI.
+    let required = (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION;
+    if version < required {
+        return Err(EncodeError::Unsupported("NVENC driver API version"));
+    }
+    Ok(())
+}
+
+fn probe_input(
+    api: &NV_ENCODE_API_FUNCTION_LIST,
+    session: *mut c_void,
+    codec: GUID,
+    width: u32,
+    height: u32,
+) -> Result<(), EncodeError> {
+    let unsupported = EncodeError::Unsupported("NVENC capability API missing");
+    let (Some(count_codecs), Some(get_codecs), Some(count_formats), Some(get_formats)) = (
+        api.nvEncGetEncodeGUIDCount,
+        api.nvEncGetEncodeGUIDs,
+        api.nvEncGetInputFormatCount,
+        api.nvEncGetInputFormats,
+    ) else {
+        return Err(unsupported);
+    };
+    let mut count = 0;
+    let mut written = 0;
+    // SAFETY: These calls operate on the live, uninitialized encoder session.
+    // Allocate each output array to the queried size and validate returned counts.
+    unsafe {
+        if count_codecs(session, &mut count) != NVENCSTATUS::NV_ENC_SUCCESS
+            || !(1..=256).contains(&count)
+        {
+            return Err(EncodeError::Unsupported("NVENC codec inventory"));
+        }
+        let mut codecs = vec![GUID::default(); count as usize];
+        if get_codecs(session, codecs.as_mut_ptr(), count, &mut written)
+            != NVENCSTATUS::NV_ENC_SUCCESS
+            || written > count
+            || !codecs[..written as usize].iter().any(|g| {
+                g.Data1 == codec.Data1
+                    && g.Data2 == codec.Data2
+                    && g.Data3 == codec.Data3
+                    && g.Data4 == codec.Data4
+            })
+        {
+            return Err(EncodeError::Unsupported("NVENC codec GUID"));
+        }
+        if count_formats(session, codec, &mut count) != NVENCSTATUS::NV_ENC_SUCCESS
+            || !(1..=256).contains(&count)
+        {
+            return Err(EncodeError::Unsupported("NVENC input inventory"));
+        }
+        let mut formats =
+            vec![NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_UNDEFINED; count as usize];
+        written = 0;
+        if get_formats(session, codec, formats.as_mut_ptr(), count, &mut written)
+            != NVENCSTATUS::NV_ENC_SUCCESS
+            || written > count
+            || !formats[..written as usize]
+                .contains(&NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB)
+        {
+            return Err(EncodeError::Unsupported("NVENC ARGB input"));
+        }
+    }
+    let cap = |c| query_encode_cap(api, session, codec, c).max(0) as u32;
+    let max_w = cap(NV_ENC_CAPS::NV_ENC_CAPS_WIDTH_MAX);
+    let max_h = cap(NV_ENC_CAPS::NV_ENC_CAPS_HEIGHT_MAX);
+    if (max_w > 0 && width > max_w)
+        || (max_h > 0 && height > max_h)
+        || width < cap(NV_ENC_CAPS::NV_ENC_CAPS_WIDTH_MIN)
+        || height < cap(NV_ENC_CAPS::NV_ENC_CAPS_HEIGHT_MIN)
+    {
+        return Err(EncodeError::Unsupported("NVENC capture dimensions"));
+    }
+    tracing::debug!(
+        max_w,
+        max_h,
+        async_supported = cap(NV_ENC_CAPS::NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT),
+        dynamic_bitrate = cap(NV_ENC_CAPS::NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE),
+        "NVENC capabilities"
+    );
+    Ok(())
+}
+
 impl NvencEncoder {
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
@@ -211,6 +369,15 @@ impl NvencEncoder {
             Library::new("nvEncodeAPI64.dll").map_err(|_e| EncodeError::EncoderNotFound(codec))?
         };
 
+        // SAFETY: The exported version function writes one u32, with the library alive.
+        let get_version: libloading::Symbol<unsafe extern "C" fn(*mut u32) -> NVENCSTATUS> =
+            unsafe { lib.get(b"NvEncodeAPIGetMaxSupportedVersion\0") }
+                .map_err(|_| EncodeError::Unsupported("NVENC version query missing"))?;
+        let mut driver_version = 0;
+        if unsafe { get_version(&mut driver_version) } != NVENCSTATUS::NV_ENC_SUCCESS {
+            return Err(EncodeError::Unsupported("NVENC version query failed"));
+        }
+        check_driver_version(driver_version)?;
         let create_instance: libloading::Symbol<
             unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS,
         > = unsafe {
@@ -253,6 +420,16 @@ impl NvencEncoder {
             VideoCodec::H264 => NV_ENC_CODEC_H264_GUID,
             VideoCodec::HEVC => NV_ENC_CODEC_HEVC_GUID,
         };
+
+        if let Err(error) = probe_input(&fn_list, encoder_ptr, encode_guid, width, height) {
+            if let Some(destroy) = fn_list.nvEncDestroyEncoder {
+                // SAFETY: No buffers have been registered on this session yet.
+                unsafe {
+                    let _ = destroy(encoder_ptr);
+                }
+            }
+            return Err(error);
+        }
 
         // 3. Многоуровневое согласование пресета кодирования (P1 -> P2 -> P4 -> Legacy Default)
         let mut encode_config = NV_ENC_CONFIG {
@@ -554,6 +731,7 @@ impl NvencEncoder {
             width,
             height,
             fps: effective_fps,
+            codec,
             encode_guid,
             preset_guid: selected_preset,
             selected_tuning,
@@ -843,6 +1021,7 @@ impl NvencEncoder {
             inputTimeStamp: self.frame_count,
             encodePicFlags: if force_keyframe {
                 NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_FORCEIDR as u32
+                    | NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS as u32
             } else {
                 0
             },
@@ -875,6 +1054,12 @@ impl NvencEncoder {
                 }
             }
             cleanup_registration(self, registered_handle, true);
+            if status == NVENCSTATUS::NV_ENC_ERR_ENCODER_BUSY {
+                return Err(EncodeError::Busy);
+            }
+            if status == NVENCSTATUS::NV_ENC_ERR_DEVICE_NOT_EXIST {
+                return Err(EncodeError::DeviceLost);
+            }
             return Err(EncodeError::ProcessOutputFailed(format!(
                 "Ошибка encode_picture: {:?}",
                 status
@@ -950,8 +1135,10 @@ impl NvencEncoder {
             ));
         }
 
-        let is_keyframe = (lock_bitstream.pictureType == NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR)
-            || (lock_bitstream.pictureType == NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_I);
+        let intra = matches!(
+            lock_bitstream.pictureType,
+            NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR | NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_I
+        );
 
         // 5. Разблокировка битового потока и размапливание входного ресурса
         // SAFETY: Парные вызовы UnlockBitstream и UnmapInputResource после завершения чтения битового потока.
@@ -975,6 +1162,7 @@ impl NvencEncoder {
         }
 
         self.frame_count += 1;
+        let is_keyframe = (force_keyframe || intra) && has_refresh_headers(self.codec, out_buf);
         let latency_us = t0.elapsed().as_micros() as u64;
 
         Ok((is_keyframe, latency_us))
@@ -1037,6 +1225,30 @@ mod tests {
             )
         };
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn random_access_requires_headers_and_idr() {
+        let avc = [0, 0, 0, 1, 103, 2, 0, 0, 1, 104, 4, 0, 0, 1, 101, 2];
+        assert!(has_refresh_headers(VideoCodec::H264, &avc));
+        assert!(!has_refresh_headers(VideoCodec::H264, &avc[6..]));
+        let mut non_idr = avc;
+        non_idr[14] = 97;
+        assert!(!has_refresh_headers(VideoCodec::H264, &non_idr));
+        let hevc = [
+            0, 0, 1, 64, 1, 4, 0, 0, 1, 66, 1, 4, 0, 0, 1, 68, 1, 4, 0, 0, 1, 40, 1, 2,
+        ];
+        assert!(has_refresh_headers(VideoCodec::HEVC, &hevc));
+        assert!(!has_refresh_headers(VideoCodec::HEVC, &hevc[6..]));
+        assert!(!has_refresh_headers(VideoCodec::HEVC, &hevc[..23]));
+    }
+
+    #[test]
+    fn driver_version_boundary() {
+        let required = (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION;
+        assert!(check_driver_version(required - 1).is_err());
+        assert!(check_driver_version(required).is_ok());
+        assert!(check_driver_version(required + 16).is_ok());
     }
 
     #[test]

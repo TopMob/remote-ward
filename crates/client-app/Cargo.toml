@@ -48,3 +48,7 @@ features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[dev-dependencies]
+host-encode = { path = "../host-encode" }
+host-capture = { path = "../host-capture" }

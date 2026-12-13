@@ -528,6 +528,7 @@ impl D3D11Renderer {
         &mut self,
         src_tex: &ID3D11Texture2D,
         subresource: u32,
+        crop: (u32, u32),
         frame_w: u32,
         frame_h: u32,
     ) -> Result<(), windows::core::Error> {
@@ -551,18 +552,19 @@ impl D3D11Renderer {
         }
 
         // Для NV12 координаты D3D11_BOX должны быть кратны 2 (выравнивание 2x2 субдискретизации).
-        let copy_w = frame_w.min(src_desc.Width) & !1;
-        let copy_h = frame_h.min(src_desc.Height) & !1;
-        if copy_w == 0 || copy_h == 0 {
-            return Ok(());
+        let (left, top) = crop;
+        if (left | top | frame_w | frame_h) & 1 != 0
+            || left.saturating_add(frame_w) > src_desc.Width
+            || top.saturating_add(frame_h) > src_desc.Height
+        {
+            return Err(windows::Win32::Foundation::E_INVALIDARG.into());
         }
-
         let src_box = D3D11_BOX {
-            left: 0,
-            top: 0,
+            left,
+            top,
             front: 0,
-            right: copy_w,
-            bottom: copy_h,
+            right: left + frame_w,
+            bottom: top + frame_h,
             back: 1,
         };
         // SAFETY: dst_tex и src_tex принадлежат одному ID3D11Device, имеют формат NV12,

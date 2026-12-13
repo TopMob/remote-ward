@@ -6,6 +6,8 @@ use windows::Win32::{
     Graphics::{Direct3D11::*, Dxgi::Common::*},
 };
 
+mod compute;
+
 const RGB: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 const YUV: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
 
@@ -18,7 +20,131 @@ fn rect(size: (u32, u32)) -> RECT {
     }
 }
 
-pub(crate) struct Processor {
+fn texture(
+    device: &ID3D11Device,
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+    bind: D3D11_BIND_FLAG,
+) -> Result<ID3D11Texture2D, EncodeError> {
+    // SAFETY: One non-multisampled mip, no initial CPU data.
+    unsafe {
+        let mut tex = None;
+        device.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: size.0,
+                Height: size.1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BindFlags: bind.0 as u32,
+                ..Default::default()
+            },
+            None,
+            Some(&mut tex),
+        )?;
+        tex.ok_or(EncodeError::DeviceLost)
+    }
+}
+
+pub(crate) struct Processor(Backend);
+enum Backend {
+    Video(Video),
+    Compute(compute::Compute),
+}
+
+impl Processor {
+    pub fn new(
+        device: &ID3D11Device,
+        src: (u32, u32),
+        dst: (u32, u32),
+        fps: u32,
+    ) -> Result<Self, EncodeError> {
+        Self::prepare(device, src, dst, || Video::new(device, src, dst, fps))
+    }
+
+    fn prepare(
+        device: &ID3D11Device,
+        src: (u32, u32),
+        dst: (u32, u32),
+        video: impl FnOnce() -> Result<Video, EncodeError>,
+    ) -> Result<Self, EncodeError> {
+        // SAFETY: Protect the shared immediate context before either backend runs.
+        unsafe {
+            let immediate = device.GetImmediateContext()?;
+            let protection = immediate.cast::<ID3D11Multithread>()?;
+            let _ = protection.SetMultithreadProtected(true);
+            if !protection.GetMultithreadProtected().as_bool() {
+                return Err(EncodeError::Unsupported("unprotected video context"));
+            }
+
+            let probe = texture(
+                device,
+                src,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                D3D11_BIND_RENDER_TARGET,
+            )?;
+            let mut target = None;
+            device.CreateRenderTargetView(&probe, None, Some(&mut target))?;
+            immediate
+                .ClearRenderTargetView(&target.ok_or(EncodeError::DeviceLost)?, &[0., 0., 0., 1.]);
+            let trial = |backend| -> Result<Self, EncodeError> {
+                let processor = Self(backend);
+                processor.convert(&probe)?;
+                device.GetDeviceRemovedReason()?;
+                Ok(processor)
+            };
+            match video().map(Backend::Video).and_then(trial) {
+                Ok(p) => Ok(p),
+                Err(error) => {
+                    device.GetDeviceRemovedReason()?;
+                    tracing::debug!(%error,"video processor unavailable, trying compute");
+                    let p = trial(Backend::Compute(compute::Compute::new(device, src, dst)?))?;
+                    tracing::info!("using compute for NV12 scaling");
+                    Ok(p)
+                }
+            }
+        }
+    }
+
+    pub fn output(&self) -> &ID3D11Texture2D {
+        match &self.0 {
+            Backend::Video(v) => &v.output,
+            Backend::Compute(c) => c.output(),
+        }
+    }
+
+    pub fn worker_slots(
+        &mut self,
+        device: &ID3D11Device,
+    ) -> Result<[ID3D11Texture2D; 2], EncodeError> {
+        match &mut self.0 {
+            Backend::Video(v) => v.worker_slots(device),
+            Backend::Compute(c) => c.worker_slots(device),
+        }
+    }
+
+    pub fn convert(&self, input: &ID3D11Texture2D) -> Result<&ID3D11Texture2D, EncodeError> {
+        self.convert_into(input, self.output())?;
+        Ok(self.output())
+    }
+
+    pub fn convert_into(
+        &self,
+        input: &ID3D11Texture2D,
+        output: &ID3D11Texture2D,
+    ) -> Result<(), EncodeError> {
+        match &self.0 {
+            Backend::Video(v) => v.convert_into(input, output),
+            Backend::Compute(c) => c.convert_into(input, output),
+        }
+    }
+}
+
+struct Video {
     device: ID3D11VideoDevice,
     context: ID3D11VideoContext1,
     formats: ID3D11VideoProcessorEnumerator1,
@@ -28,7 +154,7 @@ pub(crate) struct Processor {
     extra: Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
 }
 
-impl Processor {
+impl Video {
     pub fn new(
         device: &ID3D11Device,
         src: (u32, u32),
@@ -55,11 +181,6 @@ impl Processor {
         // with the capture backend's graphics pipeline.
         unsafe {
             let immediate = device.GetImmediateContext()?;
-            let protection = immediate.cast::<ID3D11Multithread>()?;
-            let _ = protection.SetMultithreadProtected(true);
-            if !protection.GetMultithreadProtected().as_bool() {
-                return Err(EncodeError::Unsupported("unprotected video context"));
-            }
             let context = immediate.cast::<ID3D11VideoContext1>()?;
             let formats = video
                 .CreateVideoProcessorEnumerator(&desc)?
@@ -93,28 +214,7 @@ impl Processor {
             context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&rect(src)));
             context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&rect(dst)));
             context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&rect(dst)));
-            let create = |size: (u32, u32), format| -> Result<ID3D11Texture2D, EncodeError> {
-                let mut tex = None;
-                device.CreateTexture2D(
-                    &D3D11_TEXTURE2D_DESC {
-                        Width: size.0,
-                        Height: size.1,
-                        MipLevels: 1,
-                        ArraySize: 1,
-                        Format: format,
-                        SampleDesc: DXGI_SAMPLE_DESC {
-                            Count: 1,
-                            Quality: 0,
-                        },
-                        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-                        ..Default::default()
-                    },
-                    None,
-                    Some(&mut tex),
-                )?;
-                tex.ok_or(EncodeError::DeviceLost)
-            };
-            let output = create(dst, DXGI_FORMAT_NV12)?;
+            let output = texture(device, dst, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET)?;
             let mut view = None;
             video.CreateVideoProcessorOutputView(
                 &output,
@@ -134,20 +234,8 @@ impl Processor {
                 output,
                 extra: None,
             };
-            // Exercise the driver before accepting the stream. Never retain a
-            // capture texture across callbacks or download pixels for this probe.
-            let probe = create(src, DXGI_FORMAT_B8G8R8A8_UNORM)?;
-            let mut target = None;
-            device.CreateRenderTargetView(&probe, None, Some(&mut target))?;
-            immediate
-                .ClearRenderTargetView(&target.ok_or(EncodeError::DeviceLost)?, &[0., 0., 0., 1.]);
-            converter.convert(&probe)?;
             Ok(converter)
         }
-    }
-
-    pub fn output(&self) -> &ID3D11Texture2D {
-        &self.output
     }
 
     pub fn worker_slots(
@@ -174,11 +262,6 @@ impl Processor {
             self.extra = Some((texture.clone(), view.ok_or(EncodeError::DeviceLost)?));
             Ok([self.output.clone(), texture])
         }
-    }
-
-    pub fn convert(&self, input: &ID3D11Texture2D) -> Result<&ID3D11Texture2D, EncodeError> {
-        self.convert_into(input, &self.output)?;
-        Ok(&self.output)
     }
 
     pub fn convert_into(
@@ -253,6 +336,16 @@ mod tests {
     #[test]
     #[ignore = "requires D3D11 video processing"]
     fn hardware_bt709_scale_and_chroma() {
+        check_conversion(false)
+    }
+
+    #[test]
+    #[ignore = "requires D3D11 NV12 plane UAVs"]
+    fn compute_fallback_bt709_scale_and_chroma() {
+        check_conversion(true)
+    }
+
+    fn check_conversion(compute: bool) {
         let mut device = None;
         // SAFETY: The hardware device and initialized source remain alive through
         // all copies. Only this test maps a staging resource for color validation.
@@ -279,7 +372,6 @@ mod tests {
                 [255, 0, 0, 255],
                 [48, 128, 192, 255],
             ];
-            let pixels: Vec<_> = (0..1920 * 1080).map(|i| colors[(i % 1920) / 320]).collect();
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: 1920,
                 Height: 1080,
@@ -294,19 +386,20 @@ mod tests {
             };
             let mut input = None;
             device
-                .CreateTexture2D(
-                    &desc,
-                    Some(&D3D11_SUBRESOURCE_DATA {
-                        pSysMem: pixels.as_ptr().cast(),
-                        SysMemPitch: 1920 * 4,
-                        ..Default::default()
-                    }),
-                    Some(&mut input),
-                )
+                .CreateTexture2D(&desc, None, Some(&mut input))
                 .unwrap();
             let input = input.unwrap();
             for (w, h, fps) in [(960, 540, 15), (1280, 720, 30)] {
-                let p = Processor::new(&device, (1920, 1080), (w, h), fps).unwrap();
+                let mut p = Processor::prepare(&device, (1920, 1080), (w, h), || {
+                    if compute {
+                        Err(EncodeError::Unsupported("test"))
+                    } else {
+                        Video::new(&device, (1920, 1080), (w, h), fps)
+                    }
+                })
+                .unwrap();
+                assert_eq!(matches!(p.0, Backend::Compute(_)), compute);
+                let slots = p.worker_slots(&device).unwrap();
                 let mut staging = None;
                 device
                     .CreateTexture2D(
@@ -323,8 +416,21 @@ mod tests {
                     )
                     .unwrap();
                 let staging = staging.unwrap();
-                for _ in 0..2 {
-                    immediate.CopyResource(&staging, p.convert(&input).unwrap());
+                for (pass, slot) in slots.iter().cycle().take(4).enumerate() {
+                    let shift = pass * 320;
+                    let pixels: Vec<_> = (0..1920 * 1080)
+                        .map(|i| colors[((i + shift) % 1920) / 320])
+                        .collect();
+                    immediate.UpdateSubresource(
+                        &input,
+                        0,
+                        None,
+                        pixels.as_ptr().cast(),
+                        1920 * 4,
+                        0,
+                    );
+                    p.convert_into(&input, slot).unwrap();
+                    immediate.CopyResource(&staging, slot);
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                     immediate
                         .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
@@ -336,12 +442,13 @@ mod tests {
                             .add((y * mapped.RowPitch + x) as usize)
                     };
                     let mut samples = Vec::new();
-                    for (i, color) in colors.iter().enumerate() {
+                    for i in 0..colors.len() {
+                        let color = colors[(i + pass) % colors.len()];
                         let x = ((2 * i as u32 + 1) * w / 12) & !1;
                         for y in [0, h / 2, h - 1] {
                             samples.push((
                                 [at(x, y), at(x, h + y / 2), at(x + 1, h + y / 2)],
-                                reference(*color),
+                                reference(color),
                             ));
                         }
                     }
@@ -353,6 +460,28 @@ mod tests {
                         );
                     }
                 }
+
+                // Amortize a single blocking readback across a warm batch. This
+                // measures sustained throughput, not individual frame latency.
+                let start = std::time::Instant::now();
+                for slot in slots.iter().cycle().take(64) {
+                    p.convert_into(&input, slot).unwrap();
+                }
+                immediate.CopyResource(&staging, &slots[1]);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                immediate
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .unwrap();
+                immediate.Unmap(&staging, 0);
+                eprintln!(
+                    "{} {w}x{h} batch mean {:.3} ms/frame",
+                    if compute {
+                        "compute"
+                    } else {
+                        "video processor"
+                    },
+                    start.elapsed().as_secs_f64() * 1000. / 64.
+                );
             }
         }
     }

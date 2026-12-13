@@ -16,8 +16,8 @@ pub struct CongestionConfig {
 impl Default for CongestionConfig {
     fn default() -> Self {
         Self {
-            min_bitrate_kbps: 8_000,
-            max_bitrate_kbps: 50_000,
+            min_bitrate_kbps: core_protocol::MIN_VIDEO_KBPS,
+            max_bitrate_kbps: core_protocol::MAX_VIDEO_KBPS,
             initial_bitrate_kbps: 25_000,
             bufferbloat_threshold_us: 15_000, // 15 мс очередь в буфере роутера
         }
@@ -54,6 +54,10 @@ impl CongestionController {
             candidate_window_started_at: now,
             needs_keyframe: false,
         }
+    }
+
+    pub fn bitrate_ceiling(&self) -> u32 {
+        self.config.max_bitrate_kbps
     }
 
     pub fn current_bitrate_kbps(&self) -> u32 {
@@ -165,8 +169,9 @@ impl CongestionController {
         }
         // 2. Предотвращение Bufferbloat (сглаженный RTT вырос, пакеты пока не теряются)
         else if is_bufferbloat {
-            if self.current_bitrate_kbps > self.config.min_bitrate_kbps.saturating_add(4_000) {
-                let target = self.current_bitrate_kbps.saturating_sub(2_000);
+            let floor = self.config.min_bitrate_kbps;
+            if old_bitrate > floor.saturating_add((floor / 2).min(4_000)) {
+                let target = old_bitrate.saturating_sub((old_bitrate / 10).clamp(1, 2_000));
                 self.current_bitrate_kbps = target.max(self.config.min_bitrate_kbps);
                 tracing::debug!(
                     "[ABR] Bufferbloat (smoothed RTT {} > {} + {} мкс), плавный откат: {} -> {} кбит/с",
@@ -182,7 +187,7 @@ impl CongestionController {
         else if packet_loss_rate < 0.005
             && self.current_bitrate_kbps < self.config.max_bitrate_kbps
         {
-            let increment = 1_000;
+            let increment = (self.config.max_bitrate_kbps / 20).clamp(1, 1_000);
             self.current_bitrate_kbps = self
                 .current_bitrate_kbps
                 .saturating_add(increment)
@@ -340,5 +345,21 @@ mod tests {
             );
         }
         assert!(controller.current_bitrate_kbps() > 25_000);
+    }
+
+    #[test]
+    fn constrained_link_recovers_in_small_steps() {
+        let mut cc = CongestionController::new(CongestionConfig {
+            initial_bitrate_kbps: 2_000,
+            max_bitrate_kbps: 2_000,
+            ..Default::default()
+        });
+        let reduced = cc.update_feedback(5_000, 0.08);
+        assert!((1_000..2_000).contains(&reduced));
+        assert_eq!(cc.update_feedback(5_000, 0.0), reduced + 100);
+        for _ in 0..20 {
+            cc.update_feedback(5_000, 0.0);
+        }
+        assert_eq!(cc.current_bitrate_kbps(), 2_000);
     }
 }

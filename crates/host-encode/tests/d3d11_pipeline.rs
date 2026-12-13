@@ -187,3 +187,51 @@ fn copied_pixels_survive_device_changes_and_direct_input_is_preserved() {
     pipeline.reset();
     assert_eq!(pipeline.dimensions(), None);
 }
+
+#[test]
+#[ignore = "requires D3D11 hardware"]
+fn low_rate_admission_precedes_worker_copies() {
+    let (device, texture) = source(73);
+    let frame = CaptureFrame {
+        texture: &texture,
+        device: &device,
+        size: (320, 240),
+        reusable: true,
+    };
+    let mut pipeline = Pipeline::new(Box::new(ReadbackFactory(Default::default())), true);
+    let settings = Settings {
+        codec: VideoCodec::H264,
+        bitrate_kbps: 2000,
+        fps: 15,
+    };
+    pipeline.bind(&frame).unwrap();
+    pipeline.prepare(settings).unwrap();
+    assert!(pipeline.uses_worker());
+    let (tx, rx) = mpsc::sync_channel(1);
+    let output: Output =
+        Arc::new(move |u| tx.send((u.timestamp_us, u.keyframe, u.bytes[0])).is_ok());
+    let mut refresh = false;
+    let mut delivered = 0;
+    for i in 0..60 {
+        let timestamp_us = i * 1_000_000 / 60;
+        refresh |= i == 1;
+        if !pipeline.admit(1, settings.fps, timestamp_us) {
+            continue;
+        }
+        assert_eq!(i % 4, 0);
+        let info = FrameInfo {
+            session_id: 1,
+            timestamp_us,
+            settings,
+            refresh,
+        };
+        pipeline.submit(&frame, info, &output).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (timestamp_us, i == 0 || i == 4, 73)
+        );
+        refresh = false;
+        delivered += 1;
+    }
+    assert_eq!(delivered, 15);
+}

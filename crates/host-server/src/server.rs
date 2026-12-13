@@ -130,9 +130,14 @@ fn prepare_session(
     src: SocketAddr,
     expected_token: u64,
     fps: u32,
+    requested_rate: Option<u32>,
 ) -> Result<(u64, VideoCodec, u32, u32), &'static str> {
     if hello.protocol_version != u32::from(PROTOCOL_VERSION) {
         return Err("incompatible protocol");
+    }
+    let bitrate_kbps = requested_rate.unwrap_or(state.initial_bitrate_kbps);
+    if !(core_protocol::MIN_VIDEO_KBPS..=core_protocol::MAX_VIDEO_KBPS).contains(&bitrate_kbps) {
+        return Err("invalid video rate");
     }
     if hello.target_fps != 0 && hello.target_fps != fps {
         return Err("invalid frame rate");
@@ -165,6 +170,7 @@ fn prepare_session(
         && endpoint == Some(src)
         && *state.client_endpoint.read() == Some(video_addr)
         && state.target_fps.load(Ordering::Relaxed) == fps
+        && requested_rate.is_none_or(|rate| rate == state.congestion.read().bitrate_ceiling())
         && slot
             .codec()
             .is_some_and(|codec| hello.supported_codecs.contains(&codec))
@@ -179,7 +185,7 @@ fn prepare_session(
         match slot.prepare(Settings {
             codec,
             fps,
-            bitrate_kbps: state.initial_bitrate_kbps,
+            bitrate_kbps,
         }) {
             Ok(()) => true,
             Err(error) => {
@@ -193,7 +199,7 @@ fn prepare_session(
     *state.client_control_endpoint.write() = Some(src);
     *state.client_endpoint.write() = Some(video_addr);
     *state.selected_codec.write() = codec;
-    reset_session_congestion(state);
+    start_congestion(state, bitrate_kbps);
     state.target_fps.store(fps, Ordering::Relaxed);
     state.force_keyframe.store(true, Ordering::Release);
     state.session_id.store(sid, Ordering::Release);
@@ -208,9 +214,15 @@ pub struct RemoteWardHost {
 
 impl RemoteWardHost {
     pub fn new(config: HostConfig) -> Self {
+        let mut config = config;
+        config.fps = clamp_target_fps(config.fps);
+        config.bitrate_kbps = config
+            .bitrate_kbps
+            .clamp(core_protocol::MIN_VIDEO_KBPS, core_protocol::MAX_VIDEO_KBPS);
         let initial_bitrate = config.bitrate_kbps;
         let cc_config = CongestionConfig {
             initial_bitrate_kbps: initial_bitrate,
+            max_bitrate_kbps: initial_bitrate,
             ..Default::default()
         };
         let congestion = Arc::new(RwLock::new(CongestionController::new(cc_config)));
@@ -612,8 +624,15 @@ impl RemoteWardHost {
                                     *state.last_client_activity.lock() = Instant::now();
                                 }
 
+                                let initial_rate = match &ctrl_msg {
+                                    ControlMessage::ClientHelloWithRate { video_kbps, .. } => {
+                                        Some(*video_kbps)
+                                    }
+                                    _ => None,
+                                };
                                 match ctrl_msg {
-                                    ControlMessage::ClientHello(hello) => {
+                                    ControlMessage::ClientHello(hello)
+                                    | ControlMessage::ClientHelloWithRate { hello, .. } => {
                                         let session_state = Arc::clone(&state);
                                         let slot = Arc::clone(&control_video);
                                         let request = hello.clone();
@@ -627,6 +646,7 @@ impl RemoteWardHost {
                                                 src,
                                                 expected_token,
                                                 negotiated_fps,
+                                                initial_rate,
                                             )
                                         })
                                         .await;
@@ -793,7 +813,10 @@ impl RemoteWardHost {
                                         target_fps,
                                         ..
                                     } if is_authorized_session => {
-                                        let clamped = target_bitrate_kbps.clamp(4_000, 60_000);
+                                        let clamped = target_bitrate_kbps.clamp(
+                                            core_protocol::MIN_VIDEO_KBPS,
+                                            core_protocol::MAX_VIDEO_KBPS,
+                                        );
                                         let clamped_fps = clamp_target_fps(target_fps);
                                         let old = state
                                             .target_bitrate_kbps
@@ -1137,6 +1160,9 @@ impl RemoteWardHost {
                 fps: state_capture.target_fps.load(Ordering::Relaxed),
                 bitrate_kbps: state_capture.target_bitrate_kbps.load(Ordering::Relaxed),
             };
+            if frame.reusable && !slot.admit(session_id, settings.fps, timestamp_us) {
+                return Ok(());
+            }
             let refresh = state_capture.force_keyframe.swap(false, Ordering::AcqRel);
             let info = FrameInfo {
                 session_id,
@@ -1164,6 +1190,7 @@ impl RemoteWardHost {
             initial_monitor,
             !initial_cursor,
             false,
+            Arc::clone(&self.state.target_fps),
             Arc::clone(&on_frame),
         )
         .await
@@ -1258,6 +1285,7 @@ impl RemoteWardHost {
                             current_monitor,
                             !current_cursor,
                             force_dxgi,
+                            Arc::clone(&self.state.target_fps),
                             Arc::clone(&on_frame),
                         )
                         .await
@@ -1331,6 +1359,7 @@ impl RemoteWardHost {
                             target_monitor,
                             !target_cursor,
                             false,
+                            Arc::clone(&self.state.target_fps),
                             Arc::clone(&on_frame),
                         )
                         .await
@@ -1386,6 +1415,7 @@ impl RemoteWardHost {
                                     current_monitor,
                                     !current_cursor,
                                     false,
+                                    Arc::clone(&self.state.target_fps),
                                     Arc::clone(&on_frame),
                                 )
                                 .await
@@ -1432,6 +1462,7 @@ impl RemoteWardHost {
                             current_monitor,
                             !current_cursor,
                             false,
+                            Arc::clone(&self.state.target_fps),
                             Arc::clone(&on_frame),
                         )
                         .await
@@ -1742,7 +1773,7 @@ fn try_expire_session_atomic(state: &ServerState, timed_out_sid: u64, timeout: D
 
 #[inline]
 fn clamp_target_fps(fps: u32) -> u32 {
-    fps.clamp(30, 144)
+    fps.clamp(core_protocol::MIN_FPS, core_protocol::MAX_FPS)
 }
 
 #[inline]
@@ -1755,9 +1786,13 @@ fn negotiate_client_fps(requested_fps: u32, fallback_fps: u32) -> u32 {
 }
 
 fn reset_session_congestion(state: &ServerState) {
-    let initial_bitrate = state.initial_bitrate_kbps;
+    start_congestion(state, state.initial_bitrate_kbps);
+}
+
+fn start_congestion(state: &ServerState, initial_bitrate: u32) {
     let cc_config = CongestionConfig {
         initial_bitrate_kbps: initial_bitrate,
+        max_bitrate_kbps: initial_bitrate,
         ..Default::default()
     };
     *state.congestion.write() = CongestionController::new(cc_config);
@@ -1770,21 +1805,17 @@ async fn start_capture_blocking(
     monitor_index: u32,
     with_cursor: bool,
     force_dxgi: bool,
+    target_fps: Arc<AtomicU32>,
     on_frame: FrameCallback,
 ) -> Result<ScreenCaptureSession, host_capture::CaptureError> {
     tokio::task::spawn_blocking(move || {
-        if force_dxgi {
-            ScreenCaptureSession::start_dxgi_monitor(
-                monitor_index as usize,
-                move |tex, dev, w, h| on_frame(tex, dev, w, h),
-            )
-        } else {
-            ScreenCaptureSession::start_monitor(
-                monitor_index as usize,
-                with_cursor,
-                move |tex, dev, w, h| on_frame(tex, dev, w, h),
-            )
-        }
+        ScreenCaptureSession::start_with_rate(
+            monitor_index as usize,
+            with_cursor,
+            force_dxgi,
+            Some(target_fps),
+            on_frame,
+        )
     })
     .await
     .map_err(|e| {
@@ -1914,12 +1945,18 @@ mod tests {
         };
         let src = SocketAddr::from(([127, 0, 0, 1], 8080));
         assert_eq!(
-            prepare_session(&state, &slot, &h, src, 42, 60),
+            prepare_session(&state, &slot, &h, src, 42, 60, Some(2000)),
             Err("waiting for capture device")
         );
+        for invalid_rate in [0, 999, 100_001, u32::MAX] {
+            assert_eq!(
+                prepare_session(&state, &slot, &h, src, 42, 60, Some(invalid_rate)),
+                Err("invalid video rate")
+            );
+        }
         h.protocol_version += 1;
         assert_eq!(
-            prepare_session(&state, &slot, &h, src, 42, 60),
+            prepare_session(&state, &slot, &h, src, 42, 60, Some(2000)),
             Err("incompatible protocol")
         );
         assert_eq!(state.session_id.load(Ordering::Acquire), 0);
@@ -2236,11 +2273,11 @@ mod tests {
         assert_eq!(negotiate_client_fps(240, 60), 144);
         assert_eq!(negotiate_client_fps(120, 60), 120);
         assert_eq!(negotiate_client_fps(90, 60), 90);
-        assert_eq!(negotiate_client_fps(15, 60), 30);
+        assert_eq!(negotiate_client_fps(15, 60), 15);
         assert_eq!(negotiate_client_fps(0, 60), 60);
-        assert_eq!(negotiate_client_fps(0, 10), 30);
+        assert_eq!(negotiate_client_fps(0, 10), 15);
         assert_eq!(clamp_target_fps(144), 144);
-        assert_eq!(clamp_target_fps(10), 30);
+        assert_eq!(clamp_target_fps(10), 15);
     }
 
     #[test]
@@ -2260,6 +2297,12 @@ mod tests {
         }
         state.target_bitrate_kbps.store(12_000, Ordering::SeqCst);
 
+        for rate in [1_000, 2_000, 5_000, 8_000, 10_000, 60_000, 100_000] {
+            start_congestion(&state, rate);
+            assert_eq!(state.target_bitrate_kbps.load(Ordering::SeqCst), rate);
+            let mut cc = state.congestion.write();
+            assert_eq!(cc.update_feedback(4_000, 0.0), rate);
+        }
         reset_session_congestion(&state);
 
         assert_eq!(state.target_bitrate_kbps.load(Ordering::SeqCst), 35_000);

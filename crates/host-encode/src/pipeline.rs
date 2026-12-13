@@ -45,7 +45,38 @@ enum Execution {
     Worker(Worker<ID3D11Texture2D>, ID3D11DeviceContext),
 }
 
+#[derive(Default)]
+struct Cadence {
+    session: u64,
+    fps: u32,
+    next: u64,
+}
+
+impl Cadence {
+    fn admit(&mut self, session: u64, fps: u32, timestamp_us: u64) -> bool {
+        // Keep deadlines in microseconds times FPS to avoid rounding each interval.
+        const PERIOD: u64 = 1_000_000;
+        let now = timestamp_us.saturating_mul(u64::from(fps));
+        let jitter = u64::from(fps) * 500;
+        if self.session != session || self.fps != fps {
+            self.session = session;
+            self.fps = fps;
+            self.next = now;
+        }
+        if now.saturating_add(jitter) < self.next {
+            return false;
+        }
+        // Keep phase across ordinary late callbacks, discard debt after a stall.
+        if now.saturating_sub(self.next) >= PERIOD {
+            self.next = now;
+        }
+        self.next = self.next.saturating_add(PERIOD);
+        true
+    }
+}
+
 pub struct Pipeline {
+    cadence: Cadence,
     factories: Vec<Box<dyn EncoderFactory>>,
     active: Option<(VideoCodec, Execution)>,
     source: Option<(ID3D11Device, (u32, u32), bool)>,
@@ -65,6 +96,7 @@ impl Default for Pipeline {
 impl Pipeline {
     pub fn new(factory: Box<dyn EncoderFactory>, threaded: bool) -> Self {
         Self {
+            cadence: Cadence::default(),
             factories: vec![factory],
             active: None,
             source: None,
@@ -79,7 +111,12 @@ impl Pipeline {
         matches!(self.active, Some((_, Execution::Worker(..))))
     }
 
+    pub fn admit(&mut self, session: u64, fps: u32, timestamp_us: u64) -> bool {
+        self.cadence.admit(session, fps, timestamp_us)
+    }
+
     pub fn idle(&mut self) {
+        self.cadence = Cadence::default();
         self.active = None;
         self.retry = None;
     }
@@ -246,4 +283,33 @@ fn worker_surfaces(
         texture.ok_or(EncodeError::DeviceLost)
     };
     Ok((context, [create()?, create()?]))
+}
+
+#[cfg(test)]
+mod cadence_tests {
+    use super::Cadence;
+
+    #[test]
+    fn exact_rate_from_fast_capture_without_rounding_drift() {
+        for fps in [15, 30, 60, 120, 144] {
+            let mut gate = Cadence::default();
+            let count = (0..1440)
+                .filter(|i| gate.admit(1, fps, i * 1_000_000 / 144))
+                .count();
+            assert_eq!(count, fps as usize * 10);
+        }
+    }
+
+    #[test]
+    fn early_callbacks_changes_and_stalls() {
+        let mut gate = Cadence::default();
+        assert!(gate.admit(1, 60, 0));
+        assert!(gate.admit(1, 60, 16_500));
+        assert!(!gate.admit(1, 60, 17_000));
+        assert!(gate.admit(1, 15, 18_000));
+        assert!(gate.admit(2, 15, 19_000));
+        assert!(gate.admit(2, 15, 5_000_000));
+        assert!(!gate.admit(2, 15, 5_001_000));
+        assert!(gate.admit(2, 15, 5_066_666));
+    }
 }

@@ -1347,11 +1347,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                     if self.host_handle.is_none() {
                         tracing::info!("Запуск встроенного хост-сервера Remote-Ward...");
                         let host_cfg = host_server::HostConfig {
-                            bitrate_kbps: self
-                                .app_config
-                                .bitrate_mbps
-                                .saturating_mul(1000)
-                                .max(5_000),
+                            bitrate_kbps: core_protocol::video_kbps(self.app_config.bitrate_mbps),
                             fps: self.app_config.target_fps,
                             preferred_codec: self.app_config.preferred_codec,
                             monitor_index: self.app_config.selected_monitor,
@@ -1511,7 +1507,7 @@ fn validate_reply(
     if reply.session_id == 0
         || !core_protocol::valid_stream_size(reply.width, reply.height)
         || reply.target_fps != fps
-        || !(30..=144).contains(&reply.target_fps)
+        || !(core_protocol::MIN_FPS..=core_protocol::MAX_FPS).contains(&reply.target_fps)
     {
         return Err("Хост вернул некорректные параметры видео".into());
     }
@@ -1582,7 +1578,7 @@ async fn spawn_streaming_pipeline(
     let video_socket = Arc::new(video_socket_std);
 
     // 3. Отправляем ClientHello с динамическим портом local_video_port и ожидаем ServerHello
-    let target_bitrate = config.bitrate_mbps.saturating_mul(1000).max(10_000);
+    let target_bitrate = core_protocol::video_kbps(config.bitrate_mbps);
     let target_fps = config.target_fps;
 
     let probe_device = d3d11_device.clone();
@@ -1593,22 +1589,25 @@ async fn spawn_streaming_pipeline(
     if offered.is_empty() {
         return Err("Нет доступных видеодекодеров Media Foundation".into());
     }
-    let hello = ControlMessage::ClientHello(ClientHello {
-        client_name: "remote-ward-client".into(),
-        client_version: "0.1.0".into(),
-        protocol_version: core_protocol::PROTOCOL_VERSION as u32,
-        client_token: config.auth_token,
-        supported_codecs: offered.clone(),
-        preferred_codec: Some(config.preferred_codec),
-        screen_width: display.0,
-        screen_height: display.1,
-        target_fps,
-        display_refresh_rate: display.2,
-        supports_tearing: config.fastsync_tearing,
-        dpi_scale: display.3,
-        video_port: local_video_port,
-        supports_nack: true,
-    });
+    let hello = ControlMessage::stream_request(
+        ClientHello {
+            client_name: "remote-ward-client".into(),
+            client_version: "0.1.0".into(),
+            protocol_version: core_protocol::PROTOCOL_VERSION as u32,
+            client_token: config.auth_token,
+            supported_codecs: offered.clone(),
+            preferred_codec: Some(config.preferred_codec),
+            screen_width: display.0,
+            screen_height: display.1,
+            target_fps,
+            display_refresh_rate: display.2,
+            supports_tearing: config.fastsync_tearing,
+            dpi_scale: display.3,
+            video_port: local_video_port,
+            supports_nack: true,
+        },
+        target_bitrate,
+    );
     let hello_bytes = hello.to_packet().map_err(|e| format!("{:?}", e))?;
 
     let mut server_hello_opt = None;
@@ -1667,6 +1666,9 @@ async fn spawn_streaming_pipeline(
         Some(h) => h,
         None => {
             is_running.store(false, Ordering::SeqCst);
+            if matches!(hello, ControlMessage::ClientHelloWithRate { .. }) {
+                return Err("Хост не ответил. Проверьте подключение и версию хоста. Для выбранных FPS или битрейта нужен обновлённый хост.".into());
+            }
             return Err("Хост не ответил на рукопожатие (таймаут ServerHello). Проверьте IP/Tailscale, фаервол (UDP 48001) и совпадение Auth Token.".to_string());
         }
     };
@@ -1706,16 +1708,18 @@ async fn spawn_streaming_pipeline(
     let current_monitor_shared = Arc::new(AtomicU32::new(0));
     let current_monitor_shared_ctrl = Arc::clone(&current_monitor_shared);
 
-    // 5. Применяем выбранный битрейт и целевой FPS
-    let settings_msg = ControlMessage::ChangeStreamSettings {
-        session_id,
-        target_bitrate_kbps: target_bitrate,
-        target_fps: negotiated_fps,
-    };
-    if let Ok(settings_bytes) = settings_msg.to_packet() {
-        let _ = control_socket
-            .send_to(&settings_bytes, host_ctrl_addr)
-            .await;
+    // Legacy hosts only receive the requested rate after the handshake.
+    if matches!(hello, ControlMessage::ClientHello(_)) {
+        let settings_msg = ControlMessage::ChangeStreamSettings {
+            session_id,
+            target_bitrate_kbps: target_bitrate,
+            target_fps: negotiated_fps,
+        };
+        if let Ok(settings_bytes) = settings_msg.to_packet() {
+            let _ = control_socket
+                .send_to(&settings_bytes, host_ctrl_addr)
+                .await;
+        }
     }
 
     // 6. Фоновый прием Pong, SwitchMonitorAck (с проверкой src и session_id)
@@ -2475,6 +2479,16 @@ mod receive_tests {
         };
         let validate = |v: &core_protocol::ServerHello| validate_reply(v, &[VideoCodec::H264], 60);
         assert!(validate(&reply).is_ok());
+        for fps in [14, 15, 30, 60, 120, 144, 145] {
+            let response = core_protocol::ServerHello {
+                target_fps: fps,
+                ..reply.clone()
+            };
+            assert_eq!(
+                validate_reply(&response, &[VideoCodec::H264], fps).is_ok(),
+                (15..=144).contains(&fps)
+            );
+        }
         for invalid in [
             core_protocol::ServerHello {
                 protocol_version: 2,

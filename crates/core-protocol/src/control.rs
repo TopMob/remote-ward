@@ -220,9 +220,23 @@ pub enum ControlMessage {
         ack: u64,
         text: Option<String>,
     },
+    // Append only: bincode uses the variant index on the wire.
+    ClientHelloWithRate {
+        hello: ClientHello,
+        video_kbps: u32,
+    },
 }
 
 impl ControlMessage {
+    pub fn stream_request(hello: ClientHello, video_kbps: u32) -> Self {
+        // Keep the original handshake for rates supported by legacy peers.
+        if hello.target_fps < 30 || !(10_000..=60_000).contains(&video_kbps) {
+            Self::ClientHelloWithRate { hello, video_kbps }
+        } else {
+            Self::ClientHello(hello)
+        }
+    }
+
     /// Быстрая бинарная сериализация сообщения управления
     pub fn to_bytes(&self) -> Result<Vec<u8>, bincode::Error> {
         bincode::serialize(self)
@@ -264,7 +278,7 @@ impl ControlMessage {
     /// Извлечь session_id из любого варианта ControlMessage (кроме Hello)
     pub fn session_id(&self) -> Option<u64> {
         match self {
-            Self::ClientHello(_) => None,
+            Self::ClientHello(_) | Self::ClientHelloWithRate { .. } => None,
             Self::ServerHello(h) => Some(h.session_id),
             Self::RequestKeyframe { session_id, .. } => Some(*session_id),
             Self::Nack { session_id, .. } => Some(*session_id),
@@ -357,5 +371,33 @@ mod tests {
             cursor.to_bytes().unwrap(),
             bincode::serialize(&(11u32, 17u64, true)).unwrap()
         );
+    }
+
+    #[test]
+    fn stream_request_preserves_legacy_wire_format_and_low_rates() {
+        for mbps in [1, 2, 5, 8, 10, 60, 100] {
+            for target_fps in [15, 30, 60, 120, 144] {
+                let hello = ClientHello {
+                    target_fps,
+                    ..Default::default()
+                };
+                let rate = crate::video_kbps(mbps);
+                let msg = ControlMessage::stream_request(hello.clone(), rate);
+                let bytes = msg.to_packet().unwrap();
+                let decoded = ControlMessage::from_packet(&bytes).unwrap();
+                assert_eq!(decoded.session_id(), None);
+                if target_fps >= 30 && (10..=60).contains(&mbps) {
+                    assert_eq!(
+                        bytes,
+                        ControlMessage::ClientHello(hello).to_packet().unwrap()
+                    );
+                } else {
+                    assert!(
+                        matches!(decoded, ControlMessage::ClientHelloWithRate {hello, video_kbps}
+                        if hello.target_fps == target_fps && video_kbps == mbps * 1000)
+                    );
+                }
+            }
+        }
     }
 }

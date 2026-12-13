@@ -10,6 +10,16 @@ pub use frame::*;
 pub use input::*;
 pub use packet::*;
 
+pub const MIN_FPS: u32 = 15;
+pub const MAX_FPS: u32 = 144;
+pub const MIN_VIDEO_KBPS: u32 = 1_000;
+pub const MAX_VIDEO_KBPS: u32 = 100_000;
+
+pub fn video_kbps(mbps: u32) -> u32 {
+    mbps.saturating_mul(1000)
+        .clamp(MIN_VIDEO_KBPS, MAX_VIDEO_KBPS)
+}
+
 /// Maximum 8K UHD pixel budget for 8-bit 4:2:0, including portrait displays.
 pub fn valid_stream_size(width: u32, height: u32) -> bool {
     (2..=8192).contains(&width)

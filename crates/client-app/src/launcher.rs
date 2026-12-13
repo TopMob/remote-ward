@@ -982,7 +982,12 @@ impl LauncherUI {
                 ui.vertical(|ui| {
                     ui.label(theme::dim("Битрейт"));
                     let resp = ui.add(
-                        egui::Slider::new(&mut config.bitrate_mbps, 5..=100).suffix(" Мбит/с"),
+                        egui::Slider::new(
+                            &mut config.bitrate_mbps,
+                            (core_protocol::MIN_VIDEO_KBPS / 1000)
+                                ..=(core_protocol::MAX_VIDEO_KBPS / 1000),
+                        )
+                        .suffix(" Мбит/с"),
                     );
                     if resp.changed() {
                         Self::mark_custom_if_needed(config);
@@ -996,7 +1001,7 @@ impl LauncherUI {
 
                 ui.horizontal_wrapped(|ui| {
                     ui.label(theme::dim("FPS:"));
-                    for fps in [60, 90, 120, 144] {
+                    for fps in [15, 30, 60, 90, 120, 144] {
                         let is_active = config.target_fps == fps;
                         if ui
                             .selectable_value(&mut config.target_fps, fps, format!("{}", fps))

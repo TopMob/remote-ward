@@ -73,6 +73,7 @@ pub(crate) struct Session<T> {
     pub generation: Generation,
     applied: Settings,
     retry_update: Option<Instant>,
+    last_update: Option<Instant>,
     refresh: bool,
     bytes: Vec<u8>,
 }
@@ -84,6 +85,7 @@ impl<T> Session<T> {
             generation: Generation(Arc::new(AtomicBool::new(true))),
             applied,
             retry_update: None,
+            last_update: None,
             refresh: true,
             bytes: Vec::with_capacity(256 * 1024),
         }
@@ -94,13 +96,18 @@ impl<T> Session<T> {
             return Err(EncodeError::Unsupported("codec change requires reopen"));
         }
         let old = self.applied.bitrate_kbps;
-        let threshold = if target.bitrate_kbps < old {
-            2000
-        } else {
-            3000
-        };
-        if self.applied.fps == target.fps && old.abs_diff(target.bitrate_kbps) < threshold {
-            return Ok(());
+        if self.applied.fps == target.fps && target.bitrate_kbps >= old {
+            let increase = target.bitrate_kbps - old;
+            // Apply cuts immediately. Coalesce small increases, including the final
+            // step up to a ceiling that isn't a multiple of the controller step.
+            if increase == 0
+                || (increase < (old / 20).clamp(1, 1_000)
+                    && self.last_update.is_some_and(|last| {
+                        now.saturating_duration_since(last) < Duration::from_millis(500)
+                    }))
+            {
+                return Ok(());
+            }
         }
         if self.retry_update.is_some_and(|t| t > now) {
             return Ok(());
@@ -108,6 +115,7 @@ impl<T> Session<T> {
         match self.encoder.reconfigure(target) {
             Ok(()) => {
                 self.applied = target;
+                self.last_update = Some(now);
                 self.retry_update = None;
             }
             Err(e @ EncodeError::DeviceLost) => return Err(e),
@@ -275,5 +283,32 @@ mod tests {
         session.update(good, now + Duration::from_secs(2)).unwrap();
         assert_eq!(*updates.lock().unwrap(), [bad, good]);
         assert_eq!(session.applied, good);
+    }
+
+    #[test]
+    fn low_rate_cuts_are_immediate_and_small_increases_eventually_apply() {
+        let initial = Settings {
+            codec: VideoCodec::H264,
+            bitrate_kbps: 2000,
+            fps: 15,
+        };
+        let fake = Fake {
+            busy: false,
+            updates: Default::default(),
+            refreshes: Default::default(),
+        };
+        let mut session = Session::new(Box::new(fake), initial);
+        let now = Instant::now();
+        let lower = Settings {
+            bitrate_kbps: 1950,
+            ..initial
+        };
+        session.update(lower, now).unwrap();
+        session.update(initial, now).unwrap();
+        assert_eq!(session.applied, lower);
+        session
+            .update(initial, now + Duration::from_millis(500))
+            .unwrap();
+        assert_eq!(session.applied, initial);
     }
 }

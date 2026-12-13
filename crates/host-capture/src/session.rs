@@ -1,5 +1,6 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows::core::Interface;
 
 use crate::dxgi::DxgiCapturer;
@@ -119,7 +120,19 @@ impl ScreenCaptureSession {
             + Sync
             + 'static,
     {
-        let cb_arc: OnFrameCallback = Arc::new(callback);
+        Self::start_with_rate(monitor_index, with_cursor, false, None, Arc::new(callback))
+    }
+
+    pub fn start_with_rate(
+        monitor_index: usize,
+        with_cursor: bool,
+        force_dxgi: bool,
+        dxgi_fps: Option<Arc<AtomicU32>>,
+        cb_arc: OnFrameCallback,
+    ) -> Result<Self, CaptureError> {
+        if force_dxgi {
+            return Self::start_dxgi_monitor_internal(monitor_index, cb_arc, dxgi_fps);
+        }
 
         // 1. Попытка запуска через основной механизм: Windows Graphics Capture (WGC)
         let cb_wgc = Arc::clone(&cb_arc);
@@ -153,7 +166,7 @@ impl ScreenCaptureSession {
         }
 
         // 2. Резервный запуск через DXGI Desktop Duplication (Failover)
-        Self::start_dxgi_monitor_internal(monitor_index, cb_arc)
+        Self::start_dxgi_monitor_internal(monitor_index, cb_arc, dxgi_fps)
     }
 
     /// Прямой запуск через DXGI Desktop Duplication (для принудительного использования или тестирования резерва)
@@ -169,12 +182,13 @@ impl ScreenCaptureSession {
             + Sync
             + 'static,
     {
-        Self::start_dxgi_monitor_internal(monitor_index, Arc::new(callback))
+        Self::start_dxgi_monitor_internal(monitor_index, Arc::new(callback), None)
     }
 
     fn start_dxgi_monitor_internal(
         monitor_index: usize,
         callback: OnFrameCallback,
+        fps: Option<Arc<AtomicU32>>,
     ) -> Result<Self, CaptureError> {
         let (adapter_idx, output_idx) = Self::resolve_dxgi_adapter_output(monitor_index);
         let mut capturer = DxgiCapturer::new(adapter_idx, output_idx)?;
@@ -186,7 +200,18 @@ impl ScreenCaptureSession {
         let thread = std::thread::Builder::new()
             .name("dxgi-capture-thread".into())
             .spawn(move || {
+                let mut deadline = Instant::now();
                 while !stop_clone.load(Ordering::Relaxed) {
+                    // Let duplication accumulate desktop changes while the last frame
+                    // is released. Dropping an acquired frame can lose a final update.
+                    while Instant::now() < deadline {
+                        if stop_clone.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::park_timeout(
+                            deadline.saturating_duration_since(Instant::now()),
+                        );
+                    }
                     let mut is_timeout = false;
                     let mut need_recreate = false;
                     let mut other_err = None;
@@ -197,6 +222,16 @@ impl ScreenCaptureSession {
                                 if frame.info.LastPresentTime == 0 {
                                     // Обновление только позиции/формы курсора без нового кадра рабочего стола
                                     continue;
+                                }
+                                if let Some(rate) = &fps {
+                                    let interval = Duration::from_secs(1)
+                                        / rate.load(Ordering::Relaxed).max(1);
+                                    let now = Instant::now();
+                                    deadline = if now.duration_since(deadline) >= interval {
+                                        now + interval
+                                    } else {
+                                        deadline + interval
+                                    };
                                 }
                                 let tex_ptr = frame.texture.as_raw();
                                 let dev_ptr = capturer.device.as_raw();
@@ -316,6 +351,7 @@ impl ScreenCaptureSession {
             stop.store(true, Ordering::Relaxed);
         }
         if let Some(handle) = self.dxgi_thread.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
     }

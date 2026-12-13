@@ -197,8 +197,10 @@ impl AppConfig {
 
     /// Приводит числовые параметры конфигурации к допустимым безопасным диапазонам.
     pub fn sanitize(&mut self) {
-        self.bitrate_mbps = self.bitrate_mbps.clamp(5, 100);
-        self.target_fps = self.target_fps.clamp(30, 144);
+        self.bitrate_mbps = core_protocol::video_kbps(self.bitrate_mbps) / 1000;
+        self.target_fps = self
+            .target_fps
+            .clamp(core_protocol::MIN_FPS, core_protocol::MAX_FPS);
         self.cas_sharpening = if self.cas_sharpening.is_finite() {
             self.cas_sharpening.clamp(0.0, 1.0)
         } else {
@@ -348,8 +350,8 @@ mod tests {
             ..Default::default()
         };
         cfg.sanitize();
-        assert_eq!(cfg.bitrate_mbps, 5);
-        assert_eq!(cfg.target_fps, 30);
+        assert_eq!(cfg.bitrate_mbps, 1);
+        assert_eq!(cfg.target_fps, 15);
         assert_eq!(cfg.cas_sharpening, 0.0);
 
         let mut cfg_high = AppConfig {

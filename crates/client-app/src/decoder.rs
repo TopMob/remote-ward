@@ -1,4 +1,7 @@
+mod probe;
 use core_protocol::VideoCodec;
+pub(crate) use probe::DecoderProbe;
+use probe::Delivery;
 use std::time::Instant;
 use thiserror::Error;
 use windows::core::{AgileReference, Interface, GUID, VARIANT};
@@ -542,14 +545,13 @@ impl MftVideoDecoder {
             .as_ref()
             .expect("MftVideoDecoder: decoder is None")
     }
-    /// Проверка доступности системного декодера MFT для данного кодека
+    /// Checks output delivery without a caller-supplied renderer device.
     pub fn is_codec_supported(codec: VideoCodec) -> bool {
         std::thread::spawn(move || {
-            let _com_guard = ComInitGuard::init_mta();
-            let Ok(_mf_guard) = MfStartupGuard::startup() else {
-                return false;
-            };
-            activate_decoder(codec).is_ok()
+            matches!(
+                Self::trial_decode(codec, None),
+                Ok(Some(Delivery::CpuUpload))
+            )
         })
         .join()
         .unwrap_or(false)
@@ -557,17 +559,20 @@ impl MftVideoDecoder {
 
     /// Eight 320x240 limited-range frames alternating black and white, with
     /// repeated parameter sets and an IDR every four frames. Each AU starts with AUD.
-    fn trial_decode(codec: VideoCodec, device: Option<ID3D11Device>) -> Result<bool, DecodeError> {
+    fn trial_decode(
+        codec: VideoCodec,
+        device: Option<ID3D11Device>,
+    ) -> Result<Option<Delivery>, DecodeError> {
         let (stream, aud): (&[u8], u8) = match codec {
             VideoCodec::H264 => (include_bytes!("fixtures/levels.h264"), 9),
             VideoCodec::HEVC => (include_bytes!("fixtures/levels.hevc"), 70),
         };
-        let mut dec = Self::new_with_device(320, 240, codec, device)?;
+        let mut dec = Self::new_with_device(320, 240, codec, device.clone())?;
         let mut bytes = Vec::new();
         let mut frames = 0;
-        let mut gpu_frames = 0;
-        let mut dark = false;
-        let mut light = false;
+        let mut delivery = None;
+        let mut previous = None;
+        let mut transitions = 0;
         let mut start = 0;
         for end in stream
             .windows(5)
@@ -575,52 +580,51 @@ impl MftVideoDecoder {
             .filter_map(|(i, b)| (i > 0 && b == [0, 0, 0, 1, aud]).then_some(i))
             .chain(std::iter::once(stream.len()))
         {
-            match dec.decode_into_output(&stream[start..end], &mut bytes)? {
+            let output = dec.decode_into_output(&stream[start..end], &mut bytes)?;
+            start = end;
+            let (path, y) = match output {
                 Some(DecodedFrameOutput::Gpu {
                     width: 320,
                     height: 240,
+                    texture,
+                    subresource,
+                    crop,
+                    lease: _lease,
                     ..
                 }) => {
-                    frames += 1;
-                    gpu_frames += 1;
+                    let Some(device) = device.as_ref() else {
+                        return Ok(None);
+                    };
+                    (
+                        Delivery::RenderTexture,
+                        probe::texture_level(device, &texture, subresource, crop)?,
+                    )
                 }
                 Some(DecodedFrameOutput::Cpu {
                     width: 320,
                     height: 240,
                     ..
-                }) if bytes.len() == 320 * 240 * 3 / 2 => {
-                    dark |= bytes[0] < 40;
-                    light |= bytes[0] > 210;
-                    frames += 1;
-                }
-                Some(_) => return Ok(false),
-                None => {}
+                }) if bytes.len() == 320 * 240 * 3 / 2 => (Delivery::CpuUpload, bytes[0]),
+                Some(_) => return Ok(None),
+                None => continue,
+            };
+            if delivery.replace(path).is_some_and(|prior| prior != path) || (40..=210).contains(&y)
+            {
+                return Ok(None);
             }
-            start = end;
+            let white = y > 210;
+            if previous.replace(white) == Some(!white) {
+                transitions += 1;
+            }
+            frames += 1;
         }
-        tracing::debug!(?codec, frames, gpu_frames, "MFT sample output");
-        #[cfg(test)]
-        eprintln!("{codec:?} frames={frames} texture_outputs={gpu_frames}");
-        Ok(frames >= 2 && (gpu_frames == frames || (dark && light)))
+        tracing::debug!(?codec, frames, ?delivery, transitions, "MFT sample output");
+        if frames < 5 || transitions < 3 {
+            return Ok(None);
+        }
+        Ok(delivery)
     }
 
-    /// Record the device path that actually delivered frames for each codec.
-    pub(crate) fn tested_codecs(device: Option<ID3D11Device>) -> Vec<(VideoCodec, bool)> {
-        [VideoCodec::H264, VideoCodec::HEVC]
-            .into_iter()
-            .filter_map(|codec| {
-                if device.is_some() && Self::trial_decode(codec, device.clone()).unwrap_or(false) {
-                    Some((codec, true))
-                } else if Self::trial_decode(codec, None).unwrap_or(false) {
-                    Some((codec, false))
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-
-    /// Installed transforms only. Actual format setup occurs on the decoder thread.
     pub fn supported_codecs() -> Vec<VideoCodec> {
         let mut list = Vec::new();
         // Приоритет HEVC (если установлен кодек)
@@ -1142,10 +1146,62 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires a D3D11 device with NV12 support"]
+    fn real_nv12_render_copy() {
+        use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::*};
+        let device = create_video_d3d11_device().unwrap();
+        let other = create_video_d3d11_device().unwrap();
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 324,
+            Height: 244,
+            ArraySize: 2,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        let black = vec![16u8; 324 * 244 * 3 / 2];
+        let mut white = black.clone();
+        white[2 * 324 + 2] = 235;
+        let data = [black.as_ptr(), white.as_ptr()].map(|ptr| D3D11_SUBRESOURCE_DATA {
+            pSysMem: ptr.cast(),
+            SysMemPitch: 324,
+            ..Default::default()
+        });
+        let mut texture = None;
+        // SAFETY: One full NV12 buffer per array slice, live through creation.
+        unsafe {
+            device
+                .CreateTexture2D(&desc, Some(data.as_ptr()), Some(&mut texture))
+                .unwrap();
+        }
+        let texture = texture.unwrap();
+        assert_eq!(
+            probe::texture_level(&device, &texture, 0, (2, 2)).unwrap(),
+            16
+        );
+        assert_eq!(
+            probe::texture_level(&device, &texture, 1, (2, 2)).unwrap(),
+            235
+        );
+        assert!(probe::texture_level(&device, &texture, 2, (2, 2)).is_err());
+        assert!(probe::texture_level(&device, &texture, 1, (1, 0)).is_err());
+        assert!(probe::texture_level(&device, &texture, 1, (6, 0)).is_err());
+        assert!(probe::texture_level(&other, &texture, 1, (0, 0)).is_err());
+    }
+
+    #[test]
     #[ignore = "requires Windows H.264 media components"]
     fn real_avc_shared_device() {
         let device = create_video_d3d11_device().unwrap();
-        assert!(MftVideoDecoder::trial_decode(VideoCodec::H264, Some(device)).unwrap());
+        assert!(
+            MftVideoDecoder::trial_decode(VideoCodec::H264, Some(device))
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -1162,20 +1218,28 @@ mod tests {
     #[test]
     #[ignore = "requires Windows H.264 media components"]
     fn real_avc_decode() {
-        assert!(MftVideoDecoder::trial_decode(VideoCodec::H264, None).unwrap());
+        assert!(MftVideoDecoder::trial_decode(VideoCodec::H264, None)
+            .unwrap()
+            .is_some());
     }
 
     #[test]
     #[ignore = "requires Windows HEVC media components"]
     fn real_hevc_shared_device() {
         let device = create_video_d3d11_device().unwrap();
-        assert!(MftVideoDecoder::trial_decode(VideoCodec::HEVC, Some(device)).unwrap());
+        assert!(
+            MftVideoDecoder::trial_decode(VideoCodec::HEVC, Some(device))
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
     #[ignore = "requires Windows HEVC media components"]
     fn real_hevc_decode() {
-        assert!(MftVideoDecoder::trial_decode(VideoCodec::HEVC, None).unwrap());
+        assert!(MftVideoDecoder::trial_decode(VideoCodec::HEVC, None)
+            .unwrap()
+            .is_some());
     }
 
     #[test]

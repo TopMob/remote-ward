@@ -7,7 +7,8 @@
 //! - Внутриигровой HUD оверлей (Ctrl+Shift+O)
 
 use crate::config::AppConfig;
-use crate::decoder::MftVideoDecoder;
+use crate::decoder::DecoderProbe;
+use std::sync::Arc;
 use crate::discovery::{DiscoveredHost, LanDiscovery};
 use crate::theme;
 use egui::{Color32, RichText, Stroke};
@@ -66,7 +67,7 @@ pub struct LauncherUI {
     pub cached_vpn_ip: Option<String>,
     pub last_net_refresh: Instant,
     pub cached_monitors: Vec<(usize, u32, u32)>,
-    pub cached_codecs: Vec<core_protocol::VideoCodec>,
+    pub(crate) decoder_probe: Arc<DecoderProbe>,
     pub log_filter: String,
     pub tearing_supported: bool,
 }
@@ -75,7 +76,6 @@ impl LauncherUI {
     pub fn new(config: &AppConfig) -> Self {
         let cached_monitors = host_server::host_capture::ScreenCaptureSession::enumerate_monitors()
             .unwrap_or_else(|_| vec![(0, 1920, 1080)]);
-        let cached_codecs = MftVideoDecoder::supported_codecs();
         Self {
             recording: None,
             binding_error: None,
@@ -100,7 +100,7 @@ impl LauncherUI {
             cached_vpn_ip: get_vpn_ip_string(),
             last_net_refresh: Instant::now(),
             cached_monitors,
-            cached_codecs,
+            decoder_probe: Arc::default(),
             log_filter: String::new(),
             tearing_supported: true,
         }
@@ -1113,21 +1113,19 @@ impl LauncherUI {
                         theme::WARNING
                     };
                     ui.label(RichText::new(fs_text).size(14.0).color(fs_color));
-                    ui.separator();
-                    let codecs_str = if self.cached_codecs.is_empty() {
-                        "не найдены".to_string()
-                    } else {
-                        self.cached_codecs
-                            .iter()
-                            .map(|c| format!("{:?}", c))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    };
-                    ui.label(
-                        RichText::new(format!("MFT Декодеры: {}", codecs_str))
-                            .size(14.0)
-                            .color(theme::TEXT_DIM),
-                    );
+                    if let Some(routes) = self.decoder_probe.snapshot() {
+                        ui.separator();
+                        let codecs = if routes.is_empty() {
+                            "не найдены".to_string()
+                        } else {
+                            routes.iter().map(|r| format!("{:?}", r.codec)).collect::<Vec<_>>().join(", ")
+                        };
+                        ui.label(
+                            RichText::new(format!("MFT Декодеры: {}", codecs))
+                                .size(14.0)
+                                .color(theme::TEXT_DIM),
+                        );
+                    }
                 });
 
                 if !self.cached_monitors.is_empty() {

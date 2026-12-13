@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::AppConfig;
-use crate::decoder::{DecodedFrameOutput, MftVideoDecoder};
+use crate::decoder::{DecodedFrameOutput, DecoderProbe, MftVideoDecoder};
 use crate::launcher::{LauncherAction, LauncherUI};
 use core_protocol::{
     ButtonState, ClientHello, ControlMessage, InputEvent, InputPacket, MouseButton, VideoCodec,
@@ -127,11 +127,22 @@ pub struct StreamingSession {
     pub control_tx: mpsc::UnboundedSender<ControlMessage>,
     pub frame_rx: mpsc::Receiver<StreamFrame>,
     pub buf_pool_tx: crossbeam_channel::Sender<Vec<u8>>,
-    pub device_reset_tx: mpsc::UnboundedSender<Option<ID3D11Device>>,
+    device_reset_tx: mpsc::UnboundedSender<Arc<DecoderProbe>>,
+    initial_probe: std::sync::Weak<DecoderProbe>,
     pub is_running: Arc<AtomicBool>,
     pub cancel_notify: Arc<Notify>,
     pub current_rtt_us: Arc<AtomicU32>,
     pub current_monitor_shared: Arc<AtomicU32>,
+}
+
+impl StreamingSession {
+    fn reset_decoder(&self, probe: &Arc<DecoderProbe>) {
+        let _ = self.device_reset_tx.send(probe.clone());
+        let _ = self.control_tx.send(ControlMessage::RequestKeyframe {
+            session_id: self.session_id,
+            reason: core_protocol::KeyframeReason::DecoderReset,
+        });
+    }
 }
 
 impl StreamingSession {
@@ -518,15 +529,11 @@ impl RemoteWardClientApp {
                 self.launcher_ui.tearing_supported = new_r.tearing_supported;
                 new_r.set_cas_strength(self.app_config.cas_sharpening);
                 new_r.set_fastsync_enabled(self.app_config.fastsync_tearing);
-                let new_device = new_r.device().clone();
+                self.probe_decoders(new_r.device());
                 self.renderer = Some(new_r);
                 self.reset_egui_after_renderer_recreate();
                 if let Some(ref session) = self.session {
-                    let _ = session.device_reset_tx.send(Some(new_device));
-                    let _ = session.control_tx.send(ControlMessage::RequestKeyframe {
-                        session_id: session.session_id,
-                        reason: core_protocol::KeyframeReason::DecoderReset,
-                    });
+                    session.reset_decoder(&self.launcher_ui.decoder_probe);
                 }
                 tracing::info!("D3D11Renderer и egui контекст успешно пересозданы");
             }
@@ -539,6 +546,12 @@ impl RemoteWardClientApp {
         }
     }
 
+    fn probe_decoders(&mut self, device: &ID3D11Device) {
+        let probe = Arc::new(DecoderProbe::new(device.clone()));
+        self.launcher_ui.decoder_probe = probe.clone();
+        tokio::task::spawn_blocking(move || probe.routes());
+    }
+
     fn handle_renderer_error(&mut self, context: &str, err: &windows::core::Error) -> bool {
         let is_lost = self.renderer.as_ref().is_some_and(|r| r.is_device_lost());
         if is_lost {
@@ -549,6 +562,7 @@ impl RemoteWardClientApp {
             );
             self.drop_session_gpu_frames();
             self.renderer = None;
+            self.launcher_ui.decoder_probe = Arc::default();
             self.try_recreate_renderer(true);
             true
         } else {
@@ -711,14 +725,14 @@ impl RemoteWardClientApp {
         let cancel_notify = Arc::new(Notify::new());
         self.pending_cancel = Some((Arc::clone(&is_running), Arc::clone(&cancel_notify)));
 
-        let d3d11_device = self.renderer.as_ref().map(|r| r.device().clone());
+        let probe = self.launcher_ui.decoder_probe.clone();
         let config_clone = self.app_config.clone();
         tokio::spawn(async move {
             let res = spawn_streaming_pipeline(
                 target_endpoint,
                 &config_clone,
                 display,
-                d3d11_device,
+                probe,
                 is_running,
                 cancel_notify,
             )
@@ -777,6 +791,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                                     self.launcher_ui.tearing_supported = d3d11.tearing_supported;
                                     d3d11.set_cas_strength(self.app_config.cas_sharpening);
                                     d3d11.set_fastsync_enabled(self.app_config.fastsync_tearing);
+                                    self.probe_decoders(d3d11.device());
                                     self.renderer = Some(d3d11);
                                 }
                                 Err(e) => {
@@ -1080,6 +1095,11 @@ impl ApplicationHandler for RemoteWardClientApp {
                         self.frames_rendered = 0;
                         self.last_fps = 0;
                         self.last_stats_instant = Instant::now();
+                        // Renderer replacement can race the asynchronous handshake.
+                        let current = &self.launcher_ui.decoder_probe;
+                        if !session.initial_probe.ptr_eq(&Arc::downgrade(current)) {
+                            session.reset_decoder(current);
+                        }
                         self.session = Some(session);
                         self.sync_stream_input();
                     }
@@ -1535,7 +1555,7 @@ async fn spawn_streaming_pipeline(
     host_endpoint: String,
     config: &AppConfig,
     display: (u32, u32, u32, f32),
-    d3d11_device: Option<ID3D11Device>,
+    probe: Arc<DecoderProbe>,
     is_running: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
 ) -> Result<StreamingSession, String> {
@@ -1598,11 +1618,12 @@ async fn spawn_streaming_pipeline(
     let target_bitrate = core_protocol::video_kbps(config.bitrate_mbps);
     let target_fps = config.target_fps;
 
-    let probe_device = d3d11_device.clone();
-    let routes = tokio::task::spawn_blocking(move || MftVideoDecoder::tested_codecs(probe_device))
-        .await
-        .map_err(|e| e.to_string())?;
-    let offered: Vec<_> = routes.iter().map(|&(codec, _)| codec).collect();
+    let probe_task = probe.clone();
+    let routes = tokio::select! {
+        _ = cancel_notify.notified() => return Err("Подключение отменено".into()),
+        result = tokio::task::spawn_blocking(move || probe_task.routes()) => result.map_err(|e|e.to_string())?,
+    };
+    let offered: Vec<_> = routes.iter().map(|route| route.codec).collect();
     if offered.is_empty() {
         return Err("Нет доступных видеодекодеров Media Foundation".into());
     }
@@ -1708,8 +1729,12 @@ async fn spawn_streaming_pipeline(
     }
     let session_id = server_hello.session_id;
     let negotiated_codec = server_hello.selected_codec;
-    let shared_device_ok = routes.contains(&(negotiated_codec, true));
-    let d3d11_device = d3d11_device.filter(|_| shared_device_ok);
+    let route = routes
+        .into_iter()
+        .find(|r| r.codec == negotiated_codec)
+        .ok_or("Нет проверенного декодера")?;
+    tracing::info!(?route, "selected client decoder delivery");
+    let d3d11_device = probe.device_for(route);
     let negotiated_width = server_hello.width;
     let negotiated_height = server_hello.height;
     let negotiated_fps = server_hello.target_fps;
@@ -1730,7 +1755,7 @@ async fn spawn_streaming_pipeline(
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
     let (frame_tx, frame_rx) = mpsc::channel::<StreamFrame>(4);
     let (raw_frame_tx, mut raw_frame_rx) = mpsc::channel::<core_transport::ReassembledFrame>(4);
-    let (device_reset_tx, mut device_reset_rx) = mpsc::unbounded_channel::<Option<ID3D11Device>>();
+    let (device_reset_tx, mut device_reset_rx) = mpsc::unbounded_channel::<Arc<DecoderProbe>>();
     let (monitor_resize_tx, mut monitor_resize_rx) = mpsc::unbounded_channel::<(u32, u32)>();
     let (control_cmd_tx, mut control_cmd_rx) = mpsc::unbounded_channel::<ControlMessage>();
     let current_monitor_shared = Arc::new(AtomicU32::new(0));
@@ -1944,9 +1969,14 @@ async fn spawn_streaming_pipeline(
             while is_running_dec.load(Ordering::Acquire) {
                 match raw_frame_rx.blocking_recv() {
                     Some(assembled_frame) => {
-                        while let Ok(new_device) = device_reset_rx.try_recv() {
+                        if let Ok(mut probe) = device_reset_rx.try_recv() {
+                            while let Ok(next) = device_reset_rx.try_recv() {
+                                probe = next;
+                            }
                             decoder_opt = None;
-                            active_d3d11_device = new_device.filter(|_|shared_device_ok);
+                            active_d3d11_device = probe.routes().into_iter()
+                                .find(|r| r.codec == negotiated_codec)
+                                .and_then(|route|probe.device_for(route));
                         }
 
                         let mut monitor_switched = false;
@@ -2100,6 +2130,7 @@ async fn spawn_streaming_pipeline(
     ) {
         is_running.store(false, Ordering::Release);
         cancel_notify.notify_waiters();
+        probe.invalidate();
         if let Ok(bytes) = (ControlMessage::Disconnect {
             session_id,
             reason: "decoder_init_failed".into(),
@@ -2368,6 +2399,7 @@ async fn spawn_streaming_pipeline(
         frame_rx,
         buf_pool_tx: buf_pool_tx_session,
         device_reset_tx,
+        initial_probe: Arc::downgrade(&probe),
         is_running,
         cancel_notify,
         current_rtt_us,

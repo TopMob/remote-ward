@@ -149,6 +149,119 @@ pub struct D3D11Renderer {
     tex_h: u32,
 }
 
+pub(crate) fn copy_nv12(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    dst_tex: &ID3D11Texture2D,
+    src_tex: &ID3D11Texture2D,
+    subresource: u32,
+    crop: (u32, u32),
+    (frame_w, frame_h): (u32, u32),
+) -> windows::core::Result<()> {
+    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: src_tex — валидный ID3D11Texture2D.
+    unsafe {
+        src_tex.GetDesc(&mut src_desc);
+    }
+
+    // Для NV12 координаты D3D11_BOX должны быть кратны 2 (выравнивание 2x2 субдискретизации).
+    let (left, top) = crop;
+    if src_desc.Format != DXGI_FORMAT_NV12
+        || src_desc.MipLevels != 1
+        || src_desc.SampleDesc.Count != 1
+        || subresource >= src_desc.ArraySize
+        || unsafe { src_tex.GetDevice()? } != *device
+        || (left | top | frame_w | frame_h) & 1 != 0
+        || left.checked_add(frame_w).is_none_or(|x| x > src_desc.Width)
+        || top.checked_add(frame_h).is_none_or(|y| y > src_desc.Height)
+    {
+        return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+    }
+    let src_box = D3D11_BOX {
+        left,
+        top,
+        front: 0,
+        right: left + frame_w,
+        bottom: top + frame_h,
+        back: 1,
+    };
+    // SAFETY: dst_tex и src_tex принадлежат одному ID3D11Device, имеют формат NV12,
+    // а src_box имеет чётные границы в пределах обоих ресурсов.
+    unsafe {
+        context.CopySubresourceRegion(dst_tex, 0, 0, 0, 0, src_tex, subresource, Some(&src_box));
+    }
+
+    Ok(())
+}
+
+pub(crate) fn nv12_target(
+    device: &ID3D11Device,
+    w: u32,
+    h: u32,
+) -> windows::core::Result<(
+    ID3D11Texture2D,
+    ID3D11ShaderResourceView,
+    ID3D11ShaderResourceView,
+)> {
+    let alloc_w = (w.max(2) + 1) & !1;
+    let alloc_h = (h.max(2) + 1) & !1;
+
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: alloc_w,
+        Height: alloc_h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+
+    // SAFETY: Создаём GPU-текстуру NV12 и пару SRV (Y = R8_UNORM, UV = R8G8_UNORM) для пиксельного шейдера.
+    unsafe {
+        let mut tex = None;
+        device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+        let tex = tex.ok_or_else(windows::core::Error::from_win32)?;
+
+        let srv_y_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8_UNORM,
+            ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                },
+            },
+        };
+        let mut srv_y = None;
+        device.CreateShaderResourceView(&tex, Some(&srv_y_desc), Some(&mut srv_y))?;
+
+        let srv_uv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8_UNORM,
+            ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                },
+            },
+        };
+        let mut srv_uv = None;
+        device.CreateShaderResourceView(&tex, Some(&srv_uv_desc), Some(&mut srv_uv))?;
+
+        Ok((
+            tex,
+            srv_y.ok_or(windows::Win32::Foundation::E_FAIL)?,
+            srv_uv.ok_or(windows::Win32::Foundation::E_FAIL)?,
+        ))
+    }
+}
+
 impl D3D11Renderer {
     pub fn new(hwnd: HWND, initial_w: u32, initial_h: u32) -> Result<Self, windows::core::Error> {
         let mut device = None;
@@ -545,42 +658,15 @@ impl D3D11Renderer {
             .as_ref()
             .ok_or_else(windows::core::Error::from_win32)?;
 
-        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: src_tex — валидный ID3D11Texture2D.
-        unsafe {
-            src_tex.GetDesc(&mut src_desc);
-        }
-
-        // Для NV12 координаты D3D11_BOX должны быть кратны 2 (выравнивание 2x2 субдискретизации).
-        let (left, top) = crop;
-        if (left | top | frame_w | frame_h) & 1 != 0
-            || left.saturating_add(frame_w) > src_desc.Width
-            || top.saturating_add(frame_h) > src_desc.Height
-        {
-            return Err(windows::Win32::Foundation::E_INVALIDARG.into());
-        }
-        let src_box = D3D11_BOX {
-            left,
-            top,
-            front: 0,
-            right: left + frame_w,
-            bottom: top + frame_h,
-            back: 1,
-        };
-        // SAFETY: dst_tex и src_tex принадлежат одному ID3D11Device, имеют формат NV12,
-        // а src_box имеет чётные границы в пределах обоих ресурсов.
-        unsafe {
-            self.context.CopySubresourceRegion(
-                dst_tex,
-                0,
-                0,
-                0,
-                0,
-                src_tex,
-                subresource,
-                Some(&src_box),
-            );
-        }
+        copy_nv12(
+            &self.device,
+            &self.context,
+            dst_tex,
+            src_tex,
+            subresource,
+            crop,
+            (frame_w, frame_h),
+        )?;
 
         self.last_frame_source = LastFrameSource::Gpu;
         self.draw_quad()
@@ -705,65 +791,12 @@ impl D3D11Renderer {
     }
 
     fn create_gpu_nv12_texture(&mut self, w: u32, h: u32) -> Result<(), windows::core::Error> {
-        let alloc_w = (w.max(2) + 1) & !1;
-        let alloc_h = (h.max(2) + 1) & !1;
-
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: alloc_w,
-            Height: alloc_h,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-
-        // SAFETY: Создаём GPU-текстуру NV12 и пару SRV (Y = R8_UNORM, UV = R8G8_UNORM) для пиксельного шейдера.
-        unsafe {
-            let mut tex = None;
-            self.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
-            let tex = tex.ok_or_else(windows::core::Error::from_win32)?;
-
-            let srv_y_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R8_UNORM,
-                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_SRV {
-                        MostDetailedMip: 0,
-                        MipLevels: 1,
-                    },
-                },
-            };
-            let mut srv_y = None;
-            self.device
-                .CreateShaderResourceView(&tex, Some(&srv_y_desc), Some(&mut srv_y))?;
-
-            let srv_uv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R8G8_UNORM,
-                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_SRV {
-                        MostDetailedMip: 0,
-                        MipLevels: 1,
-                    },
-                },
-            };
-            let mut srv_uv = None;
-            self.device
-                .CreateShaderResourceView(&tex, Some(&srv_uv_desc), Some(&mut srv_uv))?;
-
-            self.gpu_nv12_tex = Some(tex);
-            self.gpu_srv_y = srv_y;
-            self.gpu_srv_uv = srv_uv;
-            self.gpu_tex_w = w;
-            self.gpu_tex_h = h;
-        }
+        let (tex, y, uv) = nv12_target(&self.device, w, h)?;
+        self.gpu_nv12_tex = Some(tex);
+        self.gpu_srv_y = Some(y);
+        self.gpu_srv_uv = Some(uv);
+        self.gpu_tex_w = w;
+        self.gpu_tex_h = h;
         Ok(())
     }
 

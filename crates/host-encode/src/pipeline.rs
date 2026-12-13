@@ -216,14 +216,21 @@ impl Pipeline {
             let candidate = factory
                 .open(device, dst, format, settings)
                 .and_then(|mut encoder| {
-                    // Check registration, mapping and completion on the actual NV12
-                    // surface before advertising this mode. Discard the probe unit.
-                    if let Some(p) = &processor {
-                        let mut probe = Vec::new();
-                        let (keyframe, _) = encoder.encode(p.output(), true, true, &mut probe)?;
-                        if !keyframe || probe.is_empty() {
-                            return Err(EncodeError::Unsupported("incomplete NV12 refresh"));
+                    // A successful open does not prove registration or bitstream output.
+                    // Keep the scaled surface registered, release the native test texture.
+                    let native;
+                    let surface = match &processor {
+                        Some(p) => p.output(),
+                        None => {
+                            native = crate::processor::probe_frame(device, dst)?;
+                            &native
                         }
+                    };
+                    let mut probe = Vec::new();
+                    let (keyframe, _) =
+                        encoder.encode(surface, true, processor.is_some(), &mut probe)?;
+                    if !keyframe || probe.is_empty() {
+                        return Err(EncodeError::Unsupported("incomplete encoder refresh"));
                     }
                     Ok(encoder)
                 });

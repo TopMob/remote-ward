@@ -331,6 +331,7 @@ fn nvenc_scaled_h264_refresh() {
     let (tx, rx) = mpsc::channel();
     let output: Output = Arc::new(move |u| tx.send((u.keyframe, u.bytes.len())).is_ok());
     for (limit, fps) in [
+        (core_protocol::StreamSize::Native, 60),
         (core_protocol::StreamSize::P540, 15),
         (core_protocol::StreamSize::P720, 30),
     ] {
@@ -355,4 +356,86 @@ fn nvenc_scaled_h264_refresh() {
         let (refresh, bytes) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(refresh && bytes > 0);
     }
+}
+
+struct IncompleteRefresh(bool);
+
+impl EncoderFactory for IncompleteRefresh {
+    fn open(
+        &self,
+        _: &ID3D11Device,
+        _: (u32, u32),
+        _: InputFormat,
+        _: Settings,
+    ) -> Result<Box<dyn Encoder<ID3D11Texture2D>>, EncodeError> {
+        Ok(Box::new(Self(self.0)))
+    }
+}
+
+impl Encoder<ID3D11Texture2D> for IncompleteRefresh {
+    fn reconfigure(&mut self, _: Settings) -> Result<(), EncodeError> {
+        unreachable!()
+    }
+    fn encode(
+        &mut self,
+        _: &ID3D11Texture2D,
+        refresh: bool,
+        reusable: bool,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(bool, u64), EncodeError> {
+        assert!(refresh && !reusable);
+        if !self.0 {
+            bytes.push(1);
+        }
+        Ok((self.0, 0))
+    }
+}
+
+#[test]
+#[ignore = "requires D3D11 hardware"]
+fn native_preflight_rejects_empty_or_non_refresh_output_before_fallback() {
+    let (device, texture) = source(77);
+    let frame = CaptureFrame {
+        texture: &texture,
+        device: &device,
+        size: (320, 240),
+        reusable: false,
+    };
+    let settings = Settings {
+        fps: 60,
+        bitrate_kbps: 5000,
+        codec: VideoCodec::H264,
+    };
+    for empty in [true, false] {
+        let mut pipeline = Pipeline::new(Box::new(IncompleteRefresh(empty)), false);
+        pipeline.bind(&frame).unwrap();
+        assert!(matches!(
+            pipeline.prepare(settings),
+            Err(EncodeError::Unsupported(_))
+        ));
+        assert_eq!(pipeline.codec(), None);
+    }
+    let active = Arc::new(AtomicUsize::new(0));
+    let mut pipeline = Pipeline::new(Box::new(IncompleteRefresh(true)), false);
+    pipeline.add_fallback(Box::new(ReadbackFactory(active.clone())));
+    pipeline.bind(&frame).unwrap();
+    pipeline.prepare(settings).unwrap();
+    assert_eq!(active.load(Ordering::Acquire), 1);
+    let output: Output = Arc::new(|unit| {
+        assert!(unit.keyframe);
+        assert_eq!(&unit.bytes[..4], &[77; 4]);
+        true
+    });
+    pipeline
+        .submit(
+            &frame,
+            FrameInfo {
+                session_id: 1,
+                refresh: false,
+                timestamp_us: 0,
+                settings,
+            },
+            &output,
+        )
+        .unwrap();
 }

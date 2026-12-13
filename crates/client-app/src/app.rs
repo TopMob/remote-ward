@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::AppConfig;
-use crate::decoder::{DecodedFrameOutput, DecoderProbe, MftVideoDecoder};
+use crate::decoder::{rank_routes, DecodedFrameOutput, DecoderProbe, MftVideoDecoder};
 use crate::launcher::{LauncherAction, LauncherUI};
 use core_protocol::{
     ButtonState, ClientHello, ControlMessage, InputEvent, InputPacket, MouseButton, VideoCodec,
@@ -1619,10 +1619,13 @@ async fn spawn_streaming_pipeline(
     let target_fps = config.target_fps;
 
     let probe_task = probe.clone();
-    let routes = tokio::select! {
+    let mut routes = tokio::select! {
         _ = cancel_notify.notified() => return Err("Подключение отменено".into()),
         result = tokio::task::spawn_blocking(move || probe_task.routes()) => result.map_err(|e|e.to_string())?,
     };
+    let preference = (!config.auto_codec).then_some(config.preferred_codec);
+    rank_routes(&mut routes, preference, target_fps);
+    tracing::debug!(?routes, ?preference, target_fps, "ranked decoder paths");
     let offered: Vec<_> = routes.iter().map(|route| route.codec).collect();
     if offered.is_empty() {
         return Err("Нет доступных видеодекодеров Media Foundation".into());
@@ -1634,7 +1637,7 @@ async fn spawn_streaming_pipeline(
             protocol_version: core_protocol::PROTOCOL_VERSION as u32,
             client_token: config.auth_token,
             supported_codecs: offered.clone(),
-            preferred_codec: Some(config.preferred_codec),
+            preferred_codec: offered.first().copied(),
             screen_width: display.0,
             screen_height: display.1,
             target_fps,

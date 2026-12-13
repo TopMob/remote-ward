@@ -1,7 +1,7 @@
 mod probe;
 use core_protocol::VideoCodec;
-pub(crate) use probe::DecoderProbe;
 use probe::Delivery;
+pub(crate) use probe::{rank_routes, DecoderProbe};
 use std::time::Instant;
 use thiserror::Error;
 use windows::core::{AgileReference, Interface, GUID, VARIANT};
@@ -550,7 +550,7 @@ impl MftVideoDecoder {
         std::thread::spawn(move || {
             matches!(
                 Self::trial_decode(codec, None),
-                Ok(Some(Delivery::CpuUpload))
+                Ok(Some((Delivery::CpuUpload, _)))
             )
         })
         .join()
@@ -562,14 +562,14 @@ impl MftVideoDecoder {
     fn trial_decode(
         codec: VideoCodec,
         device: Option<ID3D11Device>,
-    ) -> Result<Option<Delivery>, DecodeError> {
+    ) -> Result<Option<(Delivery, u64)>, DecodeError> {
         let (stream, aud): (&[u8], u8) = match codec {
             VideoCodec::H264 => (include_bytes!("fixtures/levels.h264"), 9),
             VideoCodec::HEVC => (include_bytes!("fixtures/levels.hevc"), 70),
         };
         let mut dec = Self::new_with_device(320, 240, codec, device.clone())?;
         let mut bytes = Vec::new();
-        let mut frames = 0;
+        let mut timings = Vec::with_capacity(8);
         let mut delivery = None;
         let mut previous = None;
         let mut transitions = 0;
@@ -580,7 +580,9 @@ impl MftVideoDecoder {
             .filter_map(|(i, b)| (i > 0 && b == [0, 0, 0, 1, aud]).then_some(i))
             .chain(std::iter::once(stream.len()))
         {
+            let before = Instant::now();
             let output = dec.decode_into_output(&stream[start..end], &mut bytes)?;
+            let elapsed = before.elapsed().as_micros() as u64;
             start = end;
             let (path, y) = match output {
                 Some(DecodedFrameOutput::Gpu {
@@ -616,13 +618,22 @@ impl MftVideoDecoder {
             if previous.replace(white) == Some(!white) {
                 transitions += 1;
             }
-            frames += 1;
+            timings.push(elapsed);
         }
-        tracing::debug!(?codec, frames, ?delivery, transitions, "MFT sample output");
-        if frames < 5 || transitions < 3 {
+        if timings.len() < 5 || transitions < 3 {
             return Ok(None);
         }
-        Ok(delivery)
+        let warm = &mut timings[1..];
+        warm.sort_unstable();
+        let sample_us = warm[warm.len() / 2];
+        tracing::debug!(
+            ?codec,
+            ?delivery,
+            transitions,
+            sample_us,
+            "MFT sample output"
+        );
+        Ok(delivery.map(|path| (path, sample_us)))
     }
 
     pub fn supported_codecs() -> Vec<VideoCodec> {

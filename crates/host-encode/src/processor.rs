@@ -50,6 +50,32 @@ fn texture(
     }
 }
 
+pub(crate) fn probe_frame(
+    device: &ID3D11Device,
+    src: (u32, u32),
+) -> Result<ID3D11Texture2D, EncodeError> {
+    // SAFETY: Protect the shared immediate context before either backend runs.
+    unsafe {
+        let immediate = device.GetImmediateContext()?;
+        let protection = immediate.cast::<ID3D11Multithread>()?;
+        let _ = protection.SetMultithreadProtected(true);
+        if !protection.GetMultithreadProtected().as_bool() {
+            return Err(EncodeError::Unsupported("unprotected video context"));
+        }
+
+        let probe = texture(
+            device,
+            src,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_BIND_RENDER_TARGET,
+        )?;
+        let mut target = None;
+        device.CreateRenderTargetView(&probe, None, Some(&mut target))?;
+        immediate.ClearRenderTargetView(&target.ok_or(EncodeError::DeviceLost)?, &[0., 0., 0., 1.]);
+        Ok(probe)
+    }
+}
+
 pub(crate) struct Processor(Backend);
 enum Backend {
     Video(Video),
@@ -72,25 +98,9 @@ impl Processor {
         dst: (u32, u32),
         video: impl FnOnce() -> Result<Video, EncodeError>,
     ) -> Result<Self, EncodeError> {
-        // SAFETY: Protect the shared immediate context before either backend runs.
+        let probe = probe_frame(device, src)?;
+        // SAFETY: Both converters submit work on the protected device.
         unsafe {
-            let immediate = device.GetImmediateContext()?;
-            let protection = immediate.cast::<ID3D11Multithread>()?;
-            let _ = protection.SetMultithreadProtected(true);
-            if !protection.GetMultithreadProtected().as_bool() {
-                return Err(EncodeError::Unsupported("unprotected video context"));
-            }
-
-            let probe = texture(
-                device,
-                src,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                D3D11_BIND_RENDER_TARGET,
-            )?;
-            let mut target = None;
-            device.CreateRenderTargetView(&probe, None, Some(&mut target))?;
-            immediate
-                .ClearRenderTargetView(&target.ok_or(EncodeError::DeviceLost)?, &[0., 0., 0., 1.]);
             let trial = |backend| -> Result<Self, EncodeError> {
                 let processor = Self(backend);
                 processor.convert(&probe)?;

@@ -17,21 +17,48 @@ pub(crate) enum Delivery {
 pub(crate) struct Route {
     pub codec: VideoCodec,
     pub delivery: Delivery,
+    // Median warm call time on the small fixture, excluding validation readback.
+    pub sample_us: u64,
+}
+
+/// Rank proven paths once at connection time. The fixture can expose a slow
+/// decoder, but cannot certify throughput at the negotiated dimensions.
+pub(crate) fn rank_routes(routes: &mut [Route], preferred: Option<VideoCodec>, fps: u32) {
+    let budget = 1_000_000 / u64::from(fps.max(1));
+    routes.sort_unstable_by_key(|r| {
+        let over_budget = r.sample_us > budget;
+        (
+            preferred.is_some_and(|codec| codec != r.codec),
+            over_budget,
+            if over_budget { r.sample_us } else { 0 },
+            r.delivery == Delivery::CpuUpload,
+            r.codec != VideoCodec::H264,
+        )
+    });
 }
 
 fn select(
     codec: VideoCodec,
     shared: bool,
-    mut trial: impl FnMut(bool) -> Option<Delivery>,
+    mut trial: impl FnMut(bool) -> Option<(Delivery, u64)>,
 ) -> Option<Route> {
-    let delivery = if shared && trial(true) == Some(Delivery::RenderTexture) {
-        Delivery::RenderTexture
-    } else if trial(false) == Some(Delivery::CpuUpload) {
-        Delivery::CpuUpload
-    } else {
+    if shared {
+        if let Some((Delivery::RenderTexture, sample_us)) = trial(true) {
+            return Some(Route {
+                codec,
+                delivery: Delivery::RenderTexture,
+                sample_us,
+            });
+        }
+    }
+    let (Delivery::CpuUpload, sample_us) = trial(false)? else {
         return None;
     };
-    Some(Route { codec, delivery })
+    Some(Route {
+        codec,
+        delivery: Delivery::CpuUpload,
+        sample_us,
+    })
 }
 
 // One instance per renderer generation. Only background threads may wait on the
@@ -151,15 +178,15 @@ mod tests {
         assert_eq!(
             select(codec, true, |shared| {
                 assert!(shared);
-                Some(RenderTexture)
+                Some((RenderTexture, 100))
             })
             .unwrap()
             .delivery,
             RenderTexture
         );
-        assert!(select(codec, true, |shared| shared.then_some(CpuUpload)).is_none());
+        assert!(select(codec, true, |shared| shared.then_some((CpuUpload, 200))).is_none());
         assert_eq!(
-            select(codec, true, |shared| (!shared).then_some(CpuUpload))
+            select(codec, true, |shared| (!shared).then_some((CpuUpload, 200)))
                 .unwrap()
                 .delivery,
             CpuUpload
@@ -169,6 +196,57 @@ mod tests {
             None
         })
         .is_none());
+    }
+
+    #[test]
+    fn ranking_is_stable_and_preserves_manual_preference_and_fallback() {
+        let avc = Route {
+            codec: VideoCodec::H264,
+            delivery: CpuUpload,
+            sample_us: 500,
+        };
+        let hevc = Route {
+            codec: VideoCodec::HEVC,
+            delivery: RenderTexture,
+            sample_us: 1500,
+        };
+        for mut routes in [[avc, hevc], [hevc, avc]] {
+            rank_routes(&mut routes, None, 60);
+            assert_eq!(routes, [hevc, avc]);
+            rank_routes(&mut routes, Some(VideoCodec::H264), 60);
+            assert_eq!(routes, [avc, hevc]);
+            rank_routes(&mut routes, Some(VideoCodec::HEVC), 60);
+            assert_eq!(routes, [hevc, avc]);
+        }
+        let mut single = [avc];
+        rank_routes(&mut single, Some(VideoCodec::HEVC), 60);
+        assert_eq!(single, [avc]);
+        rank_routes(&mut [], None, 0);
+    }
+
+    #[test]
+    fn auto_respects_frame_budget_and_breaks_ties_with_avc() {
+        let avc = Route {
+            codec: VideoCodec::H264,
+            delivery: CpuUpload,
+            sample_us: 2000,
+        };
+        let hevc = Route {
+            codec: VideoCodec::HEVC,
+            delivery: RenderTexture,
+            sample_us: 10000,
+        };
+        let mut routes = [avc, hevc];
+        rank_routes(&mut routes, None, 60);
+        assert_eq!(routes[0], hevc);
+        rank_routes(&mut routes, None, 120);
+        assert_eq!(routes[0], avc);
+        routes[0].sample_us = 12000;
+        rank_routes(&mut routes, None, 120);
+        assert_eq!(routes[0], hevc);
+        routes[0].delivery = CpuUpload;
+        rank_routes(&mut routes, None, 60);
+        assert_eq!(routes[0].codec, VideoCodec::H264);
     }
 
     #[test]
@@ -188,6 +266,7 @@ mod tests {
         let route = Route {
             codec: VideoCodec::H264,
             delivery: CpuUpload,
+            sample_us: 200,
         };
         assert_eq!(probe.cached(|| vec![route]), vec![route]);
         probe.invalidate();

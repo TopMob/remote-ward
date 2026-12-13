@@ -509,6 +509,7 @@ impl LauncherUI {
             || (config.quality_preset == "Efficiency (15 Mbps, 60 FPS, HEVC)"
                 && config.bitrate_mbps == 15
                 && config.target_fps == 60
+                && !config.auto_codec
                 && config.preferred_codec == core_protocol::VideoCodec::HEVC);
 
         if !is_preset_match {
@@ -947,6 +948,7 @@ impl LauncherUI {
                                     "Efficiency (15 Mbps, 60 FPS, HEVC)" => {
                                         config.bitrate_mbps = 15;
                                         config.target_fps = 60;
+                                        config.auto_codec = false;
                                         config.preferred_codec = core_protocol::VideoCodec::HEVC;
                                     }
                                     _ => {}
@@ -963,17 +965,20 @@ impl LauncherUI {
 
                 ui.horizontal_wrapped(|ui| {
                     ui.label(theme::dim("Кодек:"));
-                    let is_h264 = config.preferred_codec == core_protocol::VideoCodec::H264;
-                    if ui.selectable_label(is_h264, "H.264").clicked() {
-                        config.preferred_codec = core_protocol::VideoCodec::H264;
-                        Self::mark_custom_if_needed(config);
-                        config.save();
-                    }
-                    let is_hevc = config.preferred_codec == core_protocol::VideoCodec::HEVC;
-                    if ui.selectable_label(is_hevc, "HEVC / H.265").clicked() {
-                        config.preferred_codec = core_protocol::VideoCodec::HEVC;
-                        Self::mark_custom_if_needed(config);
-                        config.save();
+                    let selected = (!config.auto_codec).then_some(config.preferred_codec);
+                    for (codec, label) in [
+                        (None, "Авто"),
+                        (Some(core_protocol::VideoCodec::H264), "H.264"),
+                        (Some(core_protocol::VideoCodec::HEVC), "HEVC / H.265"),
+                    ] {
+                        if ui.selectable_label(selected == codec, label).clicked() && selected != codec {
+                            config.auto_codec = codec.is_none();
+                            if let Some(codec) = codec {
+                                config.preferred_codec = codec;
+                            }
+                            Self::mark_custom_if_needed(config);
+                            config.save();
+                        }
                     }
                 });
 

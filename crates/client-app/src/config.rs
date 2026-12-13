@@ -92,6 +92,9 @@ pub struct AppConfig {
     pub stream_size: core_protocol::StreamSize,
     pub target_fps: u32,
     pub bitrate_mbps: u32,
+    // Existing profiles keep the user's explicit codec selection.
+    #[serde(default)]
+    pub auto_codec: bool,
     pub preferred_codec: VideoCodec,
     pub is_host_mode: bool,
     #[serde(default = "default_cas")]
@@ -115,6 +118,7 @@ impl Default for AppConfig {
             stream_size: core_protocol::StreamSize::Native,
             target_fps: 60,
             bitrate_mbps: 45,
+            auto_codec: true,
             preferred_codec: VideoCodec::H264,
             is_host_mode: false,
             cas_sharpening: default_cas(),
@@ -412,6 +416,10 @@ mod tests {
         fs::write(&cfg_path, raw_json).unwrap();
 
         let mut loaded = AppConfig::load_from_path(&cfg_path);
+        assert!(AppConfig::default().auto_codec);
+        assert!(!loaded.auto_codec);
+        assert_eq!(loaded.preferred_codec, VideoCodec::H264);
+        loaded.auto_codec = true;
         assert_eq!(loaded.stream_size, core_protocol::StreamSize::Native);
         loaded.stream_size = core_protocol::StreamSize::P540;
         assert_eq!(loaded.bitrate_mbps, 100);
@@ -423,6 +431,7 @@ mod tests {
         assert!(!tmp_path.exists());
 
         let reloaded = AppConfig::load_from_path(&cfg_path);
+        assert!(reloaded.auto_codec);
         assert_eq!(reloaded.stream_size, core_protocol::StreamSize::P540);
         assert_eq!(reloaded.bitrate_mbps, 100);
         assert_eq!(reloaded.target_fps, 144);

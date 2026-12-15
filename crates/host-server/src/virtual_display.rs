@@ -82,7 +82,7 @@ const SUDOVDA_MIN_HEIGHT: u32 = 480;
 const SUDOVDA_MAX_HEIGHT: u32 = 4320;
 const SUDOVDA_MIN_HZ: u32 = 30;
 const SUDOVDA_MAX_HZ: u32 = 500;
-const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(900);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(500);
 const TOPOLOGY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 

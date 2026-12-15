@@ -1011,33 +1011,58 @@ impl RemoteWardHost {
             })
         };
 
-        // Фоновый Watchdog активности клиента (Heartbeat / Stuck Keys protection)
+        // Фоновый Watchdog активности клиента (Stuck Keys @ 2s, Session Expire @ 12s)
         let watchdog_task = {
             let state_wd = Arc::clone(&self.state);
             let injector_wd = Arc::clone(&self.input_injector);
+            let socket_wd = Arc::clone(&control_socket);
             tokio::spawn(async move {
+                const STUCK_KEYS_TIMEOUT: Duration = Duration::from_millis(2000);
+                const SESSION_EXPIRE_TIMEOUT: Duration = Duration::from_millis(12_000);
                 let mut interval = tokio::time::interval(Duration::from_millis(250));
+                let mut keys_released_for_idle = false;
                 while state_wd.is_running.load(Ordering::Relaxed) {
                     interval.tick().await;
-                    let has_client = {
-                        let ctrl = state_wd.client_control_endpoint.read();
-                        let video = state_wd.client_endpoint.read();
-                        ctrl.is_some() || video.is_some()
-                    };
+                    let ctrl_addr = *state_wd.client_control_endpoint.read();
+                    let has_client = ctrl_addr.is_some() || state_wd.client_endpoint.read().is_some();
                     if has_client {
-                        let last_active = *state_wd.last_client_activity.lock();
-                        let timeout = Duration::from_millis(2000);
-                        if last_active.elapsed() > timeout {
+                        let idle = state_wd.last_client_activity.lock().elapsed();
+                        if idle > STUCK_KEYS_TIMEOUT {
+                            if !keys_released_for_idle {
+                                injector_wd.release_all();
+                                keys_released_for_idle = true;
+                            }
+                        } else {
+                            keys_released_for_idle = false;
+                        }
+                        if idle > SESSION_EXPIRE_TIMEOUT {
                             let timed_out_sid = state_wd.session_id.load(Ordering::Acquire);
-                            if try_expire_session_atomic(&state_wd, timed_out_sid, timeout) {
+                            if try_expire_session_atomic(
+                                &state_wd,
+                                timed_out_sid,
+                                SESSION_EXPIRE_TIMEOUT,
+                            ) {
                                 tracing::warn!(
-                                    "Таймаут сессии клиента (>2000 мс без активности, sid={}). Сброс состояния клавиш.",
+                                    "Таймаут сессии клиента (>{} мс без активности, sid={}). Сброс состояния клавиш и сессии.",
+                                    SESSION_EXPIRE_TIMEOUT.as_millis(),
                                     timed_out_sid
                                 );
                                 injector_wd.release_all();
+                                if let Some(addr) = ctrl_addr {
+                                    let disc = ControlMessage::Disconnect {
+                                        session_id: timed_out_sid,
+                                        reason: "session_timeout".into(),
+                                    };
+                                    if let Ok(pkt) = disc.to_packet() {
+                                        let _ = socket_wd.send_to(&pkt, addr).await;
+                                    }
+                                }
                                 state_wd.privacy_notify.notify_one();
+                                keys_released_for_idle = false;
                             }
                         }
+                    } else {
+                        keys_released_for_idle = false;
                     }
                 }
             })
@@ -1323,6 +1348,7 @@ impl RemoteWardHost {
         let mut capture_dead = false;
         let mut next_capture_retry = Instant::now();
         let mut last_capture_started_at = Instant::now();
+        let mut last_wake_pulse = Instant::now() - Duration::from_secs(30);
         let supervisor_state = Arc::clone(&self.state);
         let supervisor_injector = Arc::clone(&self.input_injector);
         let control_socket_ack = Arc::clone(&control_socket);
@@ -1342,6 +1368,18 @@ impl RemoteWardHost {
             }
 
             let active_sid_now = supervisor_state.session_id.load(Ordering::Acquire);
+            if active_sid_now != 0 && last_wake_pulse.elapsed() >= Duration::from_secs(25) {
+                // Сбрасываем таймеры сна и отключения экрана Windows на период активного стрима
+                // (без ES_CONTINUOUS, чтобы не зависеть от миграции tokio-задачи между потоками).
+                // SAFETY: Win32 SetThreadExecutionState with system/display required flags is thread-safe.
+                unsafe {
+                    windows::Win32::System::Power::SetThreadExecutionState(
+                        windows::Win32::System::Power::ES_SYSTEM_REQUIRED
+                            | windows::Win32::System::Power::ES_DISPLAY_REQUIRED,
+                    );
+                }
+                last_wake_pulse = Instant::now();
+            }
             if active_sid_now == 0 {
                 if let Some(mut slot) = video.try_lock() {
                     if supervisor_state.session_id.load(Ordering::Acquire) == 0 {

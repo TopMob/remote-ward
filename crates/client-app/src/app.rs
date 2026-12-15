@@ -136,6 +136,7 @@ pub struct StreamingSession {
     pub current_monitor_shared: Arc<AtomicU32>,
     pub display_mode_1to1: (u32, u32, u32),
     pub privacy_display_state: Arc<parking_lot::Mutex<(PrivacyDisplayState, Option<Instant>)>>,
+    pub disconnect_reason: Arc<parking_lot::Mutex<Option<String>>>,
 }
 
 impl StreamingSession {
@@ -1165,6 +1166,23 @@ impl ApplicationHandler for RemoteWardClientApp {
             None => return,
         };
 
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| !s.is_running.load(Ordering::Acquire))
+        {
+            let reason = self
+                .session
+                .as_ref()
+                .and_then(|s| s.disconnect_reason.lock().take());
+            self.disconnect_to_launcher();
+            if let Some(reason) = reason {
+                self.launcher_ui.error_message =
+                    Some(format!("Сеанс завершён сервером: {reason}"));
+            }
+            return;
+        }
+
         if self.session.is_some() {
             // #28: Повторная инициализация рендерера с кулдауном 500 мс, если устройство было потеряно
             if self.renderer.is_none() {
@@ -1966,6 +1984,8 @@ async fn spawn_streaming_pipeline(
         None::<Instant>,
     )));
     let privacy_display_ctrl = Arc::clone(&privacy_display_state);
+    let disconnect_reason = Arc::new(parking_lot::Mutex::new(None::<String>));
+    let disconnect_reason_ctrl = Arc::clone(&disconnect_reason);
 
     // 6. Фоновый прием Pong, SwitchMonitorAck (с проверкой src и session_id)
     let is_running_ctrl_rx = Arc::clone(&is_running);
@@ -2063,6 +2083,13 @@ async fn spawn_streaming_pipeline(
                                 };
                                 current_rtt_rx.store(rtt, Ordering::Relaxed);
                             }
+                            ControlMessage::Disconnect { reason, .. } => {
+                                tracing::warn!("Сервер завершил сеанс: {}", reason);
+                                *disconnect_reason_ctrl.lock() = Some(reason);
+                                is_running_ctrl_rx.store(false, Ordering::SeqCst);
+                                cancel_ctrl_rx.notify_waiters();
+                                break;
+                            }
                             _ => {}
                         }
                     }
@@ -2077,7 +2104,7 @@ async fn spawn_streaming_pipeline(
         }
     });
 
-    // 7. Фоновый Ping каждые 1.5 секунды с мгновенной отменой через Notify
+    // 7. Фоновый Ping каждую 1 секунду с мгновенной отменой через Notify
     let is_running_ping = Arc::clone(&is_running);
     let cancel_ping = Arc::clone(&cancel_notify);
     let ctrl_socket_ping = Arc::clone(&control_socket);
@@ -2086,7 +2113,7 @@ async fn spawn_streaming_pipeline(
         while is_running_ping.load(Ordering::Acquire) {
             tokio::select! {
                 _ = cancel_ping.notified() => break,
-                _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(1000)) => {}
             }
             if !is_running_ping.load(Ordering::Acquire) {
                 break;
@@ -2415,6 +2442,7 @@ async fn spawn_streaming_pipeline(
         current_monitor_shared,
         display_mode_1to1: (display.0, display.1, refresh_1to1),
         privacy_display_state,
+        disconnect_reason,
     })
 }
 

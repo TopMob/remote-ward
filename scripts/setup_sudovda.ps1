@@ -101,20 +101,23 @@ if (-not [string]::IsNullOrWhiteSpace($DriverDir)) {
         throw "Для автоустановки SudoVDA запустите PowerShell от имени администратора."
     }
 
+    Write-Host "Скачивание релиза Apollo (SudoVDA)..." -ForegroundColor Cyan
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/ClassicOldSong/Apollo/releases/latest"
+    $asset = $release.assets | Where-Object { $_.name -like "Apollo-*.exe" } | Select-Object -First 1
+    if (-not $asset) {
+        throw "Не найден установщик Apollo-*.exe в последнем релизе."
+    }
+
+    $tmpExe = Join-Path $env:TEMP $asset.name
+    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpExe
+
     $sevenZip = Find-SevenZip
     if ($sevenZip) {
-        Write-Host "Скачивание релиза Apollo и извлечение только драйвера SudoVDA..." -ForegroundColor Cyan
-        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/ClassicOldSong/Apollo/releases/latest"
-        $asset = $release.assets | Where-Object { $_.name -like "Apollo-*.exe" } | Select-Object -First 1
-        if (-not $asset) {
-            throw "Не найден установщик Apollo-*.exe в последнем релизе."
-        }
-        $tmpExe = Join-Path $env:TEMP $asset.name
+        Write-Host "Извлечение только драйвера SudoVDA через 7-Zip..." -ForegroundColor Cyan
         $tmpExtract = Join-Path $env:TEMP "sudovda-extract"
         if (Test-Path -LiteralPath $tmpExtract) {
             Remove-Item -LiteralPath $tmpExtract -Recurse -Force
         }
-        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpExe
         & $sevenZip x $tmpExe "drivers\sudovda\*" "-o$tmpExtract" -y | Out-Null
         $extractedDir = Join-Path $tmpExtract "drivers\sudovda"
         if (-not (Test-Path -LiteralPath $extractedDir)) {
@@ -122,12 +125,12 @@ if (-not [string]::IsNullOrWhiteSpace($DriverDir)) {
         }
         Install-FromDriverDir -Dir $extractedDir
     } else {
-        Write-Host "Установка ClassicOldSong.Apollo (включает драйвер SudoVDA) через winget..." -ForegroundColor Cyan
-        & winget install -e --id ClassicOldSong.Apollo --accept-package-agreements --accept-source-agreements
-        if ($LASTEXITCODE -ne 0) {
-            throw "winget завершился с кодом $LASTEXITCODE"
+        Write-Host "Тихая установка Apollo (включает драйвер SudoVDA)..." -ForegroundColor Cyan
+        $proc = Start-Process -FilePath $tmpExe -ArgumentList "/S" -Wait -PassThru
+        if ($proc.ExitCode -ne 0) {
+            throw "Установщик $($asset.name) завершился с кодом $($proc.ExitCode)"
         }
-        # Останавливаем фоновый сервис Apollo, чтобы он не конфликтовал с Remote-Ward
+        # Останавливаем фоновый сервис и процесс Apollo, чтобы не конфликтовали с Remote-Ward
         $svc = Get-Service -Name "ApolloService" -ErrorAction SilentlyContinue
         if ($svc) {
             if ($svc.Status -eq "Running") {
@@ -136,6 +139,7 @@ if (-not [string]::IsNullOrWhiteSpace($DriverDir)) {
             Set-Service -Name "ApolloService" -StartupType Disabled -ErrorAction SilentlyContinue
             Write-Host "Сервис ApolloService остановлен и переведён в Disabled (оставлен только драйвер SudoVDA)." -ForegroundColor Gray
         }
+        Get-Process -Name "sunshine" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     }
 } else {
     Write-Host ""

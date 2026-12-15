@@ -29,7 +29,17 @@ pub enum LauncherAction {
     Connect(String),
     Disconnect,
     SwitchMonitor,
+    TogglePrivacyDisplay,
     ToggleHostServer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PrivacyDisplayState {
+    #[default]
+    Off,
+    Switching,
+    On,
+    Error(String),
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +80,7 @@ pub struct LauncherUI {
     pub(crate) decoder_probe: Arc<DecoderProbe>,
     pub log_filter: String,
     pub tearing_supported: bool,
+    pub privacy_display_state: PrivacyDisplayState,
 }
 
 impl LauncherUI {
@@ -103,6 +114,7 @@ impl LauncherUI {
             decoder_probe: Arc::default(),
             log_filter: String::new(),
             tearing_supported: true,
+            privacy_display_state: PrivacyDisplayState::Off,
         }
     }
 
@@ -1283,11 +1295,56 @@ impl LauncherUI {
 
                             ui.add_space(12.0);
 
+                            let is_switching = matches!(
+                                self.privacy_display_state,
+                                PrivacyDisplayState::Switching
+                            );
+                            let is_privacy_on =
+                                matches!(self.privacy_display_state, PrivacyDisplayState::On);
+
                             if ui
-                                .button(RichText::new("Следующий монитор").size(11.0))
+                                .add_enabled(
+                                    !is_privacy_on && !is_switching,
+                                    egui::Button::new(
+                                        RichText::new("Следующий монитор").size(11.0),
+                                    ),
+                                )
                                 .clicked()
                             {
                                 action = LauncherAction::SwitchMonitor;
+                            }
+
+                            let (priv_label, priv_fill, priv_tooltip) = match self.privacy_display_state
+                            {
+                                PrivacyDisplayState::On => (
+                                    "Включить мониторы",
+                                    theme::ACCENT,
+                                    "Вернуть физические мониторы сервера и удалить виртуальный экран",
+                                ),
+                                PrivacyDisplayState::Switching => (
+                                    "Переключение...",
+                                    theme::SURFACE_HI,
+                                    "Переключение дисплеев на сервере...",
+                                ),
+                                PrivacyDisplayState::Off | PrivacyDisplayState::Error(_) => (
+                                    "Выключить мониторы",
+                                    theme::SURFACE_HI,
+                                    "Создать виртуальный монитор 1:1 под это устройство и погасить физические экраны сервера",
+                                ),
+                            };
+                            let priv_btn = ui
+                                .add_enabled(
+                                    !is_switching,
+                                    egui::Button::new(
+                                        RichText::new(priv_label)
+                                            .size(11.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(priv_fill),
+                                )
+                                .on_hover_text(priv_tooltip);
+                            if priv_btn.clicked() {
+                                action = LauncherAction::TogglePrivacyDisplay;
                             }
 
                             if ui
@@ -1310,8 +1367,18 @@ impl LauncherUI {
                             }
                         });
                         ui.separator();
-                        ui.checkbox(&mut self.relative_mouse, "Игровая мышь (Raw Input)")
-                            .on_hover_text("Для рабочего стола отключите режим. Изменение вступит в силу после закрытия HUD.");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.relative_mouse, "Игровая мышь (Raw Input)")
+                                .on_hover_text("Для рабочего стола отключите режим. Изменение вступит в силу после закрытия HUD.");
+                            if let PrivacyDisplayState::Error(ref err) = self.privacy_display_state {
+                                ui.add_space(12.0);
+                                ui.label(
+                                    RichText::new(err)
+                                        .size(11.0)
+                                        .color(theme::DANGER),
+                                );
+                            }
+                        });
                     });
             });
 

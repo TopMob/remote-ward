@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::AppConfig;
 use crate::decoder::{rank_routes, DecodedFrameOutput, DecoderProbe, MftVideoDecoder};
-use crate::launcher::{LauncherAction, LauncherUI};
+use crate::launcher::{LauncherAction, LauncherUI, PrivacyDisplayState};
 use core_protocol::{
     ButtonState, ClientHello, ControlMessage, InputEvent, InputPacket, MouseButton, VideoCodec,
 };
@@ -134,6 +134,8 @@ pub struct StreamingSession {
     pub cancel_notify: Arc<Notify>,
     pub current_rtt_us: Arc<AtomicU32>,
     pub current_monitor_shared: Arc<AtomicU32>,
+    pub display_mode_1to1: (u32, u32, u32),
+    pub privacy_display_state: Arc<parking_lot::Mutex<(PrivacyDisplayState, Option<Instant>)>>,
 }
 
 impl StreamingSession {
@@ -157,6 +159,41 @@ impl StreamingSession {
         let _ = self.control_tx.send(ControlMessage::SwitchMonitor {
             session_id: self.session_id,
             monitor_index: next_idx,
+        });
+    }
+
+    fn current_privacy_state(&self) -> PrivacyDisplayState {
+        let mut guard = self.privacy_display_state.lock();
+        if matches!(guard.0, PrivacyDisplayState::Switching) {
+            if let Some(since) = guard.1 {
+                if since.elapsed() >= Duration::from_secs(8) {
+                    guard.0 = PrivacyDisplayState::Error(
+                        "Таймаут ответа сервера при переключении мониторов".into(),
+                    );
+                    guard.1 = None;
+                }
+            }
+        }
+        guard.0.clone()
+    }
+
+    fn toggle_privacy_display(&self) {
+        let mut guard = self.privacy_display_state.lock();
+        if matches!(guard.0, PrivacyDisplayState::Switching) {
+            return;
+        }
+        let enable = !matches!(guard.0, PrivacyDisplayState::On);
+        guard.0 = PrivacyDisplayState::Switching;
+        guard.1 = Some(Instant::now());
+        drop(guard);
+
+        let (width, height, refresh_rate) = self.display_mode_1to1;
+        let _ = self.control_tx.send(ControlMessage::SetPrivacyDisplay {
+            session_id: self.session_id,
+            enabled: enable,
+            width,
+            height,
+            refresh_rate,
         });
     }
 }
@@ -610,6 +647,10 @@ impl RemoteWardClientApp {
     }
 
     fn build_hud_draw_data(&mut self) -> (LauncherAction, Option<EguiDrawData>) {
+        self.launcher_ui.privacy_display_state = self
+            .session
+            .as_ref()
+            .map_or(PrivacyDisplayState::Off, |s| s.current_privacy_state());
         let mut hud_action = LauncherAction::None;
         let mut overlay_draw_data = None;
         let rtt = self.session.as_ref().map_or(0.0, |s| {
@@ -677,6 +718,7 @@ impl RemoteWardClientApp {
         self.session_rx = None;
         self.launcher_ui.connecting_addr = None;
         self.launcher_ui.show_overlay = false;
+        self.launcher_ui.privacy_display_state = PrivacyDisplayState::Off;
 
         self.set_fullscreen_mode(false);
 
@@ -1152,6 +1194,12 @@ impl ApplicationHandler for RemoteWardClientApp {
                     LauncherAction::SwitchMonitor => {
                         if let Some(session) = &app.session {
                             session.switch_monitor();
+                        }
+                        false
+                    }
+                    LauncherAction::TogglePrivacyDisplay => {
+                        if let Some(session) = &app.session {
+                            session.toggle_privacy_display();
                         }
                         false
                     }
@@ -1913,6 +1961,11 @@ async fn spawn_streaming_pipeline(
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
     let current_monitor_shared = Arc::new(AtomicU32::new(0));
     let current_monitor_shared_ctrl = Arc::clone(&current_monitor_shared);
+    let privacy_display_state = Arc::new(parking_lot::Mutex::new((
+        PrivacyDisplayState::Off,
+        None::<Instant>,
+    )));
+    let privacy_display_ctrl = Arc::clone(&privacy_display_state);
 
     // 6. Фоновый прием Pong, SwitchMonitorAck (с проверкой src и session_id)
     let is_running_ctrl_rx = Arc::clone(&is_running);
@@ -1967,6 +2020,35 @@ async fn spawn_streaming_pipeline(
                                     && size_limit.fit((width, height)) == (width, height)
                                 {
                                     let _ = monitor_resize_tx.send((width, height));
+                                }
+                            }
+                            ControlMessage::PrivacyDisplayAck {
+                                enabled,
+                                width,
+                                height,
+                                error,
+                                ..
+                            } => {
+                                {
+                                    let mut guard = privacy_display_ctrl.lock();
+                                    guard.1 = None;
+                                    guard.0 = if let Some(err) = error.clone() {
+                                        PrivacyDisplayState::Error(err)
+                                    } else if enabled {
+                                        PrivacyDisplayState::On
+                                    } else {
+                                        PrivacyDisplayState::Off
+                                    };
+                                }
+                                if error.is_none() {
+                                    if enabled {
+                                        current_monitor_shared_ctrl.store(0, Ordering::Relaxed);
+                                    }
+                                    if core_protocol::valid_stream_size(width, height)
+                                        && size_limit.fit((width, height)) == (width, height)
+                                    {
+                                        let _ = monitor_resize_tx.send((width, height));
+                                    }
                                 }
                             }
                             ControlMessage::Pong {
@@ -2312,6 +2394,12 @@ async fn spawn_streaming_pipeline(
         return Err(format!("Не удалось запустить видеоприемник: {error}"));
     }
 
+    let refresh_1to1 = if display.2 > 0 {
+        display.2
+    } else {
+        target_fps.max(60)
+    };
+
     Ok(StreamingSession {
         session_id,
         input_tx,
@@ -2325,6 +2413,8 @@ async fn spawn_streaming_pipeline(
         current_rtt_us,
         metrics,
         current_monitor_shared,
+        display_mode_1to1: (display.0, display.1, refresh_1to1),
+        privacy_display_state,
     })
 }
 

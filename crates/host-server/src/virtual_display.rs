@@ -1,0 +1,1101 @@
+//! Управление приватным виртуальным дисплеем (SudoVDA + Win32 DisplayConfig).
+//!
+//! Позволяет по команде клиента создать виртуальный монитор с точным разрешением
+//! и герцовкой клиентского устройства, перевести рабочий стол только на этот
+//! виртуальный дисплей (физические мониторы гаснут и уходят в сон) и гарантированно
+//! восстановить исходную топологию при выключении, отключении клиента или краше.
+
+use std::ffi::c_void;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use windows::core::{GUID, PCWSTR};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
+    SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO,
+    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+};
+use windows::Win32::Devices::Display::{
+    GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_0, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+    DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_PIXELFORMAT_32BPP, DISPLAYCONFIG_RATIONAL,
+    DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE, DISPLAYCONFIG_SOURCE_MODE,
+    DISPLAYCONFIG_TARGET_MODE, DISPLAYCONFIG_VIDEO_SIGNAL_INFO, QDC_ALL_PATHS,
+    QDC_ONLY_ACTIVE_PATHS, QUERY_DISPLAY_CONFIG_FLAGS, SDC_ALLOW_CHANGES, SDC_APPLY,
+    SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_INTERNAL,
+    SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+};
+
+const DISPLAYCONFIG_PATH_ACTIVE: u32 = 0x0000_0001;
+const DISPLAYCONFIG_PATH_MODE_IDX_INVALID: u32 = u32::MAX;
+use windows::Win32::Foundation::{
+    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LUID, POINTL,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::IO::DeviceIoControl;
+
+const FILE_DEVICE_UNKNOWN: u32 = 0x0000_0022;
+const METHOD_BUFFERED: u32 = 0;
+const FILE_ANY_ACCESS: u32 = 0;
+
+const fn ctl_code(device_type: u32, function: u32, method: u32, access: u32) -> u32 {
+    (device_type << 16) | (access << 14) | (function << 2) | method
+}
+
+const IOCTL_ADD_VIRTUAL_DISPLAY: u32 =
+    ctl_code(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS);
+const IOCTL_REMOVE_VIRTUAL_DISPLAY: u32 =
+    ctl_code(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS);
+const IOCTL_SET_RENDER_ADAPTER: u32 =
+    ctl_code(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS);
+const IOCTL_DRIVER_PING: u32 =
+    ctl_code(FILE_DEVICE_UNKNOWN, 0x888, METHOD_BUFFERED, FILE_ANY_ACCESS);
+const IOCTL_GET_PROTOCOL_VERSION: u32 =
+    ctl_code(FILE_DEVICE_UNKNOWN, 0x8FF, METHOD_BUFFERED, FILE_ANY_ACCESS);
+
+// {e5bcc234-1e0c-418a-a0d4-ef8b7501414d} из sudovda-ioctl.h
+const SUVDA_INTERFACE_GUID: GUID = GUID::from_values(
+    0xe5bcc234,
+    0x1e0c,
+    0x418a,
+    [0xa0, 0xd4, 0xef, 0x8b, 0x75, 0x01, 0x41, 0x4d],
+);
+
+// Фиксированный GUID виртуального монитора Remote-Ward для сохранения настроек в Windows
+const REMOTE_WARD_MONITOR_GUID: GUID = GUID::from_values(
+    0x7e4a9c12,
+    0x3b18,
+    0x4d62,
+    [0x9f, 0x0a, 0x52, 0xe1, 0xb8, 0xc3, 0xd4, 0x01],
+);
+
+const SUDOVDA_MIN_WIDTH: u32 = 640;
+const SUDOVDA_MAX_WIDTH: u32 = 7680;
+const SUDOVDA_MIN_HEIGHT: u32 = 480;
+const SUDOVDA_MAX_HEIGHT: u32 = 4320;
+const SUDOVDA_MIN_HZ: u32 = 30;
+const SUDOVDA_MAX_HZ: u32 = 500;
+const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(900);
+const TOPOLOGY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct SuvdaProtocolVersion {
+    major: u8,
+    minor: u8,
+    incremental: u8,
+    test_build: u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct VirtualDisplayGetProtocolVersionOut {
+    version: SuvdaProtocolVersion,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct VirtualDisplayAddParams {
+    width: u32,
+    height: u32,
+    refresh_rate: u32,
+    monitor_guid: GUID,
+    device_name: [u8; 14],
+    serial_number: [u8; 14],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct VirtualDisplayAddOut {
+    adapter_luid: LUID,
+    target_id: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct VirtualDisplayRemoveParams {
+    monitor_guid: GUID,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct VirtualDisplaySetRenderAdapterParams {
+    adapter_luid: LUID,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualDisplaySpec {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_rate: u32,
+}
+
+impl VirtualDisplaySpec {
+    /// Нормализует разрешение и частоту обновления в поддерживаемые SudoVDA пределы (чётные размеры).
+    pub fn sanitized(width: u32, height: u32, refresh_rate: u32) -> Self {
+        let w = (width.clamp(SUDOVDA_MIN_WIDTH, SUDOVDA_MAX_WIDTH)) & !1;
+        let h = (height.clamp(SUDOVDA_MIN_HEIGHT, SUDOVDA_MAX_HEIGHT)) & !1;
+        let hz = if refresh_rate == 0 {
+            60
+        } else {
+            refresh_rate.clamp(SUDOVDA_MIN_HZ, SUDOVDA_MAX_HZ)
+        };
+        Self {
+            width: w,
+            height: h,
+            refresh_rate: hz,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualOutputId {
+    pub adapter_luid: LUID,
+    pub target_id: u32,
+}
+
+#[derive(Clone)]
+pub struct DisplayTopologySnapshot {
+    pub paths: Vec<DISPLAYCONFIG_PATH_INFO>,
+    pub modes: Vec<DISPLAYCONFIG_MODE_INFO>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivacyDisplayMode {
+    Physical,
+    VirtualActive,
+}
+
+pub trait PrivacyDisplayDriver: Send {
+    fn create_virtual_display(&mut self, spec: VirtualDisplaySpec) -> Result<VirtualOutputId, String>;
+    fn remove_virtual_display(&mut self);
+    fn query_active_topology(&self) -> Result<DisplayTopologySnapshot, String>;
+    fn query_all_paths(&self) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, String>;
+    fn apply_virtual_only(
+        &self,
+        target: VirtualOutputId,
+        spec: VirtualDisplaySpec,
+        all_paths: &[DISPLAYCONFIG_PATH_INFO],
+    ) -> Result<(), String>;
+    fn restore_topology(&self, snapshot: &DisplayTopologySnapshot) -> Result<(), String>;
+}
+
+struct OwnedHandle(HANDLE);
+
+// SAFETY: Win32 device HANDLEs are kernel object references safe to send across threads;
+// synchronized access is ensured by the keepalive thread lifecycle or Mutex.
+unsafe impl Send for OwnedHandle {}
+// SAFETY: Win32 synchronous DeviceIoControl on a non-overlapped handle is serialized by the kernel.
+unsafe impl Sync for OwnedHandle {}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0 .0.is_null() {
+            // SAFETY: `self.0` is an owned valid handle opened by CreateFileW.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct DevInfoGuard(HDEVINFO);
+
+impl Drop for DevInfoGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` was returned by SetupDiGetClassDevsW.
+            unsafe {
+                let _ = SetupDiDestroyDeviceInfoList(self.0);
+            }
+        }
+    }
+}
+
+struct ActiveSudoVdaSession {
+    handle: Arc<OwnedHandle>,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    keepalive_thread: Option<JoinHandle<()>>,
+}
+
+impl ActiveSudoVdaSession {
+    fn stop_and_remove(mut self) {
+        {
+            let (lock, cvar) = &*self.stop_signal;
+            if let Ok(mut stop) = lock.lock() {
+                *stop = true;
+                cvar.notify_all();
+            }
+        }
+        if let Some(handle) = self.keepalive_thread.take() {
+            let _ = handle.join();
+        }
+        let params = VirtualDisplayRemoveParams {
+            monitor_guid: REMOTE_WARD_MONITOR_GUID,
+        };
+        if let Err(err) = ioctl_in_only(
+            self.handle.0,
+            IOCTL_REMOVE_VIRTUAL_DISPLAY,
+            &params,
+        ) {
+            tracing::warn!("Не удалось удалить виртуальный дисплей SudoVDA: {}", err);
+        }
+    }
+}
+
+pub struct SudoVdaDriver {
+    active_session: Option<ActiveSudoVdaSession>,
+}
+
+impl SudoVdaDriver {
+    pub fn new() -> Self {
+        Self {
+            active_session: None,
+        }
+    }
+
+    fn open_device() -> Result<OwnedHandle, String> {
+        // SAFETY: `SUVDA_INTERFACE_GUID` is a valid constant GUID.
+        let dev_info = unsafe {
+            SetupDiGetClassDevsW(
+                Some(&SUVDA_INTERFACE_GUID),
+                None,
+                None,
+                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+            )
+        }
+        .map_err(|e| format!("SudoVDA драйвер не найден (SetupDiGetClassDevsW: {e})"))?;
+        let _guard = DevInfoGuard(dev_info);
+
+        let mut interface_data = SP_DEVICE_INTERFACE_DATA {
+            cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+            ..Default::default()
+        };
+
+        let mut index = 0u32;
+        loop {
+            // SAFETY: `dev_info` is valid and `interface_data.cbSize` is initialized.
+            let enum_res = unsafe {
+                SetupDiEnumDeviceInterfaces(
+                    dev_info,
+                    None,
+                    &SUVDA_INTERFACE_GUID,
+                    index,
+                    &mut interface_data,
+                )
+            };
+            if enum_res.is_err() {
+                break;
+            }
+            index += 1;
+
+            let mut required_bytes = 0u32;
+            // SAFETY: First call queries required buffer size into `required_bytes`.
+            let _ = unsafe {
+                SetupDiGetDeviceInterfaceDetailW(
+                    dev_info,
+                    &interface_data,
+                    None,
+                    0,
+                    Some(&mut required_bytes),
+                    None,
+                )
+            };
+            if required_bytes < std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32 {
+                continue;
+            }
+
+            let word_len = (required_bytes as usize).div_ceil(4);
+            let mut detail_words = vec![0u32; word_len];
+            let detail_ptr = detail_words.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+            // SAFETY: `detail_words` is 4-byte aligned and at least `required_bytes` long.
+            unsafe {
+                (*detail_ptr).cbSize =
+                    std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+            }
+
+            // SAFETY: Buffer fits `required_bytes` and `cbSize` matches SP_DEVICE_INTERFACE_DETAIL_DATA_W.
+            let ok = unsafe {
+                SetupDiGetDeviceInterfaceDetailW(
+                    dev_info,
+                    &interface_data,
+                    Some(detail_ptr),
+                    required_bytes,
+                    None,
+                    None,
+                )
+            };
+            if ok.is_err() {
+                continue;
+            }
+
+            // SAFETY: `DevicePath` starts right after `cbSize` (4 bytes) and is null-terminated UTF-16.
+            let path_ptr = unsafe { (*detail_ptr).DevicePath.as_ptr() };
+            // SAFETY: `CreateFileW` opens the Win32 device interface synchronously (no FILE_FLAG_OVERLAPPED).
+            let handle = unsafe {
+                CreateFileW(
+                    PCWSTR(path_ptr),
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+            };
+            if let Ok(h) = handle {
+                if !h.is_invalid() && h != INVALID_HANDLE_VALUE {
+                    return Ok(OwnedHandle(h));
+                }
+            }
+        }
+
+        Err(
+            "Драйвер виртуального монитора SudoVDA не установлен или не активен. \
+             Установите SudoVDA (см. scripts/setup_sudovda.ps1) на сервере."
+                .to_string(),
+        )
+    }
+
+    fn verify_protocol(handle: HANDLE) -> Result<(), String> {
+        let mut out = VirtualDisplayGetProtocolVersionOut {
+            version: SuvdaProtocolVersion {
+                major: 0,
+                minor: 0,
+                incremental: 0,
+                test_build: 0,
+            },
+        };
+        ioctl_out_only(handle, IOCTL_GET_PROTOCOL_VERSION, &mut out)?;
+        if out.version.major != 0 || out.version.minor < 2 {
+            return Err(format!(
+                "Несовместимая версия протокола SudoVDA: {}.{}.{} (ожидается 0.2.x)",
+                out.version.major, out.version.minor, out.version.incremental
+            ));
+        }
+        Ok(())
+    }
+
+    fn select_best_gpu_luid() -> Option<LUID> {
+        // SAFETY: CreateDXGIFactory1 initializes a standard DXGI factory.
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1().ok()? };
+        let mut best: Option<(u64, LUID)> = None;
+        let mut idx = 0u32;
+        while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
+            idx += 1;
+            if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                    continue;
+                }
+                let vram = desc.DedicatedVideoMemory as u64;
+                if best.is_none_or(|(best_vram, _)| vram > best_vram) {
+                    best = Some((vram, desc.AdapterLuid));
+                }
+            }
+        }
+        best.map(|(_, luid)| luid)
+    }
+}
+
+impl Default for SudoVdaDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PrivacyDisplayDriver for SudoVdaDriver {
+    fn create_virtual_display(&mut self, spec: VirtualDisplaySpec) -> Result<VirtualOutputId, String> {
+        if let Some(prev) = self.active_session.take() {
+            prev.stop_and_remove();
+        }
+
+        let handle = Arc::new(Self::open_device()?);
+        Self::verify_protocol(handle.0)?;
+
+        if let Some(gpu_luid) = Self::select_best_gpu_luid() {
+            let adapter_params = VirtualDisplaySetRenderAdapterParams {
+                adapter_luid: gpu_luid,
+            };
+            if let Err(err) = ioctl_in_only(handle.0, IOCTL_SET_RENDER_ADAPTER, &adapter_params) {
+                tracing::debug!("SudoVDA SetRenderAdapter пропущен: {}", err);
+            }
+        }
+
+        let mut params = VirtualDisplayAddParams {
+            width: spec.width,
+            height: spec.height,
+            refresh_rate: spec.refresh_rate,
+            monitor_guid: REMOTE_WARD_MONITOR_GUID,
+            device_name: [0u8; 14],
+            serial_number: [0u8; 14],
+        };
+        copy_ascii_field(&mut params.device_name, b"RemoteWardVDD");
+        copy_ascii_field(&mut params.serial_number, b"RWVDD00000001");
+
+        let mut out = VirtualDisplayAddOut {
+            adapter_luid: LUID::default(),
+            target_id: 0,
+        };
+        ioctl_in_out(handle.0, IOCTL_ADD_VIRTUAL_DISPLAY, &params, &mut out)?;
+
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let ping_handle = Arc::clone(&handle);
+        let ping_signal = Arc::clone(&stop_signal);
+        let keepalive_thread = std::thread::Builder::new()
+            .name("sudovda-keepalive".into())
+            .spawn(move || {
+                let (lock, cvar) = &*ping_signal;
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                while !*guard {
+                    if let Err(err) = ioctl_empty(ping_handle.0, IOCTL_DRIVER_PING) {
+                        tracing::warn!("SudoVDA keepalive ping failed: {}", err);
+                        break;
+                    }
+                    let (new_guard, _) = match cvar.wait_timeout(guard, KEEPALIVE_INTERVAL) {
+                        Ok(res) => res,
+                        Err(_) => break,
+                    };
+                    guard = new_guard;
+                }
+            })
+            .map_err(|e| format!("Не удалось запустить поток keepalive SudoVDA: {e}"))?;
+
+        self.active_session = Some(ActiveSudoVdaSession {
+            handle,
+            stop_signal,
+            keepalive_thread: Some(keepalive_thread),
+        });
+
+        Ok(VirtualOutputId {
+            adapter_luid: out.adapter_luid,
+            target_id: out.target_id,
+        })
+    }
+
+    fn remove_virtual_display(&mut self) {
+        if let Some(session) = self.active_session.take() {
+            session.stop_and_remove();
+        }
+    }
+
+    fn query_active_topology(&self) -> Result<DisplayTopologySnapshot, String> {
+        query_display_config_snapshot(QDC_ONLY_ACTIVE_PATHS)
+    }
+
+    fn query_all_paths(&self) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, String> {
+        Ok(query_display_config_snapshot(QDC_ALL_PATHS)?.paths)
+    }
+
+    fn apply_virtual_only(
+        &self,
+        target: VirtualOutputId,
+        spec: VirtualDisplaySpec,
+        all_paths: &[DISPLAYCONFIG_PATH_INFO],
+    ) -> Result<(), String> {
+        let (path_with_modes, modes) = build_virtual_only_config(target, spec, Some(all_paths))
+            .ok_or_else(|| {
+                format!(
+                    "Виртуальный монитор (target_id={}) не найден в активных путях Windows",
+                    target.target_id
+                )
+            })?;
+
+        // ВАЖНО: никогда не передаём SDC_SAVE_TO_DATABASE, чтобы Windows не запоминала отключение физических экранов!
+        let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+        // SAFETY: Slices are valid for the synchronous SetDisplayConfig call.
+        let status = unsafe { SetDisplayConfig(Some(&[path_with_modes]), Some(&modes), flags) };
+        if status == 0 {
+            return Ok(());
+        }
+
+        // Fallback: позволяем Windows автоматически подобрать зарегистрированный режим виртуального монитора
+        let mut auto_path = path_with_modes;
+        auto_path.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        auto_path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        // SAFETY: Single valid path, `modes` is None as modeInfoIdx is invalid.
+        let fallback_status = unsafe { SetDisplayConfig(Some(&[auto_path]), None, flags) };
+        if fallback_status == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "SetDisplayConfig (virtual-only) вернул ошибку Win32: {status} / fallback: {fallback_status}"
+            ))
+        }
+    }
+
+    fn restore_topology(&self, snapshot: &DisplayTopologySnapshot) -> Result<(), String> {
+        let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+        // SAFETY: `snapshot.paths` and `snapshot.modes` came directly from QueryDisplayConfig.
+        let status =
+            unsafe { SetDisplayConfig(Some(&snapshot.paths), Some(&snapshot.modes), flags) };
+        if status == 0 {
+            return Ok(());
+        }
+
+        tracing::warn!(
+            "Восстановление сохранённой топологии вернуло код {}, пробуем SDC_TOPOLOGY_EXTEND...",
+            status
+        );
+        for topo_flag in [
+            SDC_TOPOLOGY_EXTEND,
+            SDC_TOPOLOGY_CLONE,
+            SDC_TOPOLOGY_INTERNAL,
+        ] {
+            // SAFETY: Calling SetDisplayConfig with a system topology flag and None buffers.
+            let fb = unsafe { SetDisplayConfig(None, None, SDC_APPLY | topo_flag | SDC_ALLOW_CHANGES) };
+            if fb == 0 {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "Не удалось восстановить физические мониторы (SetDisplayConfig={status})"
+        ))
+    }
+}
+
+pub struct VirtualDisplayManager<D: PrivacyDisplayDriver = SudoVdaDriver> {
+    driver: D,
+    mode: PrivacyDisplayMode,
+    saved_topology: Option<DisplayTopologySnapshot>,
+    active_target: Option<VirtualOutputId>,
+}
+
+impl<D: PrivacyDisplayDriver> VirtualDisplayManager<D> {
+    pub fn new(driver: D) -> Self {
+        Self {
+            driver,
+            mode: PrivacyDisplayMode::Physical,
+            saved_topology: None,
+            active_target: None,
+        }
+    }
+
+    pub fn mode(&self) -> PrivacyDisplayMode {
+        self.mode
+    }
+
+    pub fn is_virtual_active(&self) -> bool {
+        self.mode == PrivacyDisplayMode::VirtualActive
+    }
+
+    /// Включает приватный виртуальный дисплей и отключает физические мониторы.
+    pub fn enable_privacy_display(
+        &mut self,
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+    ) -> Result<VirtualDisplaySpec, String> {
+        let spec = VirtualDisplaySpec::sanitized(width, height, refresh_rate);
+        if self.mode == PrivacyDisplayMode::VirtualActive {
+            // Если уже активен, сначала восстанавливаем, чтобы не потерять исходный снимок физических мониторов
+            self.disable_privacy_display()?;
+        }
+
+        let snapshot = self.driver.query_active_topology()?;
+        if snapshot.paths.is_empty() {
+            return Err("Не найдено активных мониторов для сохранения топологии".to_string());
+        }
+
+        let target = self.driver.create_virtual_display(spec)?;
+
+        let deadline = Instant::now() + TOPOLOGY_WAIT_TIMEOUT;
+        let matching_paths = loop {
+            match self.driver.query_all_paths() {
+                Ok(paths) if find_virtual_path(&paths, target).is_some() => break paths,
+                Ok(_) if Instant::now() < deadline => {
+                    std::thread::sleep(TOPOLOGY_POLL_INTERVAL);
+                }
+                Ok(_) => {
+                    self.driver.remove_virtual_display();
+                    return Err(
+                        "Таймаут ожидания появления виртуального монитора SudoVDA в Windows"
+                            .to_string(),
+                    );
+                }
+                Err(err) => {
+                    self.driver.remove_virtual_display();
+                    return Err(err);
+                }
+            }
+        };
+
+        if let Err(err) = self.driver.apply_virtual_only(target, spec, &matching_paths) {
+            if let Err(restore_err) = self.driver.restore_topology(&snapshot) {
+                tracing::error!(
+                    "Ошибка аварийного отката топологии после сбоя virtual-only: {}",
+                    restore_err
+                );
+            }
+            self.driver.remove_virtual_display();
+            return Err(err);
+        }
+
+        self.saved_topology = Some(snapshot);
+        self.active_target = Some(target);
+        self.mode = PrivacyDisplayMode::VirtualActive;
+        Ok(spec)
+    }
+
+    /// Восстанавливает физические мониторы и удаляет виртуальный дисплей.
+    pub fn disable_privacy_display(&mut self) -> Result<(), String> {
+        if self.mode != PrivacyDisplayMode::VirtualActive {
+            self.driver.remove_virtual_display();
+            self.saved_topology = None;
+            self.active_target = None;
+            return Ok(());
+        }
+
+        let restore_result = match self.saved_topology.take() {
+            Some(ref snapshot) => self.driver.restore_topology(snapshot),
+            None => Ok(()),
+        };
+
+        self.driver.remove_virtual_display();
+        self.active_target = None;
+        self.mode = PrivacyDisplayMode::Physical;
+        restore_result
+    }
+}
+
+impl Default for VirtualDisplayManager<SudoVdaDriver> {
+    fn default() -> Self {
+        Self::new(SudoVdaDriver::new())
+    }
+}
+
+impl<D: PrivacyDisplayDriver> Drop for VirtualDisplayManager<D> {
+    fn drop(&mut self) {
+        if self.mode == PrivacyDisplayMode::VirtualActive {
+            if let Err(err) = self.disable_privacy_display() {
+                tracing::error!(
+                    "Ошибка восстановления физических мониторов при завершении VirtualDisplayManager: {}",
+                    err
+                );
+            }
+        }
+    }
+}
+
+fn copy_ascii_field(dest: &mut [u8; 14], src: &[u8]) {
+    let n = src.len().min(dest.len() - 1);
+    dest[..n].copy_from_slice(&src[..n]);
+    dest[n] = 0;
+}
+
+fn query_display_config_snapshot(flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Result<DisplayTopologySnapshot, String> {
+    let mut path_count = 0u32;
+    let mut mode_count = 0u32;
+    // SAFETY: Valid mutable output pointers.
+    let size_status = unsafe {
+        GetDisplayConfigBufferSizes(
+            flags,
+            &mut path_count,
+            &mut mode_count,
+        )
+    };
+    if size_status.0 != 0 {
+        return Err(format!(
+            "GetDisplayConfigBufferSizes failed with Win32 code {}",
+            size_status.0
+        ));
+    }
+
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+    // SAFETY: Vectors are allocated with exact `path_count` and `mode_count` capacity.
+    let query_status = unsafe {
+        QueryDisplayConfig(
+            flags,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+    };
+    if query_status.0 != 0 {
+        return Err(format!(
+            "QueryDisplayConfig failed with Win32 code {}",
+            query_status.0
+        ));
+    }
+    paths.truncate(path_count as usize);
+    modes.truncate(mode_count as usize);
+    Ok(DisplayTopologySnapshot { paths, modes })
+}
+
+fn same_luid(a: LUID, b: LUID) -> bool {
+    a.LowPart == b.LowPart && a.HighPart == b.HighPart
+}
+
+fn find_virtual_path(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    target: VirtualOutputId,
+) -> Option<&DISPLAYCONFIG_PATH_INFO> {
+    paths
+        .iter()
+        .filter(|p| {
+            same_luid(p.targetInfo.adapterId, target.adapter_luid)
+                && p.targetInfo.id == target.target_id
+                && p.targetInfo.targetAvailable.as_bool()
+        })
+        .min_by_key(|p| {
+            let is_active = (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+            (!is_active, p.sourceInfo.id)
+        })
+}
+
+fn build_virtual_only_config(
+    target: VirtualOutputId,
+    spec: VirtualDisplaySpec,
+    all_paths: Option<&[DISPLAYCONFIG_PATH_INFO]>,
+) -> Option<(DISPLAYCONFIG_PATH_INFO, [DISPLAYCONFIG_MODE_INFO; 2])> {
+    let mut path = *find_virtual_path(all_paths?, target)?;
+    path.flags = DISPLAYCONFIG_PATH_ACTIVE;
+    path.sourceInfo.Anonymous.modeInfoIdx = 0;
+    path.targetInfo.Anonymous.modeInfoIdx = 1;
+
+    let source_mode = DISPLAYCONFIG_MODE_INFO {
+        infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+        id: path.sourceInfo.id,
+        adapterId: path.sourceInfo.adapterId,
+        Anonymous: DISPLAYCONFIG_MODE_INFO_0 {
+            sourceMode: DISPLAYCONFIG_SOURCE_MODE {
+                width: spec.width,
+                height: spec.height,
+                pixelFormat: DISPLAYCONFIG_PIXELFORMAT_32BPP,
+                position: POINTL { x: 0, y: 0 },
+            },
+        },
+    };
+
+    let hz = spec.refresh_rate;
+    let target_mode = DISPLAYCONFIG_MODE_INFO {
+        infoType: DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+        id: path.targetInfo.id,
+        adapterId: path.targetInfo.adapterId,
+        Anonymous: DISPLAYCONFIG_MODE_INFO_0 {
+            targetMode: DISPLAYCONFIG_TARGET_MODE {
+                targetVideoSignalInfo: DISPLAYCONFIG_VIDEO_SIGNAL_INFO {
+                    pixelRate: u64::from(hz) * u64::from(spec.width) * u64::from(spec.height),
+                    hSyncFreq: DISPLAYCONFIG_RATIONAL {
+                        Numerator: hz.saturating_mul(spec.height),
+                        Denominator: 1,
+                    },
+                    vSyncFreq: DISPLAYCONFIG_RATIONAL {
+                        Numerator: hz,
+                        Denominator: 1,
+                    },
+                    activeSize: windows::Win32::Devices::Display::DISPLAYCONFIG_2DREGION {
+                        cx: spec.width,
+                        cy: spec.height,
+                    },
+                    totalSize: windows::Win32::Devices::Display::DISPLAYCONFIG_2DREGION {
+                        cx: spec.width,
+                        cy: spec.height,
+                    },
+                    Anonymous: windows::Win32::Devices::Display::DISPLAYCONFIG_VIDEO_SIGNAL_INFO_0 {
+                        videoStandard: 255,
+                    },
+                    scanLineOrdering: DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE,
+                },
+            },
+        },
+    };
+
+    Some((path, [source_mode, target_mode]))
+}
+
+fn ioctl_empty(handle: HANDLE, code: u32) -> Result<(), String> {
+    let mut bytes_returned = 0u32;
+    // SAFETY: Null buffers with length 0 for empty IOCTL control code.
+    unsafe {
+        DeviceIoControl(
+            handle,
+            code,
+            None,
+            0,
+            None,
+            0,
+            Some(&mut bytes_returned),
+            None,
+        )
+    }
+    .map_err(|e| format!("DeviceIoControl(0x{code:08x}) failed: {e}"))
+}
+
+fn ioctl_in_only<T: Copy>(handle: HANDLE, code: u32, input: &T) -> Result<(), String> {
+    let mut bytes_returned = 0u32;
+    // SAFETY: `input` is valid and `size_of::<T>()` bytes long for the duration of the call.
+    unsafe {
+        DeviceIoControl(
+            handle,
+            code,
+            Some(input as *const T as *const c_void),
+            std::mem::size_of::<T>() as u32,
+            None,
+            0,
+            Some(&mut bytes_returned),
+            None,
+        )
+    }
+    .map_err(|e| format!("DeviceIoControl(0x{code:08x}) failed: {e}"))
+}
+
+fn ioctl_out_only<O: Copy>(handle: HANDLE, code: u32, output: &mut O) -> Result<(), String> {
+    let mut bytes_returned = 0u32;
+    // SAFETY: `output` is mutable and `size_of::<O>()` bytes long for the duration of the call.
+    unsafe {
+        DeviceIoControl(
+            handle,
+            code,
+            None,
+            0,
+            Some(output as *mut O as *mut c_void),
+            std::mem::size_of::<O>() as u32,
+            Some(&mut bytes_returned),
+            None,
+        )
+    }
+    .map_err(|e| format!("DeviceIoControl(0x{code:08x}) failed: {e}"))
+}
+
+fn ioctl_in_out<I: Copy, O: Copy>(
+    handle: HANDLE,
+    code: u32,
+    input: &I,
+    output: &mut O,
+) -> Result<(), String> {
+    let mut bytes_returned = 0u32;
+    // SAFETY: Both `input` and `output` point to valid stack allocations for the duration of the call.
+    unsafe {
+        DeviceIoControl(
+            handle,
+            code,
+            Some(input as *const I as *const c_void),
+            std::mem::size_of::<I>() as u32,
+            Some(output as *mut O as *mut c_void),
+            std::mem::size_of::<O>() as u32,
+            Some(&mut bytes_returned),
+            None,
+        )
+    }
+    .map_err(|e| format!("DeviceIoControl(0x{code:08x}) failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct MockState {
+        created_specs: Mutex<Vec<VirtualDisplaySpec>>,
+        removed_count: AtomicUsize,
+        restored_count: AtomicUsize,
+        applied_virtual_count: AtomicUsize,
+        fail_apply_virtual: AtomicBool,
+        virtual_available_after_polls: AtomicUsize,
+        poll_count: AtomicUsize,
+    }
+
+    impl Default for MockState {
+        fn default() -> Self {
+            Self {
+                created_specs: Mutex::new(Vec::new()),
+                removed_count: AtomicUsize::new(0),
+                restored_count: AtomicUsize::new(0),
+                applied_virtual_count: AtomicUsize::new(0),
+                fail_apply_virtual: AtomicBool::new(false),
+                virtual_available_after_polls: AtomicUsize::new(1),
+                poll_count: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    struct MockDriver {
+        state: Arc<MockState>,
+    }
+
+    impl MockDriver {
+        fn target() -> VirtualOutputId {
+            VirtualOutputId {
+                adapter_luid: LUID {
+                    LowPart: 0xABCD,
+                    HighPart: 0,
+                },
+                target_id: 42,
+            }
+        }
+
+        fn physical_path() -> DISPLAYCONFIG_PATH_INFO {
+            let mut p = DISPLAYCONFIG_PATH_INFO::default();
+            p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+            p.targetInfo.adapterId = LUID {
+                LowPart: 0x1111,
+                HighPart: 0,
+            };
+            p.targetInfo.id = 1;
+            p.targetInfo.targetAvailable = true.into();
+            p
+        }
+
+        fn virtual_path() -> DISPLAYCONFIG_PATH_INFO {
+            let mut p = DISPLAYCONFIG_PATH_INFO::default();
+            p.targetInfo.adapterId = Self::target().adapter_luid;
+            p.targetInfo.id = Self::target().target_id;
+            p.sourceInfo.id = 0;
+            p.targetInfo.targetAvailable = true.into();
+            p
+        }
+    }
+
+    impl PrivacyDisplayDriver for MockDriver {
+        fn create_virtual_display(
+            &mut self,
+            spec: VirtualDisplaySpec,
+        ) -> Result<VirtualOutputId, String> {
+            self.state.created_specs.lock().unwrap().push(spec);
+            Ok(Self::target())
+        }
+
+        fn remove_virtual_display(&mut self) {
+            self.state.removed_count.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn query_active_topology(&self) -> Result<DisplayTopologySnapshot, String> {
+            Ok(DisplayTopologySnapshot {
+                paths: vec![Self::physical_path()],
+                modes: Vec::new(),
+            })
+        }
+
+        fn query_all_paths(&self) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, String> {
+            let n = self.state.poll_count.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut paths = vec![Self::physical_path()];
+            if n >= self.state.virtual_available_after_polls.load(Ordering::SeqCst) {
+                paths.push(Self::virtual_path());
+            }
+            Ok(paths)
+        }
+
+        fn apply_virtual_only(
+            &self,
+            _target: VirtualOutputId,
+            _spec: VirtualDisplaySpec,
+            _all_paths: &[DISPLAYCONFIG_PATH_INFO],
+        ) -> Result<(), String> {
+            if self.state.fail_apply_virtual.load(Ordering::SeqCst) {
+                return Err("mock apply failure".into());
+            }
+            self.state
+                .applied_virtual_count
+                .fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn restore_topology(&self, snapshot: &DisplayTopologySnapshot) -> Result<(), String> {
+            assert_eq!(snapshot.paths.len(), 1);
+            assert_eq!(snapshot.paths[0].targetInfo.id, 1);
+            self.state.restored_count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn sudovda_ioctl_abi_matches_c_headers() {
+        assert_eq!(IOCTL_ADD_VIRTUAL_DISPLAY, 0x0022_2000);
+        assert_eq!(IOCTL_REMOVE_VIRTUAL_DISPLAY, 0x0022_2004);
+        assert_eq!(IOCTL_SET_RENDER_ADAPTER, 0x0022_2008);
+        assert_eq!(IOCTL_DRIVER_PING, 0x0022_2220);
+        assert_eq!(IOCTL_GET_PROTOCOL_VERSION, 0x0022_23FC);
+        assert_eq!(std::mem::size_of::<VirtualDisplayAddParams>(), 56);
+        assert_eq!(std::mem::size_of::<VirtualDisplayAddOut>(), 12);
+        assert_eq!(std::mem::size_of::<VirtualDisplayRemoveParams>(), 16);
+        assert_eq!(std::mem::size_of::<VirtualDisplaySetRenderAdapterParams>(), 8);
+        assert_eq!(std::mem::size_of::<VirtualDisplayGetProtocolVersionOut>(), 4);
+    }
+
+    #[test]
+    fn build_virtual_only_config_selects_virtual_target_at_origin() {
+        let target = MockDriver::target();
+        let paths = vec![MockDriver::physical_path(), MockDriver::virtual_path()];
+        let spec = VirtualDisplaySpec::sanitized(2561, 1601, 0);
+        assert_eq!(
+            spec,
+            VirtualDisplaySpec {
+                width: 2560,
+                height: 1600,
+                refresh_rate: 60,
+            }
+        );
+
+        let (path, modes) = build_virtual_only_config(target, spec, Some(&paths)).unwrap();
+        assert_eq!(path.targetInfo.id, target.target_id);
+        assert_eq!(path.flags & DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_ACTIVE);
+
+        // SAFETY: Reading initialized union variants according to `infoType` and active `modeInfoIdx`.
+        unsafe {
+            assert_eq!(path.sourceInfo.Anonymous.modeInfoIdx, 0);
+            assert_eq!(path.targetInfo.Anonymous.modeInfoIdx, 1);
+            assert_eq!(modes[0].infoType, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE);
+            assert_eq!(modes[0].Anonymous.sourceMode.width, 2560);
+            assert_eq!(modes[0].Anonymous.sourceMode.height, 1600);
+            assert_eq!(modes[0].Anonymous.sourceMode.position.x, 0);
+            assert_eq!(modes[0].Anonymous.sourceMode.position.y, 0);
+            assert_eq!(modes[1].infoType, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET);
+            assert_eq!(modes[1].Anonymous.targetMode.targetVideoSignalInfo.vSyncFreq.Numerator, 60);
+        }
+    }
+
+    #[test]
+    fn privacy_display_lifecycle_enable_disable_and_drop_restore() {
+        let state = Arc::new(MockState::default());
+        {
+            let mut mgr = VirtualDisplayManager::new(MockDriver {
+                state: Arc::clone(&state),
+            });
+            assert_eq!(mgr.mode(), PrivacyDisplayMode::Physical);
+
+            let spec = mgr.enable_privacy_display(2560, 1600, 120).unwrap();
+            assert_eq!(spec.width, 2560);
+            assert_eq!(mgr.mode(), PrivacyDisplayMode::VirtualActive);
+            assert_eq!(state.applied_virtual_count.load(Ordering::SeqCst), 1);
+
+            mgr.disable_privacy_display().unwrap();
+            assert_eq!(mgr.mode(), PrivacyDisplayMode::Physical);
+            assert_eq!(state.restored_count.load(Ordering::SeqCst), 1);
+            assert_eq!(state.removed_count.load(Ordering::SeqCst), 1);
+
+            // Re-enable and rely on Drop to restore physical displays automatically
+            mgr.enable_privacy_display(1920, 1080, 144).unwrap();
+            assert_eq!(mgr.mode(), PrivacyDisplayMode::VirtualActive);
+        }
+        assert_eq!(state.restored_count.load(Ordering::SeqCst), 2);
+        assert_eq!(state.removed_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn privacy_display_rolls_back_if_apply_fails() {
+        let state = Arc::new(MockState::default());
+        state.fail_apply_virtual.store(true, Ordering::SeqCst);
+        let mut mgr = VirtualDisplayManager::new(MockDriver {
+            state: Arc::clone(&state),
+        });
+        let err = mgr.enable_privacy_display(1920, 1080, 60).unwrap_err();
+        assert!(err.contains("mock apply failure"));
+        assert_eq!(mgr.mode(), PrivacyDisplayMode::Physical);
+        assert_eq!(state.restored_count.load(Ordering::SeqCst), 1);
+        assert_eq!(state.removed_count.load(Ordering::SeqCst), 1);
+    }
+}

@@ -263,6 +263,22 @@ pub enum ControlMessage {
         video_kbps: u32,
         size: StreamSize,
     },
+    /// Запрос включения/выключения приватного виртуального дисплея (с отключением физических мониторов)
+    SetPrivacyDisplay {
+        session_id: u64,
+        enabled: bool,
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+    },
+    /// Подтверждение переключения приватного виртуального дисплея
+    PrivacyDisplayAck {
+        session_id: u64,
+        enabled: bool,
+        width: u32,
+        height: u32,
+        error: Option<String>,
+    },
 }
 
 impl ControlMessage {
@@ -336,6 +352,8 @@ impl ControlMessage {
             Self::Pong { session_id, .. } => Some(*session_id),
             Self::SwitchMonitor { session_id, .. } => Some(*session_id),
             Self::SwitchMonitorAck { session_id, .. } => Some(*session_id),
+            Self::SetPrivacyDisplay { session_id, .. } => Some(*session_id),
+            Self::PrivacyDisplayAck { session_id, .. } => Some(*session_id),
             Self::Clipboard { session_id, .. } | Self::SetLocalCursor { session_id, .. } => {
                 Some(*session_id)
             }
@@ -463,6 +481,53 @@ mod tests {
             assert!(
                 matches!(decoded,ControlMessage::ClientHelloWithSize{size:s,video_kbps:2000,..} if s==size)
             );
+        }
+    }
+
+    #[test]
+    fn privacy_display_messages_roundtrip_and_preserve_legacy_indices() {
+        let req = ControlMessage::SetPrivacyDisplay {
+            session_id: 99,
+            enabled: true,
+            width: 2560,
+            height: 1600,
+            refresh_rate: 120,
+        };
+        let req_bytes = req.to_packet().unwrap();
+        let req_decoded = ControlMessage::from_packet(&req_bytes).unwrap();
+        assert_eq!(req_decoded.session_id(), Some(99));
+        assert!(matches!(
+            req_decoded,
+            ControlMessage::SetPrivacyDisplay {
+                session_id: 99,
+                enabled: true,
+                width: 2560,
+                height: 1600,
+                refresh_rate: 120,
+            }
+        ));
+
+        for error in [None, Some("SudoVDA driver not installed".to_string())] {
+            let ack = ControlMessage::PrivacyDisplayAck {
+                session_id: 99,
+                enabled: error.is_none(),
+                width: 2560,
+                height: 1600,
+                error: error.clone(),
+            };
+            let ack_bytes = ack.to_packet().unwrap();
+            let ack_decoded = ControlMessage::from_packet(&ack_bytes).unwrap();
+            assert_eq!(ack_decoded.session_id(), Some(99));
+            assert!(matches!(
+                ack_decoded,
+                ControlMessage::PrivacyDisplayAck {
+                    session_id: 99,
+                    width: 2560,
+                    height: 1600,
+                    error: ref decoded_err,
+                    ..
+                } if *decoded_err == error
+            ));
         }
     }
 }

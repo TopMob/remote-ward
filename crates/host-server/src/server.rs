@@ -13,6 +13,7 @@ use core_transport::{CongestionConfig, CongestionController, PacedSender};
 use host_capture::{CaptureBackend, ScreenCaptureSession};
 use host_encode::{CaptureFrame, EncodeError, FrameInfo, Output, Pipeline, Settings};
 use host_input::WindowsInputInjector;
+use crate::virtual_display::VirtualDisplayManager;
 type FrameCallback = host_capture::OnFrameCallback;
 
 pub struct HostConfig {
@@ -90,6 +91,15 @@ impl Default for HostConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct PrivacyDisplayRequest {
+    pub session_id: u64,
+    pub enabled: bool,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_rate: u32,
+}
+
 pub struct ServerState {
     pub client_endpoint: Arc<RwLock<Option<SocketAddr>>>,
     pub client_control_endpoint: Arc<RwLock<Option<SocketAddr>>>,
@@ -109,6 +119,9 @@ pub struct ServerState {
     pub display_height: Arc<AtomicU32>,
     pub target_monitor_index: Arc<AtomicU32>,
     pub local_cursor_enabled: Arc<AtomicBool>,
+    pub privacy_display_enabled: Arc<AtomicBool>,
+    pub privacy_request: Arc<Mutex<Option<PrivacyDisplayRequest>>>,
+    pub privacy_notify: Arc<tokio::sync::Notify>,
     pub congestion: Arc<RwLock<CongestionController>>,
 }
 
@@ -264,6 +277,9 @@ impl RemoteWardHost {
             display_height: Arc::new(AtomicU32::new(0)),
             target_monitor_index: Arc::new(AtomicU32::new(config.monitor_index)),
             local_cursor_enabled: Arc::new(AtomicBool::new(false)),
+            privacy_display_enabled: Arc::new(AtomicBool::new(false)),
+            privacy_request: Arc::new(Mutex::new(None)),
+            privacy_notify: Arc::new(tokio::sync::Notify::new()),
             congestion,
         });
 
@@ -294,6 +310,7 @@ impl RemoteWardHost {
     /// Остановка сервера
     pub fn stop(&self) {
         self.state.is_running.store(false, Ordering::Relaxed);
+        self.state.privacy_notify.notify_one();
     }
 
     /// Запуск управляющего и потокового сервера
@@ -893,6 +910,12 @@ impl RemoteWardHost {
                                     ControlMessage::SwitchMonitor { monitor_index, .. }
                                         if is_authorized_session =>
                                     {
+                                        if state.privacy_display_enabled.load(Ordering::Acquire) {
+                                            tracing::debug!(
+                                                "Пропуск SwitchMonitor: активен приватный виртуальный дисплей"
+                                            );
+                                            continue;
+                                        }
                                         let monitors = tokio::task::spawn_blocking(
                                             ScreenCaptureSession::enumerate_monitors,
                                         )
@@ -914,6 +937,28 @@ impl RemoteWardHost {
                                             .target_monitor_index
                                             .store(actual_index, Ordering::SeqCst);
                                         state.force_keyframe.store(true, Ordering::SeqCst);
+                                    }
+
+                                    ControlMessage::SetPrivacyDisplay {
+                                        enabled,
+                                        width,
+                                        height,
+                                        refresh_rate,
+                                        ..
+                                    } if is_authorized_session =>
+                                    {
+                                        tracing::info!(
+                                            "Клиент запросил приватный виртуальный дисплей: enabled={}, {}x{}@{}Hz",
+                                            enabled, width, height, refresh_rate
+                                        );
+                                        *state.privacy_request.lock() = Some(PrivacyDisplayRequest {
+                                            session_id: active_sid,
+                                            enabled,
+                                            width,
+                                            height,
+                                            refresh_rate,
+                                        });
+                                        state.privacy_notify.notify_one();
                                     }
 
                                     ControlMessage::SetLocalCursor { enabled, .. }
@@ -950,6 +995,7 @@ impl RemoteWardHost {
                                         if disconnected {
                                             reset_session_congestion(&state);
                                             injector.release_all();
+                                            state.privacy_notify.notify_one();
                                         }
                                     }
 
@@ -989,6 +1035,7 @@ impl RemoteWardHost {
                                     timed_out_sid
                                 );
                                 injector_wd.release_all();
+                                state_wd.privacy_notify.notify_one();
                             }
                         }
                     }
@@ -1269,8 +1316,9 @@ impl RemoteWardHost {
             init_h
         );
 
-        // Цикл наблюдения за переключением мониторов, закрытием WGC и восстановлением захвата
+        // Цикл наблюдения за переключением мониторов, приватным дисплеем, закрытием WGC и восстановлением захвата
         let mut current_monitor = initial_monitor;
+        let mut saved_physical_monitor = initial_monitor;
         let mut current_cursor = initial_cursor;
         let mut capture_dead = false;
         let mut next_capture_retry = Instant::now();
@@ -1278,272 +1326,471 @@ impl RemoteWardHost {
         let supervisor_state = Arc::clone(&self.state);
         let supervisor_injector = Arc::clone(&self.input_injector);
         let control_socket_ack = Arc::clone(&control_socket);
+        let virtual_display = Arc::new(parking_lot::Mutex::new(VirtualDisplayManager::default()));
 
         loop {
-            tokio::select! {
+            let should_stop = tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
                     tracing::info!("Получен сигнал завершения (Ctrl+C). Остановка сервера...");
-                    break;
+                    true
                 }
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                    if !supervisor_state.is_running.load(Ordering::Relaxed) {
-                        break;
+                _ = supervisor_state.privacy_notify.notified() => false,
+                _ = tokio::time::sleep(Duration::from_millis(100)) => false,
+            };
+            if should_stop || !supervisor_state.is_running.load(Ordering::Relaxed) {
+                break;
+            }
+
+            let active_sid_now = supervisor_state.session_id.load(Ordering::Acquire);
+            if active_sid_now == 0 {
+                if let Some(mut slot) = video.try_lock() {
+                    if supervisor_state.session_id.load(Ordering::Acquire) == 0 {
+                        slot.idle();
+                    }
+                }
+            }
+
+            // 0. Приватный виртуальный дисплей: запрос от клиента или авто-восстановление при отключении/таймауте
+            let pending_privacy = supervisor_state.privacy_request.lock().take();
+            let need_auto_restore = active_sid_now == 0
+                && virtual_display.lock().is_virtual_active();
+
+            if need_auto_restore {
+                tracing::info!(
+                    "Сессия клиента завершена при активном виртуальном дисплее — восстанавливаем физические мониторы..."
+                );
+                reusable_surface.store(false, Ordering::SeqCst);
+                capture_paused.store(true, Ordering::SeqCst);
+                video.lock().reset();
+                stop_capture_blocking(capture_session.take()).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+
+                let vd_clone = Arc::clone(&virtual_display);
+                if let Err(err) = tokio::task::spawn_blocking(move || {
+                    vd_clone.lock().disable_privacy_display()
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("spawn_blocking: {e}")))
+                {
+                    tracing::error!("Ошибка авто-восстановления физических мониторов: {}", err);
+                }
+                supervisor_state
+                    .privacy_display_enabled
+                    .store(false, Ordering::SeqCst);
+                let restored_mon = resolve_physical_monitor_index(saved_physical_monitor).await;
+                supervisor_state
+                    .target_monitor_index
+                    .store(restored_mon, Ordering::SeqCst);
+                current_monitor = restored_mon;
+                capture_paused.store(false, Ordering::SeqCst);
+
+                match start_capture_after_topology_change(
+                    restored_mon,
+                    !current_cursor,
+                    Arc::clone(&self.state.target_fps),
+                    Arc::clone(&on_frame),
+                )
+                .await
+                {
+                    Ok(sess) => {
+                        reusable_surface.store(sess.backend == CaptureBackend::Wgc, Ordering::SeqCst);
+                        supervisor_state.display_width.store(sess.width, Ordering::Relaxed);
+                        supervisor_state.display_height.store(sess.height, Ordering::Relaxed);
+                        sync_injector_region_blocking(
+                            &supervisor_injector,
+                            restored_mon,
+                            sess.width,
+                            sess.height,
+                        )
+                        .await;
+                        supervisor_state.force_keyframe.store(true, Ordering::SeqCst);
+                        capture_dead = false;
+                        last_capture_started_at = Instant::now();
+                        capture_session = Some(sess);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Не удалось сразу перезапустить захват на физическом мониторе #{}: {:?}",
+                            restored_mon, e
+                        );
+                        capture_dead = true;
+                        next_capture_retry = Instant::now() + Duration::from_millis(500);
+                    }
+                }
+            } else if let Some(req) = pending_privacy {
+                if req.session_id == active_sid_now && active_sid_now != 0 {
+                    if req.enabled && !virtual_display.lock().is_virtual_active() {
+                        saved_physical_monitor = current_monitor;
                     }
 
-                    if supervisor_state.session_id.load(Ordering::Acquire) == 0 {
-                        if let Some(mut slot) = video.try_lock() {
-                            if supervisor_state.session_id.load(Ordering::Acquire) == 0 {
-                                slot.idle();
-                            }
+                    reusable_surface.store(false, Ordering::SeqCst);
+                    capture_paused.store(true, Ordering::SeqCst);
+                    video.lock().reset();
+                    stop_capture_blocking(capture_session.take()).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+
+                    let vd_clone = Arc::clone(&virtual_display);
+                    let switch_res = tokio::task::spawn_blocking(move || {
+                        let mut mgr = vd_clone.lock();
+                        if req.enabled {
+                            mgr.enable_privacy_display(req.width, req.height, req.refresh_rate)
+                                .map(|_| true)
+                        } else {
+                            mgr.disable_privacy_display().map(|_| false)
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("spawn_blocking failed: {e}")));
+
+                    let (target_mon, privacy_active, ack_error) = match switch_res {
+                        Ok(true) => {
+                            supervisor_state
+                                .privacy_display_enabled
+                                .store(true, Ordering::SeqCst);
+                            (0u32, true, None)
+                        }
+                        Ok(false) => {
+                            supervisor_state
+                                .privacy_display_enabled
+                                .store(false, Ordering::SeqCst);
+                            let mon = resolve_physical_monitor_index(saved_physical_monitor).await;
+                            (mon, false, None)
+                        }
+                        Err(err) => {
+                            let still_virtual = virtual_display.lock().is_virtual_active();
+                            supervisor_state
+                                .privacy_display_enabled
+                                .store(still_virtual, Ordering::SeqCst);
+                            let mon = if still_virtual {
+                                0
+                            } else {
+                                resolve_physical_monitor_index(saved_physical_monitor).await
+                            };
+                            tracing::warn!("Ошибка переключения приватного дисплея: {}", err);
+                            (mon, still_virtual, Some(err))
+                        }
+                    };
+
+                    supervisor_state
+                        .target_monitor_index
+                        .store(target_mon, Ordering::SeqCst);
+                    capture_paused.store(false, Ordering::SeqCst);
+
+                    match start_capture_after_topology_change(
+                        target_mon,
+                        !current_cursor,
+                        Arc::clone(&self.state.target_fps),
+                        Arc::clone(&on_frame),
+                    )
+                    .await
+                    {
+                        Ok(new_session) => {
+                            reusable_surface.store(
+                                new_session.backend == CaptureBackend::Wgc,
+                                Ordering::SeqCst,
+                            );
+                            supervisor_state
+                                .display_width
+                                .store(new_session.width, Ordering::Relaxed);
+                            supervisor_state
+                                .display_height
+                                .store(new_session.height, Ordering::Relaxed);
+                            sync_injector_region_blocking(
+                                &supervisor_injector,
+                                target_mon,
+                                new_session.width,
+                                new_session.height,
+                            )
+                            .await;
+                            current_monitor = target_mon;
+                            capture_dead = false;
+                            last_capture_started_at = Instant::now();
+                            supervisor_state.force_keyframe.store(true, Ordering::SeqCst);
+                            let (ack_w, ack_h) = supervisor_state
+                                .stream_size
+                                .read()
+                                .fit((new_session.width, new_session.height));
+                            send_privacy_ack(
+                                &supervisor_state,
+                                &control_socket_ack,
+                                req.session_id,
+                                privacy_active,
+                                ack_w,
+                                ack_h,
+                                ack_error,
+                            )
+                            .await;
+                            capture_session = Some(new_session);
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                "Не удалось запустить захват после переключения приватного дисплея: {:?}",
+                                e
+                            );
+                            capture_dead = true;
+                            next_capture_retry = Instant::now() + Duration::from_millis(500);
+                            let cur_w = supervisor_state.display_width.load(Ordering::Relaxed);
+                            let cur_h = supervisor_state.display_height.load(Ordering::Relaxed);
+                            let err_msg = ack_error.unwrap_or_else(|| format!("Ошибка захвата: {e:?}"));
+                            send_privacy_ack(
+                                &supervisor_state,
+                                &control_socket_ack,
+                                req.session_id,
+                                privacy_active,
+                                cur_w,
+                                cur_h,
+                                Some(err_msg),
+                            )
+                            .await;
                         }
                     }
+                }
+            }
 
-                    // 1. Обработка неожиданного закрытия WGC (on_closed) с автоперезапуском / failover на DXGI
-                    if capture_session.as_ref().is_some_and(ScreenCaptureSession::is_closed) {
-                        let was_wgc = capture_session
-                            .as_ref()
-                            .is_some_and(|s| s.backend == CaptureBackend::Wgc);
-                        let force_dxgi =
-                            was_wgc && last_capture_started_at.elapsed() < Duration::from_secs(3);
-                        tracing::warn!(
-                            "Сессия захвата экрана закрыта (on_closed). Перезапуск на мониторе #{} (force_dxgi={})...",
+            // 1. Обработка неожиданного закрытия WGC (on_closed) с автоперезапуском / failover на DXGI
+            if capture_session.as_ref().is_some_and(ScreenCaptureSession::is_closed) {
+                let was_wgc = capture_session
+                    .as_ref()
+                    .is_some_and(|s| s.backend == CaptureBackend::Wgc);
+                let force_dxgi =
+                    was_wgc && last_capture_started_at.elapsed() < Duration::from_secs(3);
+                tracing::warn!(
+                    "Сессия захвата экрана закрыта (on_closed). Перезапуск на мониторе #{} (force_dxgi={})...",
+                    current_monitor,
+                    force_dxgi
+                );
+
+                reusable_surface.store(false, Ordering::SeqCst);
+                capture_paused.store(true, Ordering::SeqCst);
+                video.lock().reset();
+                stop_capture_blocking(capture_session.take()).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                capture_paused.store(false, Ordering::SeqCst);
+
+                match start_capture_blocking(
+                    current_monitor,
+                    !current_cursor,
+                    force_dxgi,
+                    Arc::clone(&self.state.target_fps),
+                    Arc::clone(&on_frame),
+                )
+                .await
+                {
+                    Ok(restarted) => {
+                        reusable_surface.store(
+                            restarted.backend == CaptureBackend::Wgc,
+                            Ordering::SeqCst,
+                        );
+                        supervisor_state
+                            .display_width
+                            .store(restarted.width, Ordering::Relaxed);
+                        supervisor_state
+                            .display_height
+                            .store(restarted.height, Ordering::Relaxed);
+                        sync_injector_region_blocking(
+                            &supervisor_injector,
                             current_monitor,
-                            force_dxgi
+                            restarted.width,
+                            restarted.height,
+                        )
+                        .await;
+                        supervisor_state.force_keyframe.store(true, Ordering::SeqCst);
+                        last_capture_started_at = Instant::now();
+                        capture_dead = false;
+                        tracing::info!(
+                            "Захват восстановлен после on_closed [{:?}, монитор #{}]: {}x{}",
+                            restarted.backend,
+                            current_monitor,
+                            restarted.width,
+                            restarted.height
+                        );
+                        capture_session = Some(restarted);
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            "Не удалось перезапустить захват после on_closed: {:?}. Запланирована повторная попытка.",
+                            e
+                        );
+                        capture_dead = true;
+                        next_capture_retry = Instant::now() + Duration::from_secs(1);
+                    }
+                }
+            }
+
+            // 2. Динамическое переключение монитора или режима курсора
+            let target_monitor = supervisor_state.target_monitor_index.load(Ordering::Relaxed);
+            let target_cursor = supervisor_state.local_cursor_enabled.load(Ordering::Relaxed);
+
+            if target_monitor != current_monitor || target_cursor != current_cursor {
+                tracing::info!(
+                    "Динамическое переключение источника захвата: монитор #{} -> #{}, аппаратный курсор клиента: {} -> {}",
+                    current_monitor, target_monitor, current_cursor, target_cursor
+                );
+                // Сначала приостанавливаем обработку кадров и сбрасываем кодировщик, пока D3D11 устройство и
+                // текстуры активной сессии захвата ещё живы (иначе nvEncUnregisterResource попадёт на освобождённые ресурсы)
+                reusable_surface.store(false, Ordering::SeqCst);
+                capture_paused.store(true, Ordering::SeqCst);
+                video.lock().reset();
+                stop_capture_blocking(capture_session.take()).await;
+
+                // Даем 50 мс для полного завершения потока WGC и освобождения ресурсов GPU
+                tokio::time::sleep(Duration::from_millis(50)).await;
+
+                // Проверяем актуальный целевой монитор после паузы (на случай серии нажатий)
+                let target_monitor = supervisor_state.target_monitor_index.load(Ordering::Relaxed);
+                let target_cursor = supervisor_state.local_cursor_enabled.load(Ordering::Relaxed);
+
+                capture_paused.store(false, Ordering::SeqCst);
+                match start_capture_blocking(
+                    target_monitor,
+                    !target_cursor,
+                    false,
+                    Arc::clone(&self.state.target_fps),
+                    Arc::clone(&on_frame),
+                )
+                .await
+                {
+                    Ok(new_session) => {
+                        reusable_surface.store(
+                            new_session.backend == CaptureBackend::Wgc,
+                            Ordering::SeqCst,
+                        );
+                        supervisor_state.display_width.store(new_session.width, Ordering::Relaxed);
+                        supervisor_state.display_height.store(new_session.height, Ordering::Relaxed);
+                        sync_injector_region_blocking(
+                            &supervisor_injector,
+                            target_monitor,
+                            new_session.width,
+                            new_session.height,
+                        )
+                        .await;
+                        current_monitor = target_monitor;
+                        current_cursor = target_cursor;
+                        capture_dead = false;
+                        last_capture_started_at = Instant::now();
+                        supervisor_state.force_keyframe.store(true, Ordering::SeqCst);
+                        tracing::info!(
+                            "Захват успешно переключен на монитор #{} [{:?}]: {}x{}",
+                            target_monitor, new_session.backend, new_session.width, new_session.height
                         );
 
-                        reusable_surface.store(false, Ordering::SeqCst);
-                        capture_paused.store(true, Ordering::SeqCst);
-                        video.lock().reset();
-                        stop_capture_blocking(capture_session.take()).await;
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        capture_paused.store(false, Ordering::SeqCst);
+                        // Отправляем подтверждение клиенту о новом мониторе и его разрешении на control endpoint
+                        let client_target = *supervisor_state.client_control_endpoint.read();
+                        if let Some(target_addr) = client_target {
+                            let active_sid = supervisor_state.session_id.load(Ordering::Relaxed);
+                            let (width,height) = supervisor_state.stream_size.read().fit((new_session.width,new_session.height));
+                            let ack = ControlMessage::SwitchMonitorAck {
+                                session_id: active_sid,
+                                monitor_index: target_monitor,
+                                width,
+                                height,
+                            };
+                            if let Ok(ack_pkt) = ack.to_packet() {
+                                let _ = control_socket_ack.send_to(&ack_pkt, target_addr).await;
+                            }
+                        }
 
+                        capture_session = Some(new_session);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Не удалось переключить монитор на #{}: {:?}. Возврат к монитору #{}",
+                            target_monitor, e, current_monitor
+                        );
+                        supervisor_state.target_monitor_index.store(current_monitor, Ordering::Relaxed);
                         match start_capture_blocking(
                             current_monitor,
                             !current_cursor,
-                            force_dxgi,
+                            false,
                             Arc::clone(&self.state.target_fps),
                             Arc::clone(&on_frame),
                         )
                         .await
                         {
-                            Ok(restarted) => {
+                            Ok(fallback_session) => {
                                 reusable_surface.store(
-                                    restarted.backend == CaptureBackend::Wgc,
+                                    fallback_session.backend == CaptureBackend::Wgc,
                                     Ordering::SeqCst,
                                 );
                                 supervisor_state
                                     .display_width
-                                    .store(restarted.width, Ordering::Relaxed);
+                                    .store(fallback_session.width, Ordering::Relaxed);
                                 supervisor_state
                                     .display_height
-                                    .store(restarted.height, Ordering::Relaxed);
+                                    .store(fallback_session.height, Ordering::Relaxed);
                                 sync_injector_region_blocking(
                                     &supervisor_injector,
                                     current_monitor,
-                                    restarted.width,
-                                    restarted.height,
+                                    fallback_session.width,
+                                    fallback_session.height,
                                 )
                                 .await;
-                                supervisor_state.force_keyframe.store(true, Ordering::SeqCst);
-                                last_capture_started_at = Instant::now();
                                 capture_dead = false;
-                                tracing::info!(
-                                    "Захват восстановлен после on_closed [{:?}, монитор #{}]: {}x{}",
-                                    restarted.backend,
-                                    current_monitor,
-                                    restarted.width,
-                                    restarted.height
-                                );
-                                capture_session = Some(restarted);
+                                last_capture_started_at = Instant::now();
+                                capture_session = Some(fallback_session);
                             }
-                            Err(e) => {
+                            Err(fallback_err) => {
                                 tracing::error!(
-                                    "Не удалось перезапустить захват после on_closed: {:?}. Запланирована повторная попытка.",
-                                    e
+                                    "Сбой возврата захвата на монитор #{}: {:?}. Включён режим периодического восстановления.",
+                                    current_monitor,
+                                    fallback_err
                                 );
                                 capture_dead = true;
-                                next_capture_retry = Instant::now() + Duration::from_secs(1);
+                                next_capture_retry =
+                                    Instant::now() + Duration::from_secs(1);
+                                capture_session = None;
                             }
                         }
                     }
-
-                    // 2. Динамическое переключение монитора или режима курсора
-                    let target_monitor = supervisor_state.target_monitor_index.load(Ordering::Relaxed);
-                    let target_cursor = supervisor_state.local_cursor_enabled.load(Ordering::Relaxed);
-
-                    if target_monitor != current_monitor || target_cursor != current_cursor {
-                        tracing::info!(
-                            "Динамическое переключение источника захвата: монитор #{} -> #{}, аппаратный курсор клиента: {} -> {}",
-                            current_monitor, target_monitor, current_cursor, target_cursor
+                }
+            } else if capture_dead && Instant::now() >= next_capture_retry {
+                // 3. Периодическое восстановление захвата при временной потере всех источников
+                match start_capture_blocking(
+                    current_monitor,
+                    !current_cursor,
+                    false,
+                    Arc::clone(&self.state.target_fps),
+                    Arc::clone(&on_frame),
+                )
+                .await
+                {
+                    Ok(recovered) => {
+                        reusable_surface.store(
+                            recovered.backend == CaptureBackend::Wgc,
+                            Ordering::SeqCst,
                         );
-                        // Сначала приостанавливаем обработку кадров и сбрасываем кодировщик, пока D3D11 устройство и
-                        // текстуры активной сессии захвата ещё живы (иначе nvEncUnregisterResource попадёт на освобождённые ресурсы)
-                        reusable_surface.store(false, Ordering::SeqCst);
-                        capture_paused.store(true, Ordering::SeqCst);
-                        video.lock().reset();
-                        stop_capture_blocking(capture_session.take()).await;
-
-                        // Даем 50 мс для полного завершения потока WGC и освобождения ресурсов GPU
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-
-                        // Проверяем актуальный целевой монитор после паузы (на случай серии нажатий)
-                        let target_monitor = supervisor_state.target_monitor_index.load(Ordering::Relaxed);
-                        let target_cursor = supervisor_state.local_cursor_enabled.load(Ordering::Relaxed);
-
-                        capture_paused.store(false, Ordering::SeqCst);
-                        match start_capture_blocking(
-                            target_monitor,
-                            !target_cursor,
-                            false,
-                            Arc::clone(&self.state.target_fps),
-                            Arc::clone(&on_frame),
-                        )
-                        .await
-                        {
-                            Ok(new_session) => {
-                                reusable_surface.store(
-                                    new_session.backend == CaptureBackend::Wgc,
-                                    Ordering::SeqCst,
-                                );
-                                supervisor_state.display_width.store(new_session.width, Ordering::Relaxed);
-                                supervisor_state.display_height.store(new_session.height, Ordering::Relaxed);
-                                sync_injector_region_blocking(
-                                    &supervisor_injector,
-                                    target_monitor,
-                                    new_session.width,
-                                    new_session.height,
-                                )
-                                .await;
-                                current_monitor = target_monitor;
-                                current_cursor = target_cursor;
-                                capture_dead = false;
-                                last_capture_started_at = Instant::now();
-                                supervisor_state.force_keyframe.store(true, Ordering::SeqCst);
-                                tracing::info!(
-                                    "Захват успешно переключен на монитор #{} [{:?}]: {}x{}",
-                                    target_monitor, new_session.backend, new_session.width, new_session.height
-                                );
-
-                                // Отправляем подтверждение клиенту о новом мониторе и его разрешении на control endpoint
-                                let client_target = *supervisor_state.client_control_endpoint.read();
-                                if let Some(target_addr) = client_target {
-                                    let active_sid = supervisor_state.session_id.load(Ordering::Relaxed);
-                                    let (width,height) = supervisor_state.stream_size.read().fit((new_session.width,new_session.height));
-                                    let ack = ControlMessage::SwitchMonitorAck {
-                                        session_id: active_sid,
-                                        monitor_index: target_monitor,
-                                        width,
-                                        height,
-                                    };
-                                    if let Ok(ack_pkt) = ack.to_packet() {
-                                        let _ = control_socket_ack.send_to(&ack_pkt, target_addr).await;
-                                    }
-                                }
-
-                                capture_session = Some(new_session);
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "Не удалось переключить монитор на #{}: {:?}. Возврат к монитору #{}",
-                                    target_monitor, e, current_monitor
-                                );
-                                supervisor_state.target_monitor_index.store(current_monitor, Ordering::Relaxed);
-                                match start_capture_blocking(
-                                    current_monitor,
-                                    !current_cursor,
-                                    false,
-                                    Arc::clone(&self.state.target_fps),
-                                    Arc::clone(&on_frame),
-                                )
-                                .await
-                                {
-                                    Ok(fallback_session) => {
-                                        reusable_surface.store(
-                                            fallback_session.backend == CaptureBackend::Wgc,
-                                            Ordering::SeqCst,
-                                        );
-                                        supervisor_state
-                                            .display_width
-                                            .store(fallback_session.width, Ordering::Relaxed);
-                                        supervisor_state
-                                            .display_height
-                                            .store(fallback_session.height, Ordering::Relaxed);
-                                        sync_injector_region_blocking(
-                                            &supervisor_injector,
-                                            current_monitor,
-                                            fallback_session.width,
-                                            fallback_session.height,
-                                        )
-                                        .await;
-                                        capture_dead = false;
-                                        last_capture_started_at = Instant::now();
-                                        capture_session = Some(fallback_session);
-                                    }
-                                    Err(fallback_err) => {
-                                        tracing::error!(
-                                            "Сбой возврата захвата на монитор #{}: {:?}. Включён режим периодического восстановления.",
-                                            current_monitor,
-                                            fallback_err
-                                        );
-                                        capture_dead = true;
-                                        next_capture_retry =
-                                            Instant::now() + Duration::from_secs(1);
-                                        capture_session = None;
-                                    }
-                                }
-                            }
-                        }
-                    } else if capture_dead && Instant::now() >= next_capture_retry {
-                        // 3. Периодическое восстановление захвата при временной потере всех источников
-                        match start_capture_blocking(
+                        supervisor_state
+                            .display_width
+                            .store(recovered.width, Ordering::Relaxed);
+                        supervisor_state
+                            .display_height
+                            .store(recovered.height, Ordering::Relaxed);
+                        sync_injector_region_blocking(
+                            &supervisor_injector,
                             current_monitor,
-                            !current_cursor,
-                            false,
-                            Arc::clone(&self.state.target_fps),
-                            Arc::clone(&on_frame),
+                            recovered.width,
+                            recovered.height,
                         )
-                        .await
-                        {
-                            Ok(recovered) => {
-                                reusable_surface.store(
-                                    recovered.backend == CaptureBackend::Wgc,
-                                    Ordering::SeqCst,
-                                );
-                                supervisor_state
-                                    .display_width
-                                    .store(recovered.width, Ordering::Relaxed);
-                                supervisor_state
-                                    .display_height
-                                    .store(recovered.height, Ordering::Relaxed);
-                                sync_injector_region_blocking(
-                                    &supervisor_injector,
-                                    current_monitor,
-                                    recovered.width,
-                                    recovered.height,
-                                )
-                                .await;
-                                supervisor_state.force_keyframe.store(true, Ordering::SeqCst);
-                                capture_dead = false;
-                                last_capture_started_at = Instant::now();
-                                tracing::info!(
-                                    "Захват экрана восстановлен после сбоя [{:?}, монитор #{}]: {}x{}",
-                                    recovered.backend,
-                                    current_monitor,
-                                    recovered.width,
-                                    recovered.height
-                                );
-                                capture_session = Some(recovered);
-                            }
-                            Err(e) => {
-                                tracing::debug!(
-                                    "Повторная попытка восстановления захвата (монитор #{}) не удалась: {:?}",
-                                    current_monitor,
-                                    e
-                                );
-                                next_capture_retry = Instant::now() + Duration::from_secs(2);
-                            }
-                        }
+                        .await;
+                        supervisor_state.force_keyframe.store(true, Ordering::SeqCst);
+                        capture_dead = false;
+                        last_capture_started_at = Instant::now();
+                        tracing::info!(
+                            "Захват экрана восстановлен после сбоя [{:?}, монитор #{}]: {}x{}",
+                            recovered.backend,
+                            current_monitor,
+                            recovered.width,
+                            recovered.height
+                        );
+                        capture_session = Some(recovered);
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "Повторная попытка восстановления захвата (монитор #{}) не удалась: {:?}",
+                            current_monitor,
+                            e
+                        );
+                        next_capture_retry = Instant::now() + Duration::from_secs(2);
                     }
                 }
             }
@@ -1557,6 +1804,21 @@ impl RemoteWardHost {
         capture_paused.store(true, Ordering::SeqCst);
         video.lock().reset();
         stop_capture_blocking(capture_session.take()).await;
+        if virtual_display.lock().is_virtual_active() {
+            let vd_shutdown = Arc::clone(&virtual_display);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(err) = vd_shutdown.lock().disable_privacy_display() {
+                    tracing::error!(
+                        "Ошибка восстановления физических мониторов при остановке сервера: {}",
+                        err
+                    );
+                }
+            })
+            .await;
+        }
+        self.state
+            .privacy_display_enabled
+            .store(false, Ordering::SeqCst);
         // Освобождаем последний отправитель video-sender канала (on_frame + sender_tx) до join.
         drop(on_frame);
         drop(sender_tx);
@@ -1837,6 +2099,70 @@ fn start_congestion(state: &ServerState, initial_bitrate: u32) {
     state
         .target_bitrate_kbps
         .store(initial_bitrate, Ordering::SeqCst);
+}
+
+async fn resolve_physical_monitor_index(preferred: u32) -> u32 {
+    let count = tokio::task::spawn_blocking(ScreenCaptureSession::enumerate_monitors)
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .map(|list| list.len() as u32)
+        .unwrap_or(1)
+        .max(1);
+    preferred % count
+}
+
+async fn start_capture_after_topology_change(
+    monitor_index: u32,
+    with_cursor: bool,
+    target_fps: Arc<AtomicU32>,
+    on_frame: FrameCallback,
+) -> Result<ScreenCaptureSession, host_capture::CaptureError> {
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match start_capture_blocking(
+            monitor_index,
+            with_cursor,
+            false,
+            Arc::clone(&target_fps),
+            Arc::clone(&on_frame),
+        )
+        .await
+        {
+            Ok(sess) => return Ok(sess),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 5 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+            }
+        }
+    }
+    Err(last_err.expect("at least one attempt ran"))
+}
+
+async fn send_privacy_ack(
+    state: &ServerState,
+    socket: &UdpSocket,
+    session_id: u64,
+    enabled: bool,
+    width: u32,
+    height: u32,
+    error: Option<String>,
+) {
+    let Some(target_addr) = *state.client_control_endpoint.read() else {
+        return;
+    };
+    let ack = ControlMessage::PrivacyDisplayAck {
+        session_id,
+        enabled,
+        width,
+        height,
+        error,
+    };
+    if let Ok(pkt) = ack.to_packet() {
+        let _ = socket.send_to(&pkt, target_addr).await;
+    }
 }
 
 async fn start_capture_blocking(

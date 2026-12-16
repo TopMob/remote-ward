@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 use windows::core::{GUID, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX,
-    WAVEFORMATEXTENSIBLE,
+    eCapture, eCommunications, eConsole, eRender, IAudioCaptureClient, IAudioClient,
+    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_E_DEVICE_INVALIDATED,
+    AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -358,13 +358,35 @@ enum SessionOutcome {
     Fatal(Box<dyn std::error::Error + Send + Sync>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureSource {
+    SystemLoopback,
+    Microphone,
+}
+
+impl CaptureSource {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::SystemLoopback => "WASAPI Loopback",
+            Self::Microphone => "WASAPI Mic",
+        }
+    }
+
+    const fn thread_name(self) -> &'static str {
+        match self {
+            Self::SystemLoopback => "audio-capture",
+            Self::Microphone => "mic-capture",
+        }
+    }
+}
+
 pub struct WasapiAudioCapture {
     is_running: Arc<AtomicBool>,
     thread_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl WasapiAudioCapture {
-    /// Запуск фонового потока захвата звука Windows
+    /// Запуск фонового потока захвата системного звука Windows
     pub fn start<F>(callback: F) -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
     where
         F: FnMut(&[u8], u64) + Send + 'static,
@@ -372,11 +394,35 @@ impl WasapiAudioCapture {
         Self::start_with_active_check(|| true, callback)
     }
 
+    /// Запуск фонового потока захвата микрофона Windows (48 кГц стерео PCM16)
+    pub fn start_microphone<A, F>(
+        is_active: A,
+        callback: F,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
+    where
+        A: FnMut() -> bool + Send + 'static,
+        F: FnMut(&[u8], u64) + Send + 'static,
+    {
+        Self::start_internal(CaptureSource::Microphone, is_active, callback)
+    }
+
     /// Запуск фонового потока захвата звука Windows с проверкой активности клиента.
     ///
     /// Когда `is_active()` возвращает `false`, устаревшие WASAPI-пакеты сбрасываются через
     /// `ReleaseBuffer` без декодирования/ресемплинга PCM.
     pub fn start_with_active_check<A, F>(
+        is_active: A,
+        callback: F,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
+    where
+        A: FnMut() -> bool + Send + 'static,
+        F: FnMut(&[u8], u64) + Send + 'static,
+    {
+        Self::start_internal(CaptureSource::SystemLoopback, is_active, callback)
+    }
+
+    fn start_internal<A, F>(
+        source: CaptureSource,
         mut is_active: A,
         mut callback: F,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
@@ -388,14 +434,17 @@ impl WasapiAudioCapture {
         let is_running_clone = Arc::clone(&is_running);
 
         let thread_handle = std::thread::Builder::new()
-            .name("audio-capture".into())
+            .name(source.thread_name().into())
             .spawn(move || {
                 let _com_guard = ComInitGuard::init_mta();
 
-                if let Err(e) =
-                    Self::run_capture_loop(&is_running_clone, &mut is_active, &mut callback)
-                {
-                    tracing::warn!("Цикл захвата аудио WASAPI завершен с ошибкой: {:?}", e);
+                if let Err(e) = Self::run_capture_loop(
+                    source,
+                    &is_running_clone,
+                    &mut is_active,
+                    &mut callback,
+                ) {
+                    tracing::warn!("Цикл захвата {} завершен с ошибкой: {:?}", source.label(), e);
                 }
             })?;
 
@@ -406,6 +455,7 @@ impl WasapiAudioCapture {
     }
 
     fn run_capture_loop<A, F>(
+        source: CaptureSource,
         is_running: &AtomicBool,
         is_active: &mut A,
         callback: &mut F,
@@ -422,6 +472,7 @@ impl WasapiAudioCapture {
 
         while is_running.load(Ordering::Relaxed) {
             match Self::capture_wasapi_session(
+                source,
                 is_running,
                 start_instant,
                 &mut stereo_i16_buf,
@@ -438,15 +489,18 @@ impl WasapiAudioCapture {
                         consecutive_failures += 1;
                         if consecutive_failures >= MAX_CONSECUTIVE_REINIT_FAILURES {
                             return Err(format!(
-                                "WASAPI Loopback: превышен лимит повторных инициализаций ({}): {}",
-                                MAX_CONSECUTIVE_REINIT_FAILURES, reason
+                                "{}: превышен лимит повторных инициализаций ({}): {}",
+                                source.label(),
+                                MAX_CONSECUTIVE_REINIT_FAILURES,
+                                reason
                             )
                             .into());
                         }
                     }
 
                     tracing::warn!(
-                        "WASAPI Loopback переинициализация через {} мс ({})",
+                        "{} переинициализация через {} мс ({})",
+                        source.label(),
                         backoff_ms,
                         reason
                     );
@@ -467,6 +521,7 @@ impl WasapiAudioCapture {
     }
 
     fn capture_wasapi_session<A, F>(
+        source: CaptureSource,
         is_running: &AtomicBool,
         start_instant: Instant,
         stereo_i16_buf: &mut Vec<i16>,
@@ -489,7 +544,15 @@ impl WasapiAudioCapture {
                     Err(e) => return SessionOutcome::Fatal(Box::new(e)),
                 };
 
-            let device = match enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
+            let device_res = match source {
+                CaptureSource::SystemLoopback => {
+                    enumerator.GetDefaultAudioEndpoint(eRender, eConsole)
+                }
+                CaptureSource::Microphone => enumerator
+                    .GetDefaultAudioEndpoint(eCapture, eCommunications)
+                    .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)),
+            };
+            let device = match device_res {
                 Ok(d) => d,
                 Err(e) if is_recoverable_wasapi_hresult(e.code()) => {
                     return SessionOutcome::Reinitialize {
@@ -539,11 +602,15 @@ impl WasapiAudioCapture {
 
             // Буфер на 20 мс (200 000 сотен наносекунд = 20 мс)
             let buffer_duration = 200_000i64;
+            let base_flags = match source {
+                CaptureSource::SystemLoopback => AUDCLNT_STREAMFLAGS_LOOPBACK,
+                CaptureSource::Microphone => 0,
+            };
             let mut event_enabled = event_guard.is_some();
             let stream_flags = if event_enabled {
-                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                base_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
             } else {
-                AUDCLNT_STREAMFLAGS_LOOPBACK
+                base_flags
             };
 
             if let Err(e) = audio_client.Initialize(
@@ -562,13 +629,14 @@ impl WasapiAudioCapture {
                 }
                 if event_enabled {
                     tracing::debug!(
-                        "WASAPI Initialize с AUDCLNT_STREAMFLAGS_EVENTCALLBACK отклонён ({:?}), откат на polling",
+                        "{} Initialize с AUDCLNT_STREAMFLAGS_EVENTCALLBACK отклонён ({:?}), откат на polling",
+                        source.label(),
                         e.code()
                     );
                     event_enabled = false;
                     if let Err(e2) = audio_client.Initialize(
                         AUDCLNT_SHAREMODE_SHARED,
-                        AUDCLNT_STREAMFLAGS_LOOPBACK,
+                        base_flags,
                         buffer_duration,
                         0,
                         pwfx_ptr,

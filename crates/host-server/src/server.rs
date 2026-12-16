@@ -119,9 +119,11 @@ pub struct ServerState {
     pub display_height: Arc<AtomicU32>,
     pub target_monitor_index: Arc<AtomicU32>,
     pub local_cursor_enabled: Arc<AtomicBool>,
+    pub host_audio_enabled: Arc<AtomicBool>,
     pub privacy_display_enabled: Arc<AtomicBool>,
     pub privacy_request: Arc<Mutex<Option<PrivacyDisplayRequest>>>,
     pub privacy_notify: Arc<tokio::sync::Notify>,
+    pub virtual_mic: Arc<Mutex<Option<crate::mic_output::VirtualMicPlayer>>>,
     pub congestion: Arc<RwLock<CongestionController>>,
 }
 
@@ -232,6 +234,7 @@ fn prepare_session(
     *state.selected_codec.write() = codec;
     start_congestion(state, bitrate_kbps);
     state.target_fps.store(fps, Ordering::Relaxed);
+    state.host_audio_enabled.store(true, Ordering::Release);
     state.force_keyframe.store(true, Ordering::Release);
     state.session_id.store(sid, Ordering::Release);
     Ok((sid, codec, w, h))
@@ -277,9 +280,11 @@ impl RemoteWardHost {
             display_height: Arc::new(AtomicU32::new(0)),
             target_monitor_index: Arc::new(AtomicU32::new(config.monitor_index)),
             local_cursor_enabled: Arc::new(AtomicBool::new(false)),
+            host_audio_enabled: Arc::new(AtomicBool::new(true)),
             privacy_display_enabled: Arc::new(AtomicBool::new(false)),
             privacy_request: Arc::new(Mutex::new(None)),
             privacy_notify: Arc::new(tokio::sync::Notify::new()),
+            virtual_mic: Arc::new(Mutex::new(None)),
             congestion,
         });
 
@@ -484,11 +489,11 @@ impl RemoteWardHost {
             std::thread::Builder::new()
                 .name("hole-punch".into())
                 .spawn(move || {
-                    let mut punch_buf = [0u8; 128];
+                    let mut punch_buf = [0u8; 2048];
                     while state_punch.is_running.load(Ordering::Relaxed) {
                         if let Ok((len, src)) = video_socket_punch.recv_from(&mut punch_buf) {
                             if len >= core_protocol::DatagramHeader::SIZE {
-                                if let Ok((hdr, _)) =
+                                if let Ok((hdr, payload)) =
                                     core_protocol::DatagramHeader::parse(&punch_buf[..len])
                                 {
                                     if hdr.flags & core_protocol::flags::HOLE_PUNCH != 0 {
@@ -517,6 +522,35 @@ impl RemoteWardHost {
                                                 state_punch
                                                     .force_keyframe
                                                     .store(true, Ordering::SeqCst);
+                                            }
+                                        }
+                                    } else if matches!(
+                                        hdr.get_channel(),
+                                        Ok(core_protocol::ChannelId::AudioClientToHost)
+                                    ) {
+                                        let expected_sid =
+                                            state_punch.session_id.load(Ordering::Acquire);
+                                        if expected_sid != 0
+                                            && hdr.get_session_id() == expected_sid
+                                        {
+                                            let media_ep = *state_punch.client_endpoint.read();
+                                            let ctrl_ep =
+                                                *state_punch.client_control_endpoint.read();
+                                            if is_exact_endpoint(media_ep, src)
+                                                || should_accept_hole_punch(
+                                                    expected_sid,
+                                                    hdr.get_session_id(),
+                                                    ctrl_ep,
+                                                    src,
+                                                )
+                                            {
+                                                let aligned_len = payload.len() & !3;
+                                                if aligned_len > 0 {
+                                                    let guard = state_punch.virtual_mic.lock();
+                                                    if let Some(ref mic) = *guard {
+                                                        mic.queue_pcm(&payload[..aligned_len]);
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -968,6 +1002,74 @@ impl RemoteWardHost {
                                         state.local_cursor_enabled.store(enabled, Ordering::SeqCst);
                                     }
 
+                                    ControlMessage::SetHostAudioEnabled { enabled, .. }
+                                        if is_authorized_session =>
+                                    {
+                                        tracing::info!(
+                                            "Клиент установил отправку системного звука хоста: {}",
+                                            enabled
+                                        );
+                                        state.host_audio_enabled.store(enabled, Ordering::SeqCst);
+                                    }
+
+                                    ControlMessage::SetMicEnabled { enabled, .. }
+                                        if is_authorized_session =>
+                                    {
+                                        let (ack_enabled, ack_err) = if enabled {
+                                            let already_active = state.virtual_mic.lock().is_some();
+                                            if already_active {
+                                                (true, None)
+                                            } else {
+                                                match tokio::task::spawn_blocking(
+                                                    crate::mic_output::VirtualMicPlayer::start,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(Ok(player)) => {
+                                                        tracing::info!(
+                                                            "Виртуальный микрофон хоста активирован ({})",
+                                                            player.device_name()
+                                                        );
+                                                        *state.virtual_mic.lock() = Some(player);
+                                                        (true, None)
+                                                    }
+                                                    Ok(Err(err)) => {
+                                                        tracing::warn!(
+                                                            "Не удалось включить виртуальный микрофон хоста: {}",
+                                                            err
+                                                        );
+                                                        (false, Some(err))
+                                                    }
+                                                    Err(e) => (
+                                                        false,
+                                                        Some(format!("spawn_blocking failed: {e}")),
+                                                    ),
+                                                }
+                                            }
+                                        } else {
+                                            let prev = state.virtual_mic.lock().take();
+                                            if prev.is_some() {
+                                                let _ = tokio::task::spawn_blocking(move || {
+                                                    drop(prev);
+                                                })
+                                                .await;
+                                                tracing::info!(
+                                                    "Виртуальный микрофон хоста отключён"
+                                                );
+                                            }
+                                            (false, None)
+                                        };
+
+                                        let ack = ControlMessage::MicStatusAck {
+                                            session_id: active_sid,
+                                            enabled: ack_enabled,
+                                            error: ack_err,
+                                        };
+                                        if let Ok(pkt) = ack.to_packet() {
+                                            let _ = socket.send_to(&pkt, src).await;
+                                        }
+                                    }
+
                                     ControlMessage::Disconnect { reason, .. }
                                         if is_authorized_session =>
                                     {
@@ -995,6 +1097,7 @@ impl RemoteWardHost {
                                         if disconnected {
                                             reset_session_congestion(&state);
                                             injector.release_all();
+                                            *state.virtual_mic.lock() = None;
                                             state.privacy_notify.notify_one();
                                         }
                                     }
@@ -1146,8 +1249,12 @@ impl RemoteWardHost {
             move || {
                 state_audio_active.session_id.load(Ordering::Relaxed) != 0
                     && state_audio_active.client_endpoint.read().is_some()
+                    && state_audio_active.host_audio_enabled.load(Ordering::Relaxed)
             },
             move |pcm_data, timestamp_us| {
+                if !state_audio.host_audio_enabled.load(Ordering::Relaxed) {
+                    return;
+                }
                 if let Some(target_addr) = *state_audio.client_endpoint.read() {
                     let active_sid = state_audio.session_id.load(Ordering::Relaxed);
                     send_audio_pcm_chunked(
@@ -2105,6 +2212,7 @@ fn try_expire_session_atomic(state: &ServerState, timed_out_sid: u64, timeout: D
 
     *state.client_endpoint.write() = None;
     *state.client_control_endpoint.write() = None;
+    *state.virtual_mic.lock() = None;
     reset_session_congestion(state);
     true
 }

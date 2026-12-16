@@ -33,6 +33,7 @@ pub enum PacketError {
 pub enum ChannelId {
     Video = 0,
     AudioHostToClient = 1,
+    AudioClientToHost = 2,
     Input = 3,
 }
 
@@ -43,6 +44,7 @@ impl TryFrom<u8> for ChannelId {
         match val {
             0 => Ok(Self::Video),
             1 => Ok(Self::AudioHostToClient),
+            2 => Ok(Self::AudioClientToHost),
             3 => Ok(Self::Input),
             unknown => Err(PacketError::UnknownChannel(unknown)),
         }

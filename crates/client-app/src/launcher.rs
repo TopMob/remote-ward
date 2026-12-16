@@ -30,11 +30,21 @@ pub enum LauncherAction {
     Disconnect,
     SwitchMonitor,
     TogglePrivacyDisplay,
+    ToggleMic,
     ToggleHostServer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum PrivacyDisplayState {
+    #[default]
+    Off,
+    Switching,
+    On,
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum MicState {
     #[default]
     Off,
     Switching,
@@ -81,6 +91,7 @@ pub struct LauncherUI {
     pub log_filter: String,
     pub tearing_supported: bool,
     pub privacy_display_state: PrivacyDisplayState,
+    pub mic_state: MicState,
 }
 
 impl LauncherUI {
@@ -115,6 +126,7 @@ impl LauncherUI {
             log_filter: String::new(),
             tearing_supported: true,
             privacy_display_state: PrivacyDisplayState::Off,
+            mic_state: MicState::Off,
         }
     }
 
@@ -904,14 +916,46 @@ impl LauncherUI {
             ui.add_space(12.0);
             theme::card(theme::CARD_PADDING).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(theme::section_title("Прочее"));
+                ui.label(theme::section_title("Передача по сети (экономия трафика)"));
                 ui.add_space(8.0);
                 if ui
-                    .checkbox(&mut config.clipboard, "Общий буфер обмена")
+                    .checkbox(
+                        &mut config.audio_enabled,
+                        "Системный звук с хоста (~1.6 Мбит/с)",
+                    )
+                    .on_hover_text("При выключении хост прекращает отправку аудиопотока по сети.")
                     .changed()
                 {
                     config.save();
                 }
+                if ui
+                    .checkbox(
+                        &mut config.mic_auto_enable,
+                        "Авто-включение микрофона (~1.6 Мбит/с)",
+                    )
+                    .on_hover_text("Автоматически запускать передачу микрофона с этого устройства при подключении.")
+                    .changed()
+                {
+                    config.save();
+                }
+                if ui
+                    .checkbox(&mut config.clipboard, "Общий буфер обмена")
+                    .on_hover_text("Синхронизация текста между буфером обмена клиента и хоста.")
+                    .changed()
+                {
+                    config.save();
+                }
+                ui.add_space(6.0);
+                let overhead_mbps = if config.audio_enabled { 1.6 } else { 0.0 }
+                    + if config.mic_auto_enable { 1.6 } else { 0.0 };
+                ui.label(
+                    RichText::new(format!(
+                        "Доп. нагрузка сверх видео: ~{:.1} Мбит/с",
+                        overhead_mbps
+                    ))
+                    .size(12.0)
+                    .color(theme::TEXT_DIM),
+                );
             });
         });
     }
@@ -1080,15 +1124,6 @@ impl LauncherUI {
                         config.save();
                     }
                 });
-
-                ui.add_space(12.0);
-
-                if ui
-                    .checkbox(&mut config.audio_enabled, "Передавать звук")
-                    .changed()
-                {
-                    config.save();
-                }
             });
     }
 
@@ -1347,6 +1382,40 @@ impl LauncherUI {
                                 action = LauncherAction::TogglePrivacyDisplay;
                             }
 
+                            let is_mic_switching =
+                                matches!(self.mic_state, MicState::Switching);
+                            let (mic_label, mic_fill, mic_tooltip) = match self.mic_state {
+                                MicState::On => (
+                                    "Микрофон: Вкл",
+                                    theme::ACCENT,
+                                    "Передача микрофона с этого устройства на виртуальный аудиовход хоста активна (нажмите, чтобы выключить)",
+                                ),
+                                MicState::Switching => (
+                                    "Микрофон...",
+                                    theme::SURFACE_HI,
+                                    "Подключение виртуального аудиовхода на хосте...",
+                                ),
+                                MicState::Off | MicState::Error(_) => (
+                                    "Микрофон: Выкл",
+                                    theme::SURFACE_HI,
+                                    "Передавать микрофон с этого устройства на виртуальный аудиовход (VB-Cable) на хосте",
+                                ),
+                            };
+                            let mic_btn = ui
+                                .add_enabled(
+                                    !is_mic_switching,
+                                    egui::Button::new(
+                                        RichText::new(mic_label)
+                                            .size(11.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(mic_fill),
+                                )
+                                .on_hover_text(mic_tooltip);
+                            if mic_btn.clicked() {
+                                action = LauncherAction::ToggleMic;
+                            }
+
                             if ui
                                 .button(RichText::new("Скрыть (Esc)").size(11.0))
                                 .clicked()
@@ -1371,6 +1440,14 @@ impl LauncherUI {
                             ui.checkbox(&mut self.relative_mouse, "Игровая мышь (Raw Input)")
                                 .on_hover_text("Для рабочего стола отключите режим. Изменение вступит в силу после закрытия HUD.");
                             if let PrivacyDisplayState::Error(ref err) = self.privacy_display_state {
+                                ui.add_space(12.0);
+                                ui.label(
+                                    RichText::new(err)
+                                        .size(11.0)
+                                        .color(theme::DANGER),
+                                );
+                            }
+                            if let MicState::Error(ref err) = self.mic_state {
                                 ui.add_space(12.0);
                                 ui.label(
                                     RichText::new(err)

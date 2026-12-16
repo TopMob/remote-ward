@@ -279,6 +279,22 @@ pub enum ControlMessage {
         height: u32,
         error: Option<String>,
     },
+    /// Запрос включения/выключения передачи микрофона клиента на виртуальный аудиовход хоста
+    SetMicEnabled {
+        session_id: u64,
+        enabled: bool,
+    },
+    /// Подтверждение состояния виртуального аудиовхода (микрофона) на хосте
+    MicStatusAck {
+        session_id: u64,
+        enabled: bool,
+        error: Option<String>,
+    },
+    /// Включение/выключение отправки системного звука с хоста клиенту
+    SetHostAudioEnabled {
+        session_id: u64,
+        enabled: bool,
+    },
 }
 
 impl ControlMessage {
@@ -354,6 +370,9 @@ impl ControlMessage {
             Self::SwitchMonitorAck { session_id, .. } => Some(*session_id),
             Self::SetPrivacyDisplay { session_id, .. } => Some(*session_id),
             Self::PrivacyDisplayAck { session_id, .. } => Some(*session_id),
+            Self::SetMicEnabled { session_id, .. } => Some(*session_id),
+            Self::MicStatusAck { session_id, .. } => Some(*session_id),
+            Self::SetHostAudioEnabled { session_id, .. } => Some(*session_id),
             Self::Clipboard { session_id, .. } | Self::SetLocalCursor { session_id, .. } => {
                 Some(*session_id)
             }

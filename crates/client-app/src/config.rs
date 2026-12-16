@@ -106,6 +106,8 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub audio_enabled: bool,
     #[serde(default)]
+    pub mic_auto_enable: bool,
+    #[serde(default)]
     pub auth_token: u64,
 }
 
@@ -125,6 +127,7 @@ impl Default for AppConfig {
             fastsync_tearing: true,
             selected_monitor: 0,
             audio_enabled: true,
+            mic_auto_enable: false,
             clipboard: false,
             menu_binding: None,
             monitor_binding: None,

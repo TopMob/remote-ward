@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::AppConfig;
 use crate::decoder::{rank_routes, DecodedFrameOutput, DecoderProbe, MftVideoDecoder};
-use crate::launcher::{LauncherAction, LauncherUI, PrivacyDisplayState};
+use crate::launcher::{LauncherAction, LauncherUI, MicState, PrivacyDisplayState};
 use core_protocol::{
     ButtonState, ClientHello, ControlMessage, InputEvent, InputPacket, MouseButton, VideoCodec,
 };
@@ -136,6 +136,8 @@ pub struct StreamingSession {
     pub current_monitor_shared: Arc<AtomicU32>,
     pub display_mode_1to1: (u32, u32, u32),
     pub privacy_display_state: Arc<parking_lot::Mutex<(PrivacyDisplayState, Option<Instant>)>>,
+    pub mic_state: Arc<parking_lot::Mutex<(MicState, Option<Instant>)>>,
+    pub mic_capture: Arc<parking_lot::Mutex<Option<host_server::WasapiAudioCapture>>>,
     pub disconnect_reason: Arc<parking_lot::Mutex<Option<String>>>,
 }
 
@@ -197,10 +199,45 @@ impl StreamingSession {
             refresh_rate,
         });
     }
+
+    fn current_mic_state(&self) -> MicState {
+        let mut guard = self.mic_state.lock();
+        if matches!(guard.0, MicState::Switching) {
+            if let Some(since) = guard.1 {
+                if since.elapsed() >= Duration::from_secs(5) {
+                    guard.0 = MicState::Error(
+                        "Таймаут ответа сервера при включении микрофона".into(),
+                    );
+                    guard.1 = None;
+                }
+            }
+        }
+        guard.0.clone()
+    }
+
+    fn toggle_mic(&self) {
+        let mut guard = self.mic_state.lock();
+        if matches!(guard.0, MicState::Switching) {
+            return;
+        }
+        let enable = !matches!(guard.0, MicState::On);
+        guard.0 = MicState::Switching;
+        guard.1 = Some(Instant::now());
+        drop(guard);
+
+        if !enable {
+            *self.mic_capture.lock() = None;
+        }
+        let _ = self.control_tx.send(ControlMessage::SetMicEnabled {
+            session_id: self.session_id,
+            enabled: enable,
+        });
+    }
 }
 
 impl Drop for StreamingSession {
     fn drop(&mut self) {
+        *self.mic_capture.lock() = None;
         self.is_running.store(false, Ordering::SeqCst);
         self.cancel_notify.notify_waiters();
     }
@@ -652,6 +689,10 @@ impl RemoteWardClientApp {
             .session
             .as_ref()
             .map_or(PrivacyDisplayState::Off, |s| s.current_privacy_state());
+        self.launcher_ui.mic_state = self
+            .session
+            .as_ref()
+            .map_or(MicState::Off, |s| s.current_mic_state());
         let mut hud_action = LauncherAction::None;
         let mut overlay_draw_data = None;
         let rtt = self.session.as_ref().map_or(0.0, |s| {
@@ -720,6 +761,7 @@ impl RemoteWardClientApp {
         self.launcher_ui.connecting_addr = None;
         self.launcher_ui.show_overlay = false;
         self.launcher_ui.privacy_display_state = PrivacyDisplayState::Off;
+        self.launcher_ui.mic_state = MicState::Off;
 
         self.set_fullscreen_mode(false);
 
@@ -1218,6 +1260,12 @@ impl ApplicationHandler for RemoteWardClientApp {
                     LauncherAction::TogglePrivacyDisplay => {
                         if let Some(session) = &app.session {
                             session.toggle_privacy_display();
+                        }
+                        false
+                    }
+                    LauncherAction::ToggleMic => {
+                        if let Some(session) = &app.session {
+                            session.toggle_mic();
                         }
                         false
                     }
@@ -1984,6 +2032,12 @@ async fn spawn_streaming_pipeline(
         None::<Instant>,
     )));
     let privacy_display_ctrl = Arc::clone(&privacy_display_state);
+    let mic_state = Arc::new(parking_lot::Mutex::new((MicState::Off, None::<Instant>)));
+    let mic_state_ctrl = Arc::clone(&mic_state);
+    let mic_capture: Arc<parking_lot::Mutex<Option<host_server::WasapiAudioCapture>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let mic_capture_ctrl = Arc::clone(&mic_capture);
+    let mic_video_socket = Arc::clone(&video_socket);
     let disconnect_reason = Arc::new(parking_lot::Mutex::new(None::<String>));
     let disconnect_reason_ctrl = Arc::clone(&disconnect_reason);
 
@@ -2069,6 +2123,66 @@ async fn spawn_streaming_pipeline(
                                     {
                                         let _ = monitor_resize_tx.send((width, height));
                                     }
+                                }
+                            }
+                            ControlMessage::MicStatusAck { enabled, error, .. } => {
+                                if enabled && error.is_none() {
+                                    let sock = Arc::clone(&mic_video_socket);
+                                    let is_run = Arc::clone(&is_running_ctrl_rx);
+                                    let mut seq = 0u32;
+                                    let mut pkt_buf = [0u8; core_protocol::DatagramHeader::SIZE + 1360];
+                                    let hdr_len = core_protocol::DatagramHeader::SIZE;
+                                    match host_server::WasapiAudioCapture::start_microphone(
+                                        move || is_run.load(Ordering::Acquire),
+                                        move |pcm, ts_us| {
+                                            let chunk_len = pcm.len().min(1360);
+                                            if chunk_len == 0 {
+                                                return;
+                                            }
+                                            seq = seq.wrapping_add(1);
+                                            let hdr = core_protocol::DatagramHeader::new(
+                                                session_id,
+                                                core_protocol::ChannelId::AudioClientToHost,
+                                                0,
+                                                seq,
+                                                0,
+                                                1,
+                                                ts_us,
+                                                chunk_len as u16,
+                                            );
+                                            pkt_buf[..hdr_len].copy_from_slice(hdr.as_bytes());
+                                            pkt_buf[hdr_len..hdr_len + chunk_len]
+                                                .copy_from_slice(&pcm[..chunk_len]);
+                                            let _ = sock.send_to(
+                                                &pkt_buf[..hdr_len + chunk_len],
+                                                host_video_addr,
+                                            );
+                                        },
+                                    ) {
+                                        Ok(cap) => {
+                                            *mic_capture_ctrl.lock() = Some(cap);
+                                            let mut guard = mic_state_ctrl.lock();
+                                            guard.0 = MicState::On;
+                                            guard.1 = None;
+                                        }
+                                        Err(e) => {
+                                            *mic_capture_ctrl.lock() = None;
+                                            let mut guard = mic_state_ctrl.lock();
+                                            guard.0 = MicState::Error(format!(
+                                                "Не удалось открыть микрофон на клиенте: {e}"
+                                            ));
+                                            guard.1 = None;
+                                        }
+                                    }
+                                } else {
+                                    *mic_capture_ctrl.lock() = None;
+                                    let mut guard = mic_state_ctrl.lock();
+                                    guard.1 = None;
+                                    guard.0 = if let Some(err) = error {
+                                        MicState::Error(err)
+                                    } else {
+                                        MicState::Off
+                                    };
                                 }
                             }
                             ControlMessage::Pong {
@@ -2427,7 +2541,7 @@ async fn spawn_streaming_pipeline(
         target_fps.max(60)
     };
 
-    Ok(StreamingSession {
+    let session = StreamingSession {
         session_id,
         input_tx,
         control_tx: control_cmd_tx,
@@ -2442,8 +2556,22 @@ async fn spawn_streaming_pipeline(
         current_monitor_shared,
         display_mode_1to1: (display.0, display.1, refresh_1to1),
         privacy_display_state,
+        mic_state,
+        mic_capture,
         disconnect_reason,
-    })
+    };
+
+    if !config.audio_enabled {
+        let _ = session.control_tx.send(ControlMessage::SetHostAudioEnabled {
+            session_id,
+            enabled: false,
+        });
+    }
+    if config.mic_auto_enable {
+        session.toggle_mic();
+    }
+
+    Ok(session)
 }
 
 fn client_event_loop(

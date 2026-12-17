@@ -11,6 +11,7 @@ use crate::decoder::DecoderProbe;
 use std::sync::Arc;
 use crate::discovery::{DiscoveredHost, LanDiscovery};
 use crate::theme;
+use crate::windows_startup::Registration;
 use egui::{Color32, RichText, Stroke};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Instant;
@@ -28,6 +29,10 @@ pub enum LauncherAction {
     None,
     Connect(String),
     Disconnect,
+    Retry,
+    HideLauncher,
+    Exit,
+    SetWindowsStartup(bool),
     SwitchMonitor,
     TogglePrivacyDisplay,
     ToggleMic,
@@ -55,6 +60,8 @@ pub enum MicState {
 #[derive(Debug, Clone)]
 pub struct HostLiveInfo {
     pub is_running: bool,
+    pub(crate) is_stopping: bool,
+    pub(crate) is_ready: bool,
     pub client_addr: Option<SocketAddr>,
     pub public_addr: Option<SocketAddr>,
     pub frames_streamed: u64,
@@ -79,6 +86,11 @@ pub struct LauncherUI {
     pub show_overlay: bool,
     pub relative_mouse: bool,
     pub connecting_addr: Option<String>,
+    pub(crate) retry_target: Option<String>,
+    pub(crate) startup_registration: Option<Registration>,
+    pub(crate) startup_error: Option<String>,
+    pub(crate) tray_error: Option<String>,
+    pub(crate) host_error: Option<String>,
     pub copied_ip_at: Option<Instant>,
     pub copied_wan_at: Option<Instant>,
     pub copied_vpn_at: Option<Instant>,
@@ -114,6 +126,11 @@ impl LauncherUI {
             show_overlay: false,
             relative_mouse: true,
             connecting_addr: None,
+            retry_target: None,
+            startup_registration: None,
+            startup_error: None,
+            tray_error: None,
+            host_error: None,
             copied_ip_at: None,
             copied_wan_at: None,
             copied_vpn_at: None,
@@ -184,6 +201,7 @@ impl LauncherUI {
     /// Отрисовка основного окна лаунчера с боковой панелью навигации (Parsec / Moonlight style)
     pub fn draw_launcher(&mut self, ctx: &egui::Context, config: &mut AppConfig) -> LauncherAction {
         let mut action = LauncherAction::None;
+        let mut sidebar_action = LauncherAction::None;
 
         if matches!(
             self.active_tab,
@@ -272,16 +290,22 @@ impl LauncherUI {
                             }
                         }
                     }
-                    if self.active_tab != LauncherTab::Host
-                        && self.host_server_info.as_ref().is_some_and(|h| h.is_running)
-                    {
-                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                        if ui.button("Выход").clicked() {
+                            sidebar_action = LauncherAction::Exit;
+                        }
+                        if ui.add_enabled(self.connecting_addr.is_none(), egui::Button::new("Свернуть в трей")).clicked() {
+                            sidebar_action = LauncherAction::HideLauncher;
+                        }
+                        if self.active_tab != LauncherTab::Host
+                            && self.host_server_info.as_ref().is_some_and(|h| h.is_running && h.is_ready)
+                        {
                             ui.horizontal(|ui| {
                                 draw_status_dot(ui, theme::SUCCESS, 4.0);
                                 ui.label(RichText::new("Хост активен").color(theme::SUCCESS));
                             });
-                        });
-                    }
+                        }
+                    });
                 });
             });
 
@@ -291,22 +315,29 @@ impl LauncherUI {
                     .fill(theme::BG)
                     .inner_margin(egui::Margin::symmetric(28.0, 24.0)),
             )
-            .show(ctx, |ui| match self.active_tab {
-                LauncherTab::Connect => {
-                    action = self.draw_client_tab(ui, config);
+            .show(ctx, |ui| {
+                for message in [&self.tray_error, &self.host_error, &self.startup_error].into_iter().flatten() {
+                    theme::banner(theme::DANGER).show(ui, |ui| { ui.label(message); });
                 }
-                LauncherTab::Host => {
-                    action = self.draw_host_tab(ui, config);
-                }
-                LauncherTab::Settings => {
-                    self.draw_settings_tab(ui, config);
-                }
-                LauncherTab::Diagnostics => {
-                    self.draw_diagnostics_tab(ui);
+                match self.active_tab {
+                    LauncherTab::Connect => {
+                        action = self.draw_client_tab(ui, config);
+                    }
+                    LauncherTab::Host => {
+                        action = self.draw_host_tab(ui, config);
+                    }
+                    LauncherTab::Settings => {
+                        action = self.draw_settings_tab(ui, config);
+                    }
+                    LauncherTab::Diagnostics => {
+                        self.draw_diagnostics_tab(ui);
+                    }
                 }
             });
 
-        if quick_start {
+        if !matches!(sidebar_action, LauncherAction::None) {
+            sidebar_action
+        } else if quick_start {
             LauncherAction::ToggleHostServer
         } else {
             action
@@ -362,6 +393,13 @@ impl LauncherUI {
         }
         if clear_error {
             self.error_message = None;
+        }
+
+        if let Some(target) = self.retry_target.as_ref() {
+            if ui.button("Переподключиться").on_hover_text(target).clicked() {
+                return LauncherAction::Retry;
+            }
+            ui.add_space(8.0);
         }
 
         let avail_width = ui.available_width();
@@ -625,6 +663,8 @@ impl LauncherUI {
                         // 1. Статус службы
                         let is_running =
                             self.host_server_info.as_ref().is_some_and(|i| i.is_running);
+                        let is_stopping = self.host_server_info.as_ref().is_some_and(|i| i.is_stopping);
+                        let is_ready = self.host_server_info.as_ref().is_some_and(|i| i.is_ready);
                         let client_opt = self.host_server_info.as_ref().and_then(|i| i.client_addr);
                         let frames = self
                             .host_server_info
@@ -637,10 +677,16 @@ impl LauncherUI {
                                     .size(14.0)
                                     .color(theme::TEXT_DIM),
                             );
-                            if !is_running {
+                            if is_stopping {
+                                draw_status_dot(ui, theme::INFO, 4.5);
+                                ui.label(RichText::new("Остановка…").size(14.0).color(theme::INFO));
+                            } else if !is_running {
                                 let c = theme::TEXT_DIM;
                                 draw_status_dot(ui, c, 4.5);
                                 ui.label(RichText::new("Остановлен").size(14.0).color(c));
+                            } else if !is_ready {
+                                draw_status_dot(ui, theme::INFO, 4.5);
+                                ui.label(RichText::new("Запуск…").size(14.0).color(theme::INFO));
                             } else if let Some(client_ip) = client_opt {
                                 let c = theme::INFO;
                                 draw_status_dot(ui, c, 4.5);
@@ -659,7 +705,9 @@ impl LauncherUI {
                         ui.add_space(14.0);
 
                         // 2. Кнопка Запуска / Остановки хоста
-                        if !is_running {
+                        if is_stopping {
+                            ui.add_enabled(false, egui::Button::new("Остановка хоста…"));
+                        } else if !is_running {
                             let start_btn = ui.add_sized(
                                 [ui.available_width(), theme::BUTTON_HEIGHT + 4.0],
                                 theme::action_button("Запустить хост    F5", theme::SUCCESS_BG),
@@ -862,9 +910,31 @@ impl LauncherUI {
         action
     }
 
-    fn draw_settings_tab(&mut self, ui: &mut egui::Ui, config: &mut AppConfig) {
+    fn draw_settings_tab(&mut self, ui: &mut egui::Ui, config: &mut AppConfig) -> LauncherAction {
+        let mut action = LauncherAction::None;
         let two_cols = ui.available_width() >= 600.0;
         egui::ScrollArea::vertical().show(ui, |ui| {
+            theme::card(theme::CARD_PADDING).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(theme::section_title("Автозапуск Windows"));
+                let mut registered = self.startup_registration == Some(Registration::Current);
+                let can_change = matches!(self.startup_registration, Some(Registration::Missing | Registration::Current));
+                if ui.add_enabled(can_change, egui::Checkbox::new(&mut registered, "Запускать Remote-Ward при входе в Windows")).changed() {
+                    action = LauncherAction::SetWindowsStartup(registered);
+                }
+                let mut host = config.autostart_host;
+                if ui.add_enabled(self.startup_registration == Some(Registration::Current) || host,
+                    egui::Checkbox::new(&mut host, "При автозапуске включать хост на этом компьютере")).changed()
+                {
+                    self.startup_error = config.set_autostart_host(host).err().map(str::to_owned);
+                }
+                if self.startup_registration == Some(Registration::Other) {
+                    ui.label("Запись принадлежит другой копии Remote-Ward или отличается от ожидаемой. Эта копия её не меняет.");
+                }
+                ui.label("Хост использует те же порты, токен и сетевую доступность, что при ручном запуске. Существующий проброс портов продолжит действовать.");
+                ui.label("Только после входа в ваш аккаунт. Windows может отключить или отложить запуск.");
+            });
+            ui.add_space(12.0);
             if two_cols {
                 ui.columns(2, |cols| {
                     cols[0].vertical(|ui| self.draw_settings_video_card(ui, config));
@@ -958,6 +1028,7 @@ impl LauncherUI {
                 );
             });
         });
+        action
     }
 
     fn draw_settings_video_card(&self, ui: &mut egui::Ui, config: &mut AppConfig) {
@@ -1275,6 +1346,33 @@ impl LauncherUI {
                         }
                     });
             });
+    }
+
+    pub(crate) fn draw_stream_notice(
+        &mut self,
+        ctx: &egui::Context,
+        notice: &str,
+    ) -> LauncherAction {
+        let mut action = LauncherAction::None;
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        painter.rect_filled(ctx.screen_rect(), 0.0, Color32::from_black_alpha(140));
+        egui::Area::new(egui::Id::new("stream_notice"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                theme::banner(theme::ACCENT).show(ui, |ui| {
+                    ui.label(RichText::new(notice).size(16.0).strong());
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Переподключиться").clicked() {
+                            action = LauncherAction::Retry;
+                        }
+                        if ui.button("В лаунчер").clicked() {
+                            action = LauncherAction::Disconnect;
+                        }
+                    });
+                });
+            });
+        action
     }
 
     /// Отрисовка внутриигрового HUD оверлея поверх видеотрансляции

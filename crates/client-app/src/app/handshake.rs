@@ -68,9 +68,9 @@ impl Handshake<'_> {
                         reason,
                     }) if reason == "no_common_codec" => {
                         return Err(if self.size != StreamSize::Native {
-                            "Хост не смог подготовить видео. Попробуйте исходное разрешение."
+                            "Хост не смог подготовить видеопоток в выбранном разрешении. Сверьте диагностику хоста; можно сравнить с исходным разрешением."
                         } else {
-                            "Нет общего видеокодека с хостом"
+                            "На хосте не удалось открыть кодировщик для предложенных клиентом форматов. Проверьте диагностику хоста."
                         }
                         .into())
                     }
@@ -392,7 +392,7 @@ mod tests {
                 is_keyframe: i % 4 == 0,
                 data: bytes[start..end].to_vec(),
             };
-            timeout(Duration::from_secs(2), worker.raw_frame_tx.send(frame))
+            timeout(Duration::from_secs(2), worker.raw_frame_tx.send(super::super::DecoderInput { frame, recovery_epoch: 0 }))
                 .await
                 .unwrap()
                 .unwrap();

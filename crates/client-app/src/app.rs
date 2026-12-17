@@ -1,15 +1,17 @@
 mod handshake;
+mod health;
+use health::{Heartbeat, Recovery, Status};
 #[path = "shortcuts.rs"]
 pub(crate) mod shortcuts;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Notify};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton as WinitMouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -27,8 +29,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::AppConfig;
+use crate::tray::{self, HostStatus, Tray};
+use crate::windows_startup::{self, Registration};
 use crate::decoder::{rank_routes, DecodedFrameOutput, DecoderProbe, MftVideoDecoder};
-use crate::launcher::{LauncherAction, LauncherUI, MicState, PrivacyDisplayState};
+use crate::launcher::{LauncherAction, LauncherTab, LauncherUI, MicState, PrivacyDisplayState};
 use core_protocol::{
     ButtonState, ClientHello, ControlMessage, InputEvent, InputPacket, MouseButton, VideoCodec,
 };
@@ -85,6 +89,7 @@ pub struct StreamFrame {
     pub width: u32,
     pub height: u32,
     pub latency_us: u64,
+    recovery_epoch: u64,
     pub payload: StreamFrameData,
 }
 
@@ -123,6 +128,11 @@ impl ReceiveWindow {
 
 pub struct StreamingSession {
     metrics: Arc<VideoMetrics>,
+    heartbeat: Arc<parking_lot::Mutex<Heartbeat>>,
+    recovery_epoch: Arc<AtomicU64>,
+    input_suspended: Arc<AtomicBool>,
+    recovery: Recovery,
+    next_refresh_request: Instant,
     pub session_id: u64,
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
     pub control_tx: mpsc::UnboundedSender<ControlMessage>,
@@ -142,6 +152,17 @@ pub struct StreamingSession {
 }
 
 impl StreamingSession {
+    fn request_refresh(&self) {
+        let _ = self.control_tx.send(ControlMessage::RequestKeyframe {
+            session_id: self.session_id,
+            reason: core_protocol::KeyframeReason::DecoderReset,
+        });
+    }
+
+    fn accepts_input(&self) -> bool {
+        self.is_running.load(Ordering::Acquire) && self.recovery.status() == Status::Live
+    }
+
     fn reset_decoder(&self, probe: &Arc<DecoderProbe>) {
         let _ = self.device_reset_tx.send(probe.clone());
         let _ = self.control_tx.send(ControlMessage::RequestKeyframe {
@@ -252,6 +273,7 @@ struct EguiDrawData {
 pub struct HostHandle {
     pub host: Arc<host_server::RemoteWardHost>,
     pub task: tokio::task::JoinHandle<()>,
+    error: Arc<parking_lot::Mutex<Option<String>>>,
 }
 
 pub struct RemoteWardClientApp {
@@ -264,6 +286,14 @@ pub struct RemoteWardClientApp {
     pub session_rx: Option<mpsc::Receiver<Result<StreamingSession, String>>>,
     pub pending_cancel: Option<(Arc<AtomicBool>, Arc<Notify>)>,
     pub connecting_target: Option<String>,
+    last_connection_target: Option<String>,
+    closing: bool,
+    tray: Option<Tray>,
+    tray_proxy: Option<EventLoopProxy<tray::Event>>,
+    window_hidden: bool,
+    windows_launch: bool,
+    last_startup_refresh: Option<Instant>,
+    clear_stream_notice: bool,
     pub host_handle: Option<HostHandle>,
     pub renderer: Option<crate::renderer::D3D11Renderer>,
     shortcuts: Option<shortcuts::ShortcutHook>,
@@ -311,6 +341,14 @@ impl RemoteWardClientApp {
             session_rx: None,
             pending_cancel: None,
             connecting_target: None,
+            last_connection_target: None,
+            closing: false,
+            tray: None,
+            tray_proxy: None,
+            window_hidden: false,
+            windows_launch: false,
+            last_startup_refresh: None,
+            clear_stream_notice: false,
             host_handle: None,
             renderer: None,
             shortcuts: None,
@@ -511,7 +549,7 @@ impl RemoteWardClientApp {
     fn sync_stream_input(&mut self) {
         let focused = self.window.as_ref().is_some_and(Window::has_focus);
         if let Some(session) = self.session.as_ref().filter(|s| {
-            focused && !self.launcher_ui.show_overlay && s.is_running.load(Ordering::Acquire)
+            focused && !self.launcher_ui.show_overlay && s.accepts_input()
         }) {
             self.keyboard.resume(&session.input_tx);
             self.set_mouse_capture(self.launcher_ui.relative_mouse);
@@ -684,6 +722,51 @@ impl RemoteWardClientApp {
         true
     }
 
+    fn stream_notice(&self) -> Option<&'static str> {
+        match self.session.as_ref()?.recovery.status() {
+            Status::Starting => Some("Ожидаем первый кадр…"),
+            Status::Unreachable => Some("Хост не отвечает. Ожидаем восстановления связи…"),
+            Status::Refreshing => Some("Связь восстановлена. Ожидаем свежий кадр…"),
+            Status::Live | Status::Expired => None,
+        }
+    }
+
+    fn update_stream_health(&mut self) {
+        let Some(session) = self.session.as_mut().filter(|s| s.is_running.load(Ordering::Acquire)) else { return };
+        let now = Instant::now();
+        let previous = session.recovery.status();
+        let last_pong = session.heartbeat.lock().last_pong();
+        let status = session.recovery.tick(now, last_pong);
+        if status != previous {
+            tracing::info!(session_id = session.session_id, ?previous, ?status, "stream health changed");
+        }
+        let release = status == Status::Unreachable && previous != status;
+        if release {
+            session.input_suspended.store(true, Ordering::Release);
+        }
+        if status == Status::Refreshing && previous != status {
+            session.recovery_epoch.store(session.recovery.epoch(), Ordering::Release);
+            session.next_refresh_request = now;
+        }
+        if matches!(status, Status::Starting | Status::Refreshing)
+            && now >= session.next_refresh_request
+        {
+            session.request_refresh();
+            session.next_refresh_request = now + health::PING_INTERVAL;
+        }
+        if status == Status::Expired {
+            let error = if now.duration_since(last_pong) >= health::SUSPECT_AFTER {
+                "Хост перестал отвечать. Проверьте, включён ли он и доступна ли сеть."
+            } else {
+                "Хост отвечает, но видео не удалось восстановить."
+            };
+            self.failed_session(error.into());
+        } else if release {
+            self.release_held_inputs();
+            self.modifiers = Default::default();
+        }
+    }
+
     fn build_hud_draw_data(&mut self) -> (LauncherAction, Option<EguiDrawData>) {
         self.launcher_ui.privacy_display_state = self
             .session
@@ -693,6 +776,7 @@ impl RemoteWardClientApp {
             .session
             .as_ref()
             .map_or(MicState::Off, |s| s.current_mic_state());
+        let notice = self.stream_notice();
         let mut hud_action = LauncherAction::None;
         let mut overlay_draw_data = None;
         let rtt = self.session.as_ref().map_or(0.0, |s| {
@@ -708,9 +792,11 @@ impl RemoteWardClientApp {
         {
             let raw_input = state.take_egui_input(window);
             let full_output = self.egui_ctx.run(raw_input, |ctx| {
-                hud_action = self
-                    .launcher_ui
-                    .draw_in_stream_hud(ctx, rtt, fps, decode_ms, bitrate);
+                hud_action = if let Some(notice) = notice {
+                    self.launcher_ui.draw_stream_notice(ctx, notice)
+                } else {
+                    self.launcher_ui.draw_in_stream_hud(ctx, rtt, fps, decode_ms, bitrate)
+                };
             });
             state.handle_platform_output(window, full_output.platform_output);
             overlay_draw_data = Some(EguiDrawData {
@@ -740,6 +826,10 @@ impl RemoteWardClientApp {
     }
 
     fn disconnect_to_launcher(&mut self) {
+        self.end_session("client_disconnected");
+    }
+
+    fn end_session(&mut self, reason: &'static str) {
         if let Some((flag, notify)) = self.pending_cancel.take() {
             flag.store(false, Ordering::SeqCst);
             notify.notify_waiters();
@@ -750,15 +840,17 @@ impl RemoteWardClientApp {
         if let Some(ref session) = self.session {
             let _ = session.control_tx.send(ControlMessage::Disconnect {
                 session_id: session.session_id,
-                reason: "Сеанс завершен пользователем на клиенте".into(),
+                reason: reason.into(),
             });
             session.is_running.store(false, Ordering::SeqCst);
             session.cancel_notify.notify_waiters();
         }
         self.session = None;
+        self.clear_stream_notice = false;
         self.connecting_target = None;
         self.session_rx = None;
         self.launcher_ui.connecting_addr = None;
+        self.launcher_ui.retry_target = None;
         self.launcher_ui.show_overlay = false;
         self.launcher_ui.privacy_display_state = PrivacyDisplayState::Off;
         self.launcher_ui.mic_state = MicState::Off;
@@ -774,8 +866,171 @@ impl RemoteWardClientApp {
         tracing::info!("Сеанс стриминга завершен. Окно вернулось в лаунчер Remote-Ward!");
     }
 
+    fn show_launcher(&mut self) {
+        if let Some(window) = self.window.as_ref() {
+            self.window_hidden = false;
+            window.set_visible(true);
+            window.set_minimized(false);
+            window.focus_window();
+            self.last_startup_refresh = None;
+        }
+    }
+
+    fn tray_failed(&mut self) {
+        self.launcher_ui.tray_error = Some("Значок в трее недоступен. Окно оставлено открытым.".into());
+        self.show_launcher();
+    }
+
+    fn hide_launcher(&mut self) {
+        if self.session.is_some() || self.connecting_target.is_some() || self.closing {
+            return;
+        }
+        if !self.tray.as_mut().is_some_and(Tray::ensure_registered) {
+            self.tray_failed();
+            return;
+        }
+        self.launcher_ui.tray_error = None;
+        self.release_held_inputs();
+        self.shortcuts.take();
+        self.shortcut_retry = None;
+        if let Some(window) = self.window.as_ref() {
+            window.set_visible(false);
+            self.window_hidden = true;
+        }
+    }
+
+    fn refresh_startup(&mut self) {
+        self.last_startup_refresh = Some(Instant::now());
+        match windows_startup::status() {
+            Ok(status) => self.launcher_ui.startup_registration = Some(status),
+            Err(error) => {
+                self.launcher_ui.startup_registration = None;
+                self.launcher_ui.startup_error = Some(error);
+            }
+        }
+    }
+
+    fn request_exit(&mut self, event_loop: &ActiveEventLoop) {
+        if self.closing { return; }
+        tracing::info!("Закрытие окна приложения Remote-Ward...");
+        self.disconnect_to_launcher();
+        self.closing = true;
+        if let Some(h) = self.host_handle.as_ref() {
+            h.host.stop();
+            if let Some(window) = self.window.as_ref() {
+                window.set_title("Remote-Ward — остановка хоста…");
+            }
+        } else {
+            event_loop.exit();
+        }
+    }
+
+    fn toggle_host(&mut self) {
+        if self.closing { return; }
+        if let Some(h) = self.host_handle.as_ref() {
+            tracing::info!("Остановка встроенного хост-сервера Remote-Ward...");
+            h.host.stop();
+        } else if self.session.is_none() && self.connecting_target.is_none() {
+            tracing::info!("Запуск встроенного хост-сервера Remote-Ward...");
+            self.launcher_ui.host_error = None;
+            let host_cfg = host_server::HostConfig {
+                bitrate_kbps: core_protocol::video_kbps(self.app_config.bitrate_mbps),
+                fps: self.app_config.target_fps,
+                preferred_codec: self.app_config.preferred_codec,
+                monitor_index: self.app_config.selected_monitor,
+                clipboard: self.app_config.clipboard,
+                auth_token: self.app_config.auth_token,
+                ..Default::default()
+            };
+            let host = Arc::new(host_server::RemoteWardHost::new(host_cfg));
+            let host_clone = Arc::clone(&host);
+            let error = Arc::new(parking_lot::Mutex::new(None));
+            let task_error = Arc::clone(&error);
+            let proxy = self.tray_proxy.clone();
+            let task = tokio::spawn(async move {
+                if let Err(e) = host_clone.run().await {
+                    tracing::error!(error = %e, "Ошибка работы хост-сервера");
+                    *task_error.lock() = Some(format!("Хост не запустился: {e}"));
+                }
+                if let Some(proxy) = proxy {
+                    let _ = proxy.send_event(tray::Event::HostChanged);
+                }
+            });
+            self.host_handle = Some(HostHandle { host, task, error });
+        }
+        self.update_host_status();
+    }
+
+    fn update_host_status(&mut self) {
+        if self.host_handle.as_ref().is_some_and(|h| h.task.is_finished()) {
+            if let Some(h) = self.host_handle.take() {
+                if let Some(error) = h.error.lock().take() {
+                    self.launcher_ui.host_error = Some(error);
+                    if self.window_hidden && !self.closing { self.show_launcher(); }
+                }
+            }
+        }
+        let status = match self.host_handle.as_ref() {
+            None if self.launcher_ui.host_error.is_some() => HostStatus::Error,
+            None => HostStatus::Off,
+            Some(h) => {
+                let state = h.host.state();
+                if !state.is_running.load(Ordering::Acquire) {
+                    HostStatus::Stopping
+                } else if state.client_endpoint.read().is_some() {
+                    HostStatus::Connected
+                } else if state.capture_primed.load(Ordering::Acquire) {
+                    HostStatus::Ready
+                } else {
+                    HostStatus::Starting
+                }
+            }
+        };
+        if let Some(tray) = self.tray.as_mut() {
+            tray.set_status(status);
+        }
+    }
+
+    fn update_host_info(&mut self) {
+        if let Some(ref h) = self.host_handle {
+            let state = h.host.state();
+            let is_running = state.is_running.load(Ordering::Relaxed);
+            let client = *state.client_endpoint.read();
+            let public_addr = *state.public_endpoint.read();
+            let frames = state.frame_counter.load(Ordering::Relaxed);
+            let auth_token = h.host.config().auth_token;
+            self.launcher_ui.host_server_info = Some(crate::launcher::HostLiveInfo {
+                is_running,
+                is_stopping: !is_running,
+                is_ready: state.capture_primed.load(Ordering::Acquire),
+                client_addr: client,
+                public_addr,
+                frames_streamed: frames,
+                auth_token,
+            });
+        } else {
+            self.launcher_ui.host_server_info = None;
+        }
+    }
+
+    fn failed_session(&mut self, message: String) {
+        self.end_session("client_session_lost");
+        self.launcher_ui.active_tab = LauncherTab::Connect;
+        self.launcher_ui.retry_target = self.last_connection_target.clone();
+        self.launcher_ui.error_message = Some(message);
+    }
+
+    fn reconnect_manually(&mut self) {
+        let target = self.last_connection_target.clone();
+        self.disconnect_to_launcher();
+        self.launcher_ui.active_tab = LauncherTab::Connect;
+        if let Some(target) = target {
+            self.start_connection(target);
+        }
+    }
+
     fn start_connection(&mut self, target_endpoint: String) {
-        if self.session.is_some() || self.session_rx.is_some() || self.connecting_target.is_some() {
+        if self.closing || self.session.is_some() || self.session_rx.is_some() || self.connecting_target.is_some() {
             tracing::debug!(
                 "Игнорируем повторный запрос подключения к {}: подключение уже выполняется или сеанс активен",
                 target_endpoint
@@ -802,6 +1057,8 @@ impl RemoteWardClientApp {
             monitor.scale_factor() as f32,
         );
         self.connecting_target = Some(target_endpoint.clone());
+        self.last_connection_target = Some(target_endpoint.clone());
+        self.launcher_ui.retry_target = None;
         self.launcher_ui.error_message = None;
 
         let (tx, rx) = mpsc::channel(1);
@@ -828,10 +1085,11 @@ impl RemoteWardClientApp {
     }
 }
 
-impl ApplicationHandler for RemoteWardClientApp {
+impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.keyboard.pause();
         self.shortcuts.take();
+        self.tray.take();
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -845,6 +1103,8 @@ impl ApplicationHandler for RemoteWardClientApp {
                 .with_window_icon(icon.clone())
                 .with_taskbar_icon(icon)
                 .with_title("Remote-Ward")
+                .with_class_name(tray::WINDOW_CLASS)
+                .with_visible(!self.windows_launch)
                 .with_inner_size(winit::dpi::LogicalSize::new(1080.0, 700.0))
                 .with_min_inner_size(winit::dpi::LogicalSize::new(880.0, 580.0))
                 .with_resizable(true)
@@ -899,9 +1159,51 @@ impl ApplicationHandler for RemoteWardClientApp {
                     );
                     self.egui_winit_state = Some(egui_state);
                     self.window = Some(window);
+                    if let (Some(hwnd), Some(proxy)) = (self.get_hwnd(), self.tray_proxy.clone()) {
+                        self.tray = Tray::new(hwnd, proxy).inspect_err(|error| {
+                            tracing::warn!(%error, "tray initialization failed");
+                        }).ok();
+                    }
+                    let tray_ready = self.tray.as_mut().is_some_and(Tray::register);
+                    let windows_launch = std::mem::take(&mut self.windows_launch);
+                    if !tray_ready {
+                        self.tray_failed();
+                    } else if windows_launch {
+                        self.window_hidden = true;
+                    }
+                    if windows_launch && self.app_config.autostart_host {
+                        self.toggle_host();
+                    }
                 }
                 Err(e) => {
                     tracing::error!("Ошибка создания окна приложения: {:?}", e);
+                }
+            }
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: tray::Event) {
+        if self.closing { return; }
+        match event {
+            tray::Event::Open => self.show_launcher(),
+            tray::Event::ExplorerRestarted => {
+                if self.tray.as_mut().is_some_and(Tray::register) {
+                    self.launcher_ui.tray_error = None;
+                } else {
+                    self.tray_failed();
+                }
+            }
+            tray::Event::HostChanged => self.update_host_status(),
+            tray::Event::Menu => {
+                self.update_host_status();
+                let action = self.tray.as_ref().and_then(|tray| tray.menu().inspect_err(|error| {
+                    tracing::warn!(%error, "tray menu failed");
+                }).ok().flatten());
+                match action {
+                    Some(tray::MenuAction::Open) => self.show_launcher(),
+                    Some(tray::MenuAction::ToggleHost) => self.toggle_host(),
+                    Some(tray::MenuAction::Exit) => self.request_exit(event_loop),
+                    None => {}
                 }
             }
         }
@@ -913,7 +1215,8 @@ impl ApplicationHandler for RemoteWardClientApp {
         _: winit::event::DeviceId,
         event: winit::event::DeviceEvent,
     ) {
-        if !self.mouse_captured || self.launcher_ui.show_overlay {
+        if !self.mouse_captured || self.launcher_ui.show_overlay
+            || !self.session.as_ref().is_some_and(StreamingSession::accepts_input) {
             return;
         }
         if let (Some(session), winit::event::DeviceEvent::MouseMotion { delta: (x, y) }) =
@@ -934,6 +1237,15 @@ impl ApplicationHandler for RemoteWardClientApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        if matches!(&event, WindowEvent::CloseRequested) {
+            if !self.closing && self.session.is_none() && self.connecting_target.is_none() {
+                self.hide_launcher();
+            } else {
+                self.request_exit(event_loop);
+            }
+            return;
+        }
+
         if matches!(
             event,
             WindowEvent::KeyboardInput {
@@ -944,8 +1256,9 @@ impl ApplicationHandler for RemoteWardClientApp {
         {
             return;
         }
-        let is_overlay = self.launcher_ui.show_overlay;
-        let is_streaming = self.session.is_some() && !is_overlay;
+        let is_overlay = self.launcher_ui.show_overlay || self.stream_notice().is_some();
+        let is_streaming = self.session.as_ref().is_some_and(StreamingSession::accepts_input)
+            && !is_overlay;
         let forward_input = is_streaming && self.window.as_ref().is_some_and(Window::has_focus);
 
         // #25: Перехватываем Ctrl+Shift+O, Esc (при открытом оверлее) и потерю фокуса ДО egui_winit_state,
@@ -1018,7 +1331,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                         && (key_code == KeyCode::Escape || binding == self.app_config.menu())
                         && is_pressed
                         && !key_event.repeat
-                        && self.session.is_some()
+                        && self.session.as_ref().is_some_and(StreamingSession::accepts_input)
                     {
                         self.toggle_hud_overlay();
                         return;
@@ -1041,16 +1354,6 @@ impl ApplicationHandler for RemoteWardClientApp {
         }
 
         match event {
-            WindowEvent::CloseRequested => {
-                tracing::info!("Закрытие окна приложения Remote-Ward...");
-                self.disconnect_to_launcher();
-                if let Some(h) = self.host_handle.take() {
-                    h.host.stop();
-                    h.task.abort();
-                }
-                event_loop.exit();
-            }
-
             WindowEvent::Resized(size) => {
                 let resize_res = self
                     .renderer
@@ -1142,16 +1445,38 @@ impl ApplicationHandler for RemoteWardClientApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.update_host_status();
+        if self.closing {
+            if self.host_handle.is_none() {
+                event_loop.exit();
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(33),
+                ));
+            }
+            return;
+        }
+        if self.window_hidden {
+            event_loop.set_control_flow(if self.host_handle.is_some() {
+                ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(300))
+            } else {
+                ControlFlow::Wait
+            });
+            return;
+        }
+        self.update_stream_health();
         self.maintain_keyboard_worker();
         if self.keyboard.take_monitor()
             && self.last_monitor_switch.elapsed() >= Duration::from_millis(300)
         {
-            if let Some(session) = &self.session {
+            if let Some(session) = self.session.as_ref().filter(|s| s.accepts_input()) {
                 self.last_monitor_switch = Instant::now();
                 session.switch_monitor();
             }
         }
-        if self.keyboard.hud_requested() && !self.launcher_ui.show_overlay {
+        if self.keyboard.hud_requested() && !self.launcher_ui.show_overlay
+            && self.session.as_ref().is_some_and(StreamingSession::accepts_input)
+        {
             self.toggle_hud_overlay();
         }
         self.sync_stream_input();
@@ -1161,7 +1486,12 @@ impl ApplicationHandler for RemoteWardClientApp {
 
         // 1. Проверяем результат асинхронного подключения
         if let Some(ref mut rx) = self.session_rx {
-            if let Ok(res) = rx.try_recv() {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::error::TryRecvError::Disconnected) => Some(Err("Фоновая задача подключения завершилась".into())),
+                Err(mpsc::error::TryRecvError::Empty) => None,
+            };
+            if let Some(res) = result {
                 self.session_rx = None;
                 self.connecting_target = None;
                 self.pending_cancel = None;
@@ -1191,9 +1521,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                     }
                     Err(err) => {
                         tracing::warn!("Не удалось подключиться к хосту: {}", err);
-                        self.launcher_ui.error_message =
-                            Some(format!("Ошибка подключения: {}", err));
-                        self.disconnect_to_launcher();
+                        self.failed_session(format!("Ошибка подключения: {err}"));
                     }
                 }
             }
@@ -1217,11 +1545,12 @@ impl ApplicationHandler for RemoteWardClientApp {
                 .session
                 .as_ref()
                 .and_then(|s| s.disconnect_reason.lock().take());
-            self.disconnect_to_launcher();
-            if let Some(reason) = reason {
-                self.launcher_ui.error_message =
-                    Some(format!("Сеанс завершён сервером: {reason}"));
-            }
+            let reason = match reason.as_deref() {
+                Some("host_stopped") => "Хост завершил сеанс.",
+                Some("session_timeout") => "Хост закрыл сеанс по тайм-ауту.",
+                _ => "Хост завершил подключение.",
+            };
+            self.failed_session(reason.into());
             return;
         }
 
@@ -1235,6 +1564,14 @@ impl ApplicationHandler for RemoteWardClientApp {
             let mut latest_frame: Option<StreamFrame> = None;
             if let Some(ref mut session) = self.session {
                 while let Ok(frame) = session.frame_rx.try_recv() {
+                    if session.recovery.status() == Status::Unreachable
+                        || frame.recovery_epoch != session.recovery.epoch()
+                    {
+                        if let StreamFrameData::Cpu { data } = frame.payload {
+                            let _ = session.buf_pool_tx.try_send(data);
+                        }
+                        continue;
+                    }
                     // Если в очереди было несколько кадров, возвращаем пропущенные CPU-буферы в пул
                     // (GPU-текстуры освобождаются немедленно при замене Option)
                     if let Some(prev) = latest_frame.replace(frame) {
@@ -1249,6 +1586,10 @@ impl ApplicationHandler for RemoteWardClientApp {
                 match action {
                     LauncherAction::Disconnect => {
                         app.disconnect_to_launcher();
+                        true
+                    }
+                    LauncherAction::Retry => {
+                        app.reconnect_manually();
                         true
                     }
                     LauncherAction::SwitchMonitor => {
@@ -1277,7 +1618,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                 self.last_decode_ms = frame.latency_us as f64 / 1000.0;
                 self.last_frame_size = (frame.width, frame.height);
 
-                let overlay_draw_data = if self.launcher_ui.show_overlay {
+                let overlay_draw_data = if self.launcher_ui.show_overlay || self.stream_notice().is_some() {
                     let (hud_action, draw_data) = self.build_hud_draw_data();
                     if handle_hud_action(self, hud_action) {
                         if let StreamFrameData::Cpu { data } = frame.payload {
@@ -1348,7 +1689,15 @@ impl ApplicationHandler for RemoteWardClientApp {
                     self.last_hud_present = Instant::now();
                     if drew_frame {
                         self.frames_rendered += 1;
-                        if let Some(session) = &self.session {
+                        if let Some(session) = &mut self.session {
+                            if !session.recovery.has_presented() {
+                                tracing::info!(session_id = session.session_id, width = frame.width, height = frame.height, "first frame presented");
+                            }
+                            let was_live = session.accepts_input();
+                            session.recovery.present(frame.recovery_epoch);
+                            let live = session.accepts_input();
+                            self.clear_stream_notice = !was_live && live;
+                            session.input_suspended.store(!live, Ordering::Release);
                             let render_us =
                                 render_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
                             session
@@ -1367,11 +1716,18 @@ impl ApplicationHandler for RemoteWardClientApp {
                         }
                     }
                 }
-            } else if self.launcher_ui.show_overlay
-                && self.last_hud_present.elapsed() >= Duration::from_millis(16)
+            } else if self.clear_stream_notice
+                || ((self.launcher_ui.show_overlay || self.stream_notice().is_some())
+                    && self.last_hud_present.elapsed() >= Duration::from_millis(16))
             {
                 // #23: Перерисовываем последний видеокадр перед HUD (FLIP_DISCARD) и ограничиваем HUD ~60 Hz
-                let (hud_action, overlay_draw_data) = self.build_hud_draw_data();
+                let (hud_action, overlay_draw_data) = if self.launcher_ui.show_overlay
+                    || self.stream_notice().is_some()
+                {
+                    self.build_hud_draw_data()
+                } else {
+                    (LauncherAction::None, None)
+                };
                 if handle_hud_action(self, hud_action) {
                     return;
                 }
@@ -1394,6 +1750,7 @@ impl ApplicationHandler for RemoteWardClientApp {
                         "HUD idle",
                     )
                 {
+                    self.clear_stream_notice = false;
                     self.last_hud_present = Instant::now();
                 }
             }
@@ -1429,30 +1786,12 @@ impl ApplicationHandler for RemoteWardClientApp {
                 self.try_recreate_renderer(false);
             }
 
-            if self
-                .host_handle
-                .as_ref()
-                .is_some_and(|h| h.task.is_finished())
-            {
-                self.host_handle = None;
-            }
             // Обновляем статус встроенного хост-сервера для отображения в UI
-            if let Some(ref h) = self.host_handle {
-                let state = h.host.state();
-                let is_running = state.is_running.load(Ordering::Relaxed);
-                let client = *state.client_endpoint.read();
-                let public_addr = *state.public_endpoint.read();
-                let frames = state.frame_counter.load(Ordering::Relaxed);
-                let auth_token = h.host.config().auth_token;
-                self.launcher_ui.host_server_info = Some(crate::launcher::HostLiveInfo {
-                    is_running,
-                    client_addr: client,
-                    public_addr,
-                    frames_streamed: frames,
-                    auth_token,
-                });
-            } else {
-                self.launcher_ui.host_server_info = None;
+            self.update_host_info();
+            if self.launcher_ui.active_tab == LauncherTab::Settings
+                && self.last_startup_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+            {
+                self.refresh_startup();
             }
 
             let mut launcher_action = LauncherAction::None;
@@ -1480,33 +1819,13 @@ impl ApplicationHandler for RemoteWardClientApp {
                 LauncherAction::Connect(target_endpoint) => {
                     self.start_connection(target_endpoint);
                 }
-                LauncherAction::ToggleHostServer => {
-                    if self.host_handle.is_none() {
-                        tracing::info!("Запуск встроенного хост-сервера Remote-Ward...");
-                        let host_cfg = host_server::HostConfig {
-                            bitrate_kbps: core_protocol::video_kbps(self.app_config.bitrate_mbps),
-                            fps: self.app_config.target_fps,
-                            preferred_codec: self.app_config.preferred_codec,
-                            monitor_index: self.app_config.selected_monitor,
-                            clipboard: self.app_config.clipboard,
-                            auth_token: self.app_config.auth_token,
-                            ..Default::default()
-                        };
-                        let host = Arc::new(host_server::RemoteWardHost::new(host_cfg));
-                        let host_clone = Arc::clone(&host);
-                        let task = tokio::spawn(async move {
-                            if let Err(e) = host_clone.run().await {
-                                tracing::error!("Ошибка работы хост-сервера: {:?}", e);
-                            }
-                        });
-                        self.host_handle = Some(HostHandle { host, task });
-                    } else {
-                        tracing::info!("Остановка встроенного хост-сервера Remote-Ward...");
-                        if let Some(h) = self.host_handle.take() {
-                            h.host.stop();
-                            h.task.abort();
-                        }
-                    }
+                LauncherAction::Retry => self.reconnect_manually(),
+                LauncherAction::ToggleHostServer => self.toggle_host(),
+                LauncherAction::HideLauncher => self.hide_launcher(),
+                LauncherAction::Exit => self.request_exit(event_loop),
+                LauncherAction::SetWindowsStartup(enabled) => {
+                    self.launcher_ui.startup_error = windows_startup::set(enabled).err();
+                    self.refresh_startup();
                 }
                 _ => {}
             }
@@ -1556,6 +1875,7 @@ fn dispatch_decoded_output(
     buffer: Vec<u8>,
     frame_tx: &mpsc::Sender<StreamFrame>,
     buf_pool_tx: &crossbeam_channel::Sender<Vec<u8>>,
+    recovery_epoch: u64,
 ) {
     match output {
         DecodedFrameOutput::Gpu {
@@ -1572,6 +1892,7 @@ fn dispatch_decoded_output(
                 width,
                 height,
                 latency_us: decode_time_us,
+                recovery_epoch,
                 payload: StreamFrameData::Gpu {
                     texture,
                     subresource,
@@ -1589,6 +1910,7 @@ fn dispatch_decoded_output(
                 width,
                 height,
                 latency_us: decode_time_us,
+                recovery_epoch,
                 payload: StreamFrameData::Cpu { data: buffer },
             }) {
                 if let StreamFrameData::Cpu { data } = err.into_inner().payload {
@@ -1666,9 +1988,14 @@ fn validate_reply(
     Ok(())
 }
 
+struct DecoderInput {
+    frame: core_transport::ReassembledFrame,
+    recovery_epoch: u64,
+}
+
 struct DecoderChannels {
     frame_rx: mpsc::Receiver<StreamFrame>,
-    raw_frame_tx: mpsc::Sender<core_transport::ReassembledFrame>,
+    raw_frame_tx: mpsc::Sender<DecoderInput>,
     device_reset_tx: mpsc::UnboundedSender<Arc<DecoderProbe>>,
     monitor_resize_tx: mpsc::UnboundedSender<(u32, u32)>,
     buf_pool_tx_session: crossbeam_channel::Sender<Vec<u8>>,
@@ -1686,7 +2013,7 @@ fn start_decoder(
     let negotiated_fps = reply.target_fps;
     let (initial_width, initial_height) = (reply.width, reply.height);
     let (frame_tx, frame_rx) = mpsc::channel::<StreamFrame>(4);
-    let (raw_frame_tx, mut raw_frame_rx) = mpsc::channel::<core_transport::ReassembledFrame>(4);
+    let (raw_frame_tx, mut raw_frame_rx) = mpsc::channel::<DecoderInput>(4);
     let (device_reset_tx, mut device_reset_rx) = mpsc::unbounded_channel::<Arc<DecoderProbe>>();
     let (monitor_resize_tx, mut monitor_resize_rx) = mpsc::unbounded_channel::<(u32, u32)>();
     // Пул буферов кадров (Zero-Allocation Buffer Pool) с предварительным выделением
@@ -1728,9 +2055,10 @@ fn start_decoder(
             const DECODER_RESET_COOLDOWN: Duration = Duration::from_millis(400);
             let mut last_decoder_idr_request = Instant::now() - DECODER_RESET_COOLDOWN;
 
+            let mut active_epoch = 0;
             while is_running_dec.load(Ordering::Acquire) {
                 match raw_frame_rx.blocking_recv() {
-                    Some(assembled_frame) => {
+                    Some(DecoderInput { frame: assembled_frame, recovery_epoch }) => {
                         if assembled_frame.session_id != session_id {
                             continue;
                         }
@@ -1744,6 +2072,12 @@ fn start_decoder(
                                 .and_then(|route|probe.device_for(route));
                         }
 
+                        if active_epoch != recovery_epoch {
+                            active_epoch = recovery_epoch;
+                            if let Some(ref mut decoder) = decoder_opt {
+                                decoder.flush();
+                            }
+                        }
                         let mut monitor_switched = false;
                         while let Ok((new_w, new_h)) = monitor_resize_rx.try_recv() {
                             if new_w > 0 && new_h > 0 {
@@ -1779,6 +2113,7 @@ fn start_decoder(
                                         buffer,
                                         &frame_tx,
                                         &buf_pool_tx,
+                                        recovery_epoch,
                                     );
                                 }
                                 Ok(None) => {
@@ -1819,6 +2154,7 @@ fn start_decoder(
                                                     buffer,
                                                     &frame_tx,
                                                     &buf_pool_tx,
+                                                    recovery_epoch,
                                                 );
                                             } else {
                                                 let _ = buf_pool_tx.try_send(buffer);
@@ -1860,6 +2196,7 @@ fn start_decoder(
                                         buffer,
                                         &frame_tx,
                                         &buf_pool_tx,
+                                        recovery_epoch,
                                     );
                                 } else {
                                     let _ = buf_pool_tx.try_send(buffer);
@@ -1907,7 +2244,6 @@ async fn spawn_streaming_pipeline(
     let host_video_port = 48000u16;
     let metrics = Arc::new(VideoMetrics::default());
     let rx_metrics = Arc::clone(&metrics);
-    let ping_origin = Instant::now();
     let current_rtt_us = Arc::new(AtomicU32::new(0));
 
     // 0. Асинхронное разрешение имени хоста или IP-адреса без блокировки UI-потока
@@ -1974,7 +2310,7 @@ async fn spawn_streaming_pipeline(
     let offered: Vec<_> = routes.iter().map(|route| route.codec).collect();
     let offer = ClientHello {
         client_name: "remote-ward-client".into(),
-        client_version: "0.1.0".into(),
+        client_version: env!("CARGO_PKG_VERSION").into(),
         protocol_version: core_protocol::PROTOCOL_VERSION as u32,
         client_token: config.auth_token,
         supported_codecs: offered,
@@ -2038,6 +2374,12 @@ async fn spawn_streaming_pipeline(
         Arc::new(parking_lot::Mutex::new(None));
     let mic_capture_ctrl = Arc::clone(&mic_capture);
     let mic_video_socket = Arc::clone(&video_socket);
+    let now = Instant::now();
+    let heartbeat = Arc::new(parking_lot::Mutex::new(Heartbeat::new(now)));
+    let heartbeat_rx = Arc::clone(&heartbeat);
+    let recovery_epoch = Arc::new(AtomicU64::new(0));
+    let input_suspended = Arc::new(AtomicBool::new(true));
+    let input_suspended_ctrl = Arc::clone(&input_suspended);
     let disconnect_reason = Arc::new(parking_lot::Mutex::new(None::<String>));
     let disconnect_reason_ctrl = Arc::clone(&disconnect_reason);
 
@@ -2057,6 +2399,9 @@ async fn spawn_streaming_pipeline(
             let recv_res = tokio::select! {
                 _ = cancel_ctrl_rx.notified() => break,
                 _ = poll.tick(), if share => {
+                    if input_suspended_ctrl.load(Ordering::Acquire) {
+                        continue;
+                    }
                     if let Some(exchange) = clip.as_mut() {
                         if let Ok(bytes) = exchange.packet(session_id).to_packet() {
                             let _ = ctrl_socket_rx.send_to(&bytes, host_ctrl_addr).await;
@@ -2078,7 +2423,7 @@ async fn spawn_streaming_pipeline(
                         match msg {
                             ControlMessage::Clipboard {
                                 serial, ack, text, ..
-                            } => {
+                            } if !input_suspended_ctrl.load(Ordering::Acquire) => {
                                 if let Some(exchange) = clip.as_mut() {
                                     exchange.receive(serial, ack, text);
                                 }
@@ -2186,16 +2531,11 @@ async fn spawn_streaming_pipeline(
                                 }
                             }
                             ControlMessage::Pong {
-                                send_timestamp_us, ..
+                                sequence, send_timestamp_us, ..
                             } => {
-                                let now_us = ping_origin.elapsed().as_micros() as u64;
-                                let Some(rtt) = now_us
-                                    .checked_sub(send_timestamp_us)
-                                    .and_then(|d| u32::try_from(d).ok())
-                                else {
-                                    continue;
-                                };
-                                current_rtt_rx.store(rtt, Ordering::Relaxed);
+                                if let Some(rtt) = heartbeat_rx.lock().pong(sequence, send_timestamp_us, Instant::now()) {
+                                    current_rtt_rx.store(rtt, Ordering::Relaxed);
+                                }
                             }
                             ControlMessage::Disconnect { reason, .. } => {
                                 tracing::warn!("Сервер завершил сеанс: {}", reason);
@@ -2222,22 +2562,23 @@ async fn spawn_streaming_pipeline(
     let is_running_ping = Arc::clone(&is_running);
     let cancel_ping = Arc::clone(&cancel_notify);
     let ctrl_socket_ping = Arc::clone(&control_socket);
+    let heartbeat_tx = Arc::clone(&heartbeat);
     tokio::spawn(async move {
-        let mut seq = 1000u32;
+        let mut ticks = tokio::time::interval(health::PING_INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while is_running_ping.load(Ordering::Acquire) {
             tokio::select! {
                 _ = cancel_ping.notified() => break,
-                _ = tokio::time::sleep(Duration::from_millis(1000)) => {}
+                _ = ticks.tick() => {}
             }
             if !is_running_ping.load(Ordering::Acquire) {
                 break;
             }
-            seq = seq.wrapping_add(1);
-            let now_us = ping_origin.elapsed().as_micros() as u64;
+            let (sequence, send_timestamp_us) = heartbeat_tx.lock().ping(Instant::now());
             let ping = ControlMessage::Ping {
                 session_id,
-                sequence: seq,
-                send_timestamp_us: now_us,
+                sequence,
+                send_timestamp_us,
             };
             if let Ok(b) = ping.to_packet() {
                 let _ = ctrl_socket_ping.send_to(&b, host_ctrl_addr).await;
@@ -2249,6 +2590,7 @@ async fn spawn_streaming_pipeline(
     let is_running_input = Arc::clone(&is_running);
     let cancel_input = Arc::clone(&cancel_notify);
     let ctrl_socket_input = Arc::clone(&control_socket);
+    let input_suspended_task = Arc::clone(&input_suspended);
     tokio::spawn(async move {
         let mut input_buf = [0u8; 96];
         let mut input_seq = 0u32;
@@ -2276,6 +2618,12 @@ async fn spawn_streaming_pipeline(
                     },
                 }
             };
+            if (input_suspended_task.load(Ordering::Acquire) || !is_running_input.load(Ordering::Acquire))
+                && !matches!(&event, InputEvent::Keyboard { is_down: false, .. }
+                    | InputEvent::MouseButton { state: ButtonState::Released, .. })
+            {
+                continue;
+            }
             input_seq = input_seq.wrapping_add(1);
             let pkt = InputPacket::new(session_id, input_seq, event);
             if let Ok(len) = pkt.write_to_slice(&mut input_buf) {
@@ -2288,8 +2636,14 @@ async fn spawn_streaming_pipeline(
 
     // 10. Задача отправки команд управления (NACK/IDR/ClientStats)
     let ctrl_socket_cmds = Arc::clone(&control_socket);
+    let is_running_commands = Arc::clone(&is_running);
     tokio::spawn(async move {
         while let Some(msg) = control_cmd_rx.recv().await {
+            if !is_running_commands.load(Ordering::Acquire)
+                && !matches!(&msg, ControlMessage::Disconnect { .. })
+            {
+                continue;
+            }
             if let Ok(bytes) = msg.to_packet() {
                 let _ = ctrl_socket_cmds.send_to(&bytes, host_ctrl_addr).await;
             }
@@ -2307,6 +2661,7 @@ async fn spawn_streaming_pipeline(
         None
     });
     let audio_player_task = Arc::clone(&audio_player);
+    let recovery_epoch_rx = Arc::clone(&recovery_epoch);
 
     let receiver = std::thread::Builder::new()
         .name("video-receiver".into())
@@ -2325,6 +2680,7 @@ async fn spawn_streaming_pipeline(
             let mut latest_rx_frame_id: Option<u32> = None;
             let mut last_frame_id_opt: Option<u32> = None;
             let mut waiting_for_clean_keyframe = false;
+            let mut active_epoch = 0;
             let mut window = ReceiveWindow::default();
             let mut previous_complete = None;
             let mut sequence_gaps = 0u64;
@@ -2334,6 +2690,12 @@ async fn spawn_streaming_pipeline(
             let mut last_idr_request = Instant::now() - Duration::from_secs(1);
 
             while is_running_rx.load(Ordering::Acquire) {
+                let epoch = recovery_epoch_rx.load(Ordering::Acquire);
+                if epoch != active_epoch {
+                    active_epoch = epoch;
+                    reassembler.set_expected_session_id(Some(session_id));
+                    waiting_for_clean_keyframe = true;
+                }
                 if last_punch_sent.elapsed() >= Duration::from_millis(500) {
                     let _ = video_socket_task.send_to(punch_bytes, host_video_addr);
                     last_punch_sent = Instant::now();
@@ -2447,6 +2809,11 @@ async fn spawn_streaming_pipeline(
                                     pts_us = assembled_frame.timestamp_us,
                                     "reassembled"
                                 );
+                                if active_epoch != 0 && last_frame_id_opt
+                                    .is_some_and(|last| !core_transport::is_newer_frame(fid, last))
+                                {
+                                    continue;
+                                }
                                 if !assembled_frame.is_keyframe {
                                     let is_gap = match last_frame_id_opt {
                                         Some(last_id) => core_transport::is_newer_frame(
@@ -2474,7 +2841,10 @@ async fn spawn_streaming_pipeline(
                                         continue;
                                     }
                                 }
-                                if raw_frame_tx.try_send(assembled_frame).is_ok() {
+                                if raw_frame_tx.try_send(DecoderInput {
+                                    frame: assembled_frame,
+                                    recovery_epoch: active_epoch,
+                                }).is_ok() {
                                     waiting_for_clean_keyframe = false;
                                     last_frame_id_opt = Some(fid);
                                 } else {
@@ -2542,6 +2912,11 @@ async fn spawn_streaming_pipeline(
     };
 
     let session = StreamingSession {
+        heartbeat,
+        recovery_epoch,
+        input_suspended,
+        recovery: Recovery::new(now),
+        next_refresh_request: now,
         session_id,
         input_tx,
         control_tx: control_cmd_tx,
@@ -2574,9 +2949,9 @@ async fn spawn_streaming_pipeline(
     Ok(session)
 }
 
-fn client_event_loop(
-    builder: &mut winit::event_loop::EventLoopBuilder<()>,
-) -> Result<EventLoop<()>, winit::error::EventLoopError> {
+fn client_event_loop<T: 'static>(
+    builder: &mut winit::event_loop::EventLoopBuilder<T>,
+) -> Result<EventLoop<T>, winit::error::EventLoopError> {
     use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_REMOVE};
 
     let event_loop = builder.build()?;
@@ -2604,18 +2979,68 @@ fn client_event_loop(
 pub async fn run_client(
     app_config: AppConfig,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let Some(_instance) = tray::Instance::acquire(true)? else { return Ok(()) };
+    run_client_inner(app_config, false, None)
+}
+
+pub async fn launch_from_args() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use crate::launch_options::{parse, Launch};
+
+    let launch = parse(std::env::args_os().skip(1))?;
+    let Some(_instance) = tray::Instance::acquire(matches!(&launch, Launch::Manual(_)))? else {
+        return Ok(());
+    };
+    match launch {
+        Launch::Manual(host) => {
+            let mut config = AppConfig::load();
+            if let Some(host) = host {
+                let host = host.to_string_lossy();
+                let host = host.trim();
+                if !host.is_empty() {
+                    config.record_ip(host);
+                }
+            }
+            run_client_inner(config, false, None)
+        }
+        Launch::Auto(dir) => {
+            if let Err(error) = std::env::set_current_dir(&dir) {
+                let exe = std::env::current_exe()?;
+                let parent = exe.parent().ok_or("Не найдена папка приложения")?;
+                std::env::set_current_dir(parent)?;
+                return run_client_inner(AppConfig::default(), false,
+                    Some(format!("Не удалось открыть папку настроек автозапуска: {error}")));
+            }
+            let config = AppConfig::load();
+            if matches!(windows_startup::status(), Ok(Registration::Current)) {
+                run_client_inner(config, true, None)
+            } else {
+                run_client_inner(config, false,
+                    Some("Автозапуск для этой копии Remote-Ward не подтверждён. Хост не запускался.".into()))
+            }
+        }
+    }
+}
+
+fn run_client_inner(
+    app_config: AppConfig,
+    windows_launch: bool,
+    startup_error: Option<String>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _timer = core_transport::ScopedTimerPeriod::set(1);
 
     tracing::info!("============================================================");
     tracing::info!("              ЗАПУСК REMOTE-WARD LAUNCHER GUI               ");
     tracing::info!("============================================================");
 
-    let event_loop = client_event_loop(&mut EventLoop::builder())?;
+    let event_loop = client_event_loop(&mut EventLoop::<tray::Event>::with_user_event())?;
     event_loop.set_control_flow(ControlFlow::WaitUntil(
         Instant::now() + Duration::from_millis(1),
     ));
 
     let mut app = RemoteWardClientApp::new(app_config);
+    app.tray_proxy = Some(event_loop.create_proxy());
+    app.windows_launch = windows_launch;
+    app.launcher_ui.startup_error = startup_error;
     event_loop.run_app(&mut app)?;
 
     Ok(())

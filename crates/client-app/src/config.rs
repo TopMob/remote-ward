@@ -97,6 +97,8 @@ pub struct AppConfig {
     pub auto_codec: bool,
     pub preferred_codec: VideoCodec,
     pub is_host_mode: bool,
+    #[serde(default)]
+    pub autostart_host: bool,
     #[serde(default = "default_cas")]
     pub cas_sharpening: f32,
     #[serde(default = "default_true")]
@@ -123,6 +125,7 @@ impl Default for AppConfig {
             auto_codec: true,
             preferred_codec: VideoCodec::H264,
             is_host_mode: false,
+            autostart_host: false,
             cas_sharpening: default_cas(),
             fastsync_tearing: true,
             selected_monitor: 0,
@@ -251,6 +254,22 @@ impl AppConfig {
         };
         config.sanitize();
         config
+    }
+
+    pub(crate) fn set_autostart_host(&mut self, enabled: bool) -> Result<(), &'static str> {
+        let prior = self.autostart_host;
+        self.autostart_host = enabled;
+        self.save();
+        let observed = fs::read_to_string(Self::config_path())
+            .ok()
+            .and_then(|text| serde_json::from_str::<Self>(&text).ok())
+            .map(|saved| saved.autostart_host);
+        if observed == Some(enabled) {
+            Ok(())
+        } else {
+            self.autostart_host = prior;
+            Err("Не удалось сохранить настройку запуска хоста")
+        }
     }
 
     pub fn save(&self) {
@@ -388,6 +407,14 @@ mod tests {
         };
         cfg_inf.sanitize();
         assert_eq!(cfg_inf.cas_sharpening, 0.55);
+    }
+
+    #[test]
+    fn legacy_config_does_not_enable_host_autostart() {
+        let mut saved = serde_json::to_value(AppConfig::default()).unwrap();
+        saved.as_object_mut().unwrap().remove("autostart_host");
+        let loaded: AppConfig = serde_json::from_value(saved).unwrap();
+        assert!(!loaded.autostart_host);
     }
 
     #[test]

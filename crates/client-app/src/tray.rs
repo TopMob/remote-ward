@@ -1,0 +1,318 @@
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows::Win32::System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconGetRect,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIM_SETVERSION, NINF_KEY, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
+    NOTIFYICON_VERSION_4,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, DestroyMenu, FindWindowW,
+    GetCursorPos, LoadIconW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow,
+    TrackPopupMenu, HICON, IDI_APPLICATION, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW,
+    TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+};
+use winit::event_loop::EventLoopProxy;
+
+pub const WINDOW_CLASS: &str = "RemoteWard.Launcher.Window.v1";
+const MUTEX_NAME: PCWSTR = w!("Local\\RemoteWard.Launcher.Instance.v1");
+const ACTIVATION_MESSAGE: PCWSTR = w!("RemoteWard.Launcher.Activate.v1");
+const CALLBACK: u32 = WM_APP + 0x33;
+const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
+const TRAY_ID: u32 = 1;
+const SUBCLASS_ID: usize = 0x524D57;
+
+pub struct Instance(HANDLE);
+
+impl Instance {
+    pub fn acquire(activate: bool) -> windows::core::Result<Option<Self>> {
+        let handle = unsafe { CreateMutexW(None, false, MUTEX_NAME)? };
+        let duplicate = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
+        let guard = Self(handle);
+        if !duplicate {
+            return Ok(Some(guard));
+        }
+        if activate {
+            let class: Vec<_> = WINDOW_CLASS.encode_utf16().chain([0]).collect();
+            unsafe {
+                if let Ok(window) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) {
+                    let msg = RegisterWindowMessageW(ACTIVATION_MESSAGE);
+                    if msg != 0 {
+                        let _ = PostMessageW(window, msg, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Event {
+    Open,
+    Menu,
+    ExplorerRestarted,
+    HostChanged,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    Open,
+    ToggleHost,
+    Exit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HostStatus {
+    Off,
+    Starting,
+    Ready,
+    Connected,
+    Stopping,
+    Error,
+}
+
+impl HostStatus {
+    fn tooltip(self) -> &'static str {
+        match self {
+            Self::Off => "Remote-Ward · хост выключен",
+            Self::Starting => "Remote-Ward · запуск хоста",
+            Self::Ready => "Remote-Ward · хост ждёт подключения",
+            Self::Connected => "Remote-Ward · клиент подключён",
+            Self::Stopping => "Remote-Ward · остановка хоста",
+            Self::Error => "Remote-Ward · ошибка запуска хоста",
+        }
+    }
+
+    fn menu_label(self) -> &'static str {
+        match self {
+            Self::Off | Self::Error => "Запустить хост",
+            Self::Starting | Self::Ready | Self::Connected => "Остановить хост",
+            Self::Stopping => "Остановка хоста…",
+        }
+    }
+}
+
+struct Callback {
+    proxy: EventLoopProxy<Event>,
+    taskbar_created: u32,
+    activate: u32,
+}
+
+unsafe extern "system" fn subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    context: usize,
+) -> LRESULT {
+    let ctx = unsafe { &*(context as *const Callback) };
+    let event = if msg == CALLBACK {
+        match (lparam.0 as u32) & 0xFFFF {
+            NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP => Some(Event::Open),
+            WM_CONTEXTMENU | WM_RBUTTONUP => Some(Event::Menu),
+            _ => None,
+        }
+    } else if msg == ctx.taskbar_created {
+        Some(Event::ExplorerRestarted)
+    } else if msg == ctx.activate {
+        Some(Event::Open)
+    } else {
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    };
+    if let Some(event) = event {
+        let _ = ctx.proxy.send_event(event);
+    }
+    LRESULT(0)
+}
+
+pub struct Tray {
+    hwnd: HWND,
+    icon: HICON,
+    ready: bool,
+    state: HostStatus,
+    _callback: Box<Callback>,
+}
+
+impl Tray {
+    pub fn new(hwnd: HWND, proxy: EventLoopProxy<Event>) -> windows::core::Result<Self> {
+        unsafe {
+            let icon = GetModuleHandleW(PCWSTR::null())
+                .and_then(|module| LoadIconW(module, PCWSTR(1usize as *const u16)))
+                .or_else(|_| LoadIconW(None, IDI_APPLICATION))?;
+            let context = Box::new(Callback {
+                proxy,
+                taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+                activate: RegisterWindowMessageW(ACTIVATION_MESSAGE),
+            });
+            if context.taskbar_created == 0 || context.activate == 0 {
+                return Err(windows::core::Error::from_win32());
+            }
+            ChangeWindowMessageFilterEx(hwnd, context.taskbar_created, MSGFLT_ALLOW, None)?;
+            ChangeWindowMessageFilterEx(hwnd, CALLBACK, MSGFLT_ALLOW, None)?;
+            SetWindowSubclass(
+                hwnd,
+                Some(subclass),
+                SUBCLASS_ID,
+                &*context as *const Callback as usize,
+            )
+            .ok()?;
+            Ok(Self {
+                hwnd,
+                icon,
+                ready: false,
+                state: HostStatus::Off,
+                _callback: context,
+            })
+        }
+    }
+
+    fn data(&self) -> NOTIFYICONDATAW {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_ID,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP,
+            uCallbackMessage: CALLBACK,
+            hIcon: self.icon,
+            ..Default::default()
+        };
+        for (dst, src) in data
+            .szTip
+            .iter_mut()
+            .zip(self.state.tooltip().encode_utf16())
+        {
+            *dst = src;
+        }
+        data
+    }
+
+    pub fn ensure_registered(&mut self) -> bool {
+        if self.ready && unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data()).as_bool() } {
+            return true;
+        }
+        self.register()
+    }
+
+    pub fn register(&mut self) -> bool {
+        let mut data = self.data();
+        self.ready = unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            Shell_NotifyIconW(NIM_ADD, &data).as_bool()
+        };
+        if self.ready {
+            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
+            }
+        }
+        self.ready
+    }
+
+    pub fn set_status(&mut self, status: HostStatus) {
+        if self.state != status {
+            self.state = status;
+            if self.ready {
+                let data = self.data();
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+                }
+            }
+        }
+    }
+
+    pub fn menu(&self) -> windows::core::Result<Option<MenuAction>> {
+        let menu = Popup::new()?;
+        menu.append(1, "Открыть Remote-Ward", true)?;
+        menu.append(
+            2,
+            self.state.menu_label(),
+            self.state != HostStatus::Stopping,
+        )?;
+        unsafe {
+            AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+        }
+        menu.append(3, "Выход", true)?;
+        let mut position = POINT::default();
+        let own_icon = NOTIFYICONIDENTIFIER {
+            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_ID,
+            ..Default::default()
+        };
+        unsafe {
+            if let Ok(rect) = Shell_NotifyIconGetRect(&own_icon) {
+                position.x = (rect.left + rect.right) / 2;
+                position.y = rect.top;
+            } else {
+                GetCursorPos(&mut position)?;
+            }
+            let _ = SetForegroundWindow(self.hwnd);
+            let result = TrackPopupMenu(
+                menu.0,
+                TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                position.x,
+                position.y,
+                0,
+                self.hwnd,
+                None,
+            );
+            let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            Ok(match result.0 {
+                1 => Some(MenuAction::Open),
+                2 if self.state != HostStatus::Stopping => Some(MenuAction::ToggleHost),
+                3 => Some(MenuAction::Exit),
+                _ => None,
+            })
+        }
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        unsafe {
+            if self.ready {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &self.data());
+            }
+            let _ = RemoveWindowSubclass(self.hwnd, Some(subclass), SUBCLASS_ID);
+        }
+    }
+}
+
+struct Popup(windows::Win32::UI::WindowsAndMessaging::HMENU);
+
+impl Popup {
+    fn new() -> windows::core::Result<Self> {
+        unsafe { CreatePopupMenu().map(Self) }
+    }
+
+    fn append(&self, id: usize, title: &str, enabled: bool) -> windows::core::Result<()> {
+        let title: Vec<_> = title.encode_utf16().chain([0]).collect();
+        let mut flags = MF_STRING;
+        if !enabled {
+            flags |= MF_GRAYED;
+        }
+        unsafe { AppendMenuW(self.0, flags, id, PCWSTR(title.as_ptr())) }
+    }
+}
+
+impl Drop for Popup {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyMenu(self.0);
+        }
+    }
+}

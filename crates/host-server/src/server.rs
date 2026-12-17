@@ -110,6 +110,7 @@ pub struct ServerState {
     pub force_keyframe: Arc<AtomicBool>,
     pub selected_codec: Arc<RwLock<VideoCodec>>,
     pub is_running: Arc<AtomicBool>,
+    pub capture_primed: AtomicBool,
     pub frame_counter: Arc<AtomicU64>,
     pub initial_bitrate_kbps: u32,
     pub target_bitrate_kbps: Arc<AtomicU32>,
@@ -175,6 +176,9 @@ fn prepare_session(
         return Err("invalid display");
     }
     let _guard = state.session_lifecycle_lock.lock();
+    if !state.is_running.load(Ordering::Acquire) {
+        return Err("host stopping");
+    }
     let endpoint = *state.client_control_endpoint.read();
     let elapsed = state.last_client_activity.lock().elapsed();
     should_accept_client_hello(expected_token, hello.client_token, endpoint, src, elapsed)?;
@@ -218,7 +222,8 @@ fn prepare_session(
         }) {
             Ok(()) => true,
             Err(error) => {
-                tracing::warn!(?codec,%error,"encoder unavailable");
+                tracing::warn!(stage = "encoder_prepare", ?codec, width = w, height = h,
+                    fps, bitrate_kbps, ?size, %error, "encoder unavailable");
                 false
             }
         }
@@ -227,6 +232,8 @@ fn prepare_session(
         slot.set_limit(previous);
         "no common encoder"
     })?;
+    tracing::info!(stage = "encoder_prepare", ?codec, width = w, height = h, fps,
+        bitrate_kbps, ?size, "encoder opened and produced a probe frame");
     *state.stream_size.write() = size;
     *state.last_client_activity.lock() = Instant::now();
     *state.client_control_endpoint.write() = Some(src);
@@ -271,6 +278,7 @@ impl RemoteWardHost {
             force_keyframe: Arc::new(AtomicBool::new(true)),
             selected_codec: Arc::new(RwLock::new(config.preferred_codec)),
             is_running: Arc::new(AtomicBool::new(true)),
+            capture_primed: AtomicBool::new(false),
             frame_counter: Arc::new(AtomicU64::new(0)),
             initial_bitrate_kbps: initial_bitrate,
             target_bitrate_kbps: Arc::new(AtomicU32::new(initial_bitrate)),
@@ -332,10 +340,8 @@ impl RemoteWardHost {
             "       ЗАПУСК СЕРВЕРА REMOTE-WARD НА ХОСТЕ ({})       ",
             gpu_name
         );
-        tracing::info!(
-            "       AUTH TOKEN (REMOTE_WARD_TOKEN): {:016x}       ",
-            self.config.auth_token
-        );
+        tracing::info!(version = env!("CARGO_PKG_VERSION"), protocol = PROTOCOL_VERSION,
+            access_configured = self.config.auth_token != 0, "host build");
         tracing::info!("============================================================");
         if self.config.auth_token == 0 {
             tracing::warn!(
@@ -346,6 +352,8 @@ impl RemoteWardHost {
         // 1. Создаем сокет для управления и ввода с оптимизацией буферов и QoS DSCP
         let control_socket =
             Arc::new(UdpSocket::bind(format!("0.0.0.0:{}", self.config.control_port)).await?);
+        let video_socket_raw =
+            std::net::UdpSocket::bind(format!("0.0.0.0:{}", self.config.video_port))?;
         core_transport::optimize_udp_socket(&control_socket);
         tracing::info!(
             "Управляющий сокет (Control & Input) слушает на порту {} с QoS DSCP 46",
@@ -469,8 +477,6 @@ impl RemoteWardHost {
         };
 
         // 2. Создаем сокет для видеопотока с буфером 4 МБ для защиты от сброса пакетов ОС и QoS
-        let video_socket_raw =
-            std::net::UdpSocket::bind(format!("0.0.0.0:{}", self.config.video_port))?;
         let _ = video_socket_raw.set_read_timeout(Some(Duration::from_millis(200)));
         let sock_ref = socket2::SockRef::from(&video_socket_raw);
         let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
@@ -622,6 +628,9 @@ impl RemoteWardHost {
                     };
                     match recv_res {
                         Ok((len, src)) => {
+                            if !state.is_running.load(Ordering::Acquire) {
+                                break;
+                            }
                             let data = &buf[..len];
                             if data.is_empty() {
                                 continue;
@@ -738,7 +747,10 @@ impl RemoteWardHost {
                                         let (new_sid, selected, real_w, real_h) = match prepared {
                                             Ok(Ok(plan)) => plan,
                                             Ok(Err(reason)) => {
-                                                tracing::warn!(%src, reason, "ClientHello rejected");
+                                                tracing::warn!(stage = "host_handshake", reason,
+                                                    offered = ?hello.supported_codecs, preferred = ?hello.preferred_codec,
+                                                    width = hello.screen_width, height = hello.screen_height,
+                                                    fps = negotiated_fps, "ClientHello rejected");
                                                 if reason == "no common encoder" {
                                                     let rejection = ControlMessage::Disconnect {
                                                         session_id: 0,
@@ -886,13 +898,10 @@ impl RemoteWardHost {
                                         sequence,
                                         send_timestamp_us,
                                     } => {
-                                        let pong = ControlMessage::Pong {
-                                            session_id: ping_sid,
-                                            sequence,
-                                            send_timestamp_us,
-                                        };
-                                        if let Ok(pong_bytes) = pong.to_packet() {
-                                            let _ = socket.send_to(&pong_bytes, src).await;
+                                        if let Some(pong) = active_pong(&state, src, ping_sid, sequence, send_timestamp_us) {
+                                            if let Ok(pong_bytes) = pong.to_packet() {
+                                                let _ = socket.send_to(&pong_bytes, src).await;
+                                            }
                                         }
                                     }
 
@@ -1366,6 +1375,7 @@ impl RemoteWardHost {
                     width,
                     height,
                 );
+                state_capture.capture_primed.store(true, Ordering::Release);
             }
             let session_id = state_capture.session_id.load(Ordering::Acquire);
             if session_id == 0 || send_capacity.capacity() == 0 {
@@ -1942,6 +1952,17 @@ impl RemoteWardHost {
         }
 
         self.state.is_running.store(false, Ordering::SeqCst);
+        if let Some((sid, addr)) = retire_for_shutdown(&self.state) {
+            let notice = ControlMessage::Disconnect {
+                session_id: sid,
+                reason: "host_stopped".into(),
+            };
+            if let Ok(packet) = notice.to_packet() {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(100), control_socket_ack.send_to(&packet, addr)
+                ).await;
+            }
+        }
         self.input_injector.release_all();
         // Явный порядок остановки: сначала запрещаем создание новых сессий кодирования и уничтожаем
         // текущий кодировщик ДО остановки capture_session (чтобы не зависеть от обратного порядка Drop).
@@ -1973,6 +1994,7 @@ impl RemoteWardHost {
             [hole_punch_thread, video_sender_thread, nack_thread],
         )
         .await;
+        self.input_injector.release_all();
         drop(paced_sender);
         drop(control_socket_ack);
         drop(control_socket);
@@ -2087,6 +2109,30 @@ fn parse_auth_token_from_json(content: &str) -> Option<u64> {
 
 /// Строгая проверка точного совпадения `SocketAddr` (IP + порт).
 #[inline]
+fn active_pong(
+    state: &ServerState,
+    src: SocketAddr,
+    session_id: u64,
+    sequence: u32,
+    send_timestamp_us: u64,
+) -> Option<ControlMessage> {
+    let _guard = state.session_lifecycle_lock.lock();
+    (state.is_running.load(Ordering::Acquire)
+        && session_id != 0
+        && session_id == state.session_id.load(Ordering::Acquire)
+        && is_exact_endpoint(*state.client_control_endpoint.read(), src))
+    .then_some(ControlMessage::Pong { session_id, sequence, send_timestamp_us })
+}
+
+fn retire_for_shutdown(state: &ServerState) -> Option<(u64, SocketAddr)> {
+    let _guard = state.session_lifecycle_lock.lock();
+    let sid = state.session_id.swap(0, Ordering::AcqRel);
+    let addr = state.client_control_endpoint.write().take();
+    *state.client_endpoint.write() = None;
+    *state.virtual_mic.lock() = None;
+    addr.filter(|_| sid != 0).map(|addr| (sid, addr))
+}
+
 fn is_exact_endpoint(endpoint: Option<SocketAddr>, src: SocketAddr) -> bool {
     endpoint.is_some_and(|ep| ep == src)
 }
@@ -2530,6 +2576,25 @@ mod tests {
         assert_eq!(select_codec(&h, |c| c == VideoCodec::H264), None);
         h.supported_codecs.clear();
         assert_eq!(select_codec(&h, |_| panic!("unadvertised codec")), None);
+    }
+
+    #[test]
+    fn ping_only_answers_for_the_current_session_and_endpoint() {
+        let host = RemoteWardHost::new(HostConfig { auth_token: 42, ..HostConfig::default() });
+        let state = host.state();
+        let addr = "127.0.0.1:31000".parse().unwrap();
+        let other_port = "127.0.0.1:31001".parse().unwrap();
+        *state.client_control_endpoint.write() = Some(addr);
+        state.session_id.store(10, Ordering::Release);
+        assert!(matches!(active_pong(&state, addr, 10, 4, 17),
+            Some(ControlMessage::Pong { session_id: 10, sequence: 4, send_timestamp_us: 17 })));
+        assert!(active_pong(&state, other_port, 10, 4, 17).is_none());
+        assert!(active_pong(&state, addr, 9, 4, 17).is_none());
+        assert!(active_pong(&state, addr, 0, 4, 17).is_none());
+        host.stop();
+        assert_eq!(retire_for_shutdown(&state), Some((10, addr)));
+        assert!(active_pong(&state, addr, 10, 4, 17).is_none());
+        assert_eq!(retire_for_shutdown(&state), None);
     }
 
     #[test]

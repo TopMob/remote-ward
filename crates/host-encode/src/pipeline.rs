@@ -10,7 +10,7 @@ use windows::Win32::Graphics::{
         ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
         D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
     },
-    Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+    Dxgi::{Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC}, IDXGIDevice},
 };
 
 pub struct CaptureFrame<'a> {
@@ -178,6 +178,20 @@ impl Pipeline {
         if unsafe { frame.texture.GetDevice()? }.as_raw() != frame.device.as_raw() {
             return Err(EncodeError::DeviceLost);
         }
+        if let Ok(device) = frame.device.cast::<IDXGIDevice>() {
+            if let Ok(desc) = unsafe { device.GetAdapter().and_then(|adapter| adapter.GetDesc()) } {
+                let name = String::from_utf16_lossy(&desc.Description);
+                tracing::info!(
+                    stage = "capture_device",
+                    adapter = name.trim_end_matches('\0'),
+                    vendor_id = desc.VendorId,
+                    device_id = desc.DeviceId,
+                    width = frame.size.0,
+                    height = frame.size.1,
+                    "capture adapter bound to encoder pipeline"
+                );
+            }
+        }
         self.source = Some((frame.device.clone(), frame.size, frame.reusable));
         Ok(true)
     }
@@ -237,7 +251,7 @@ impl Pipeline {
             match candidate {
                 Ok(encoder) => Some(encoder),
                 Err(error) => {
-                    tracing::debug!(%error,"encoder candidate unavailable");
+                    tracing::debug!(?format, %error, "encoder candidate unavailable");
                     failure = error;
                     None
                 }

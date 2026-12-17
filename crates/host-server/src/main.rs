@@ -1,4 +1,5 @@
 use host_server::{HostConfig, RemoteWardHost};
+use std::io::IsTerminal;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
@@ -13,6 +14,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = HostConfig::default();
+    if std::io::stderr().is_terminal() {
+        eprintln!("Токен доступа (не включайте в отчёты): {:016x}", config.auth_token);
+    }
     let host = RemoteWardHost::new(config);
 
     host.run().await.map_err(|e| anyhow::anyhow!("{e}"))?;

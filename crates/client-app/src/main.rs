@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use client_app::{log_buffer::InAppLogLayer, run_client, AppConfig};
+use client_app::{launch_from_args, log_buffer::InAppLogLayer};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
@@ -15,17 +15,13 @@ async fn main() -> anyhow::Result<()> {
         .with(InAppLogLayer)
         .init();
 
-    let mut app_config = AppConfig::load();
-
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        protocol = core_protocol::PROTOCOL_VERSION,
+        "client build"
+    );
     // Если передан адрес хоста в аргументах (например, из launcher.bat 192.168.1.4), сохраняем в конфиг
-    if let Some(host_arg) = std::env::args().nth(1) {
-        let host_arg = host_arg.trim();
-        if !host_arg.is_empty() {
-            app_config.record_ip(host_arg);
-        }
-    }
-
-    let res = run_client(app_config).await;
+    let res = launch_from_args().await;
     res.map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
 }

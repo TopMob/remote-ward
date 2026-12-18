@@ -48,7 +48,8 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# Быстрая сборка для разработки
+# dev и test делят зависимости. Сохраняем строки для трассировок без полного PDB.
 [profile.dev]
 opt-level = 1
-debug = true
+debug = "line-tables-only"
+incremental = false

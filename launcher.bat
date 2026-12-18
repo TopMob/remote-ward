@@ -17,12 +17,17 @@ if exist "client-app.exe" (
     if exist "Cargo.toml" (
         where cargo >nul 2>&1
         if !ERRORLEVEL! equ 0 (
-            echo [Remote-Ward] Checking/building release binary...
-            cargo build --release -p client-app
-            if !ERRORLEVEL! neq 0 (
-                echo [Remote-Ward] ERROR: Build failed.
-                pause
-                exit /b 1
+            powershell -NoProfile -File "scripts\prepare-launch.ps1"
+            if !ERRORLEVEL! equ 10 (
+                echo [Remote-Ward] Opening running client...
+            ) else (
+                echo [Remote-Ward] Checking/building release binary...
+                cargo build --release -p client-app
+                if !ERRORLEVEL! neq 0 (
+                    echo [Remote-Ward] ERROR: Build failed.
+                    pause
+                    exit /b 1
+                )
             )
         )
     )

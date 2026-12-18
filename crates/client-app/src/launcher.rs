@@ -30,7 +30,6 @@ pub enum LauncherAction {
     Connect(String),
     Disconnect,
     Retry,
-    HideLauncher,
     Exit,
     SetWindowsStartup(bool),
     SwitchMonitor,
@@ -63,7 +62,6 @@ pub struct HostLiveInfo {
     pub(crate) is_stopping: bool,
     pub(crate) is_ready: bool,
     pub client_addr: Option<SocketAddr>,
-    pub public_addr: Option<SocketAddr>,
     pub frames_streamed: u64,
     pub auth_token: u64,
 }
@@ -92,7 +90,6 @@ pub struct LauncherUI {
     pub(crate) tray_error: Option<String>,
     pub(crate) host_error: Option<String>,
     pub copied_ip_at: Option<Instant>,
-    pub copied_wan_at: Option<Instant>,
     pub copied_vpn_at: Option<Instant>,
     pub copied_token_at: Option<Instant>,
     pub cached_local_ip: String,
@@ -132,7 +129,6 @@ impl LauncherUI {
             tray_error: None,
             host_error: None,
             copied_ip_at: None,
-            copied_wan_at: None,
             copied_vpn_at: None,
             copied_token_at: None,
             cached_local_ip: get_local_ip_string(),
@@ -201,7 +197,7 @@ impl LauncherUI {
     /// Отрисовка основного окна лаунчера с боковой панелью навигации (Parsec / Moonlight style)
     pub fn draw_launcher(&mut self, ctx: &egui::Context, config: &mut AppConfig) -> LauncherAction {
         let mut action = LauncherAction::None;
-        let mut sidebar_action = LauncherAction::None;
+        let mut exit_requested = false;
 
         if matches!(
             self.active_tab,
@@ -231,14 +227,6 @@ impl LauncherUI {
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 6.;
-                    ui.add_space(4.);
-                    ui.label(
-                        RichText::new("REMOTE WARD")
-                            .size(13.)
-                            .strong()
-                            .color(theme::ACCENT_TEXT),
-                    );
-                    ui.add_space(18.);
                     for (tab, title) in [
                         (LauncherTab::Connect, "Подключение"),
                         (LauncherTab::Host, "Хост"),
@@ -290,22 +278,6 @@ impl LauncherUI {
                             }
                         }
                     }
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                        if ui.button("Выход").clicked() {
-                            sidebar_action = LauncherAction::Exit;
-                        }
-                        if ui.add_enabled(self.connecting_addr.is_none(), egui::Button::new("Свернуть в трей")).clicked() {
-                            sidebar_action = LauncherAction::HideLauncher;
-                        }
-                        if self.active_tab != LauncherTab::Host
-                            && self.host_server_info.as_ref().is_some_and(|h| h.is_running && h.is_ready)
-                        {
-                            ui.horizontal(|ui| {
-                                draw_status_dot(ui, theme::SUCCESS, 4.0);
-                                ui.label(RichText::new("Хост активен").color(theme::SUCCESS));
-                            });
-                        }
-                    });
                 });
             });
 
@@ -316,7 +288,15 @@ impl LauncherUI {
                     .inner_margin(egui::Margin::symmetric(28.0, 24.0)),
             )
             .show(ctx, |ui| {
-                for message in [&self.tray_error, &self.host_error, &self.startup_error].into_iter().flatten() {
+                if let Some(message) = &self.tray_error {
+                    theme::banner(theme::DANGER).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(message);
+                            exit_requested = ui.button("Выйти из приложения").clicked();
+                        });
+                    });
+                }
+                for message in [&self.host_error, &self.startup_error].into_iter().flatten() {
                     theme::banner(theme::DANGER).show(ui, |ui| { ui.label(message); });
                 }
                 match self.active_tab {
@@ -335,8 +315,8 @@ impl LauncherUI {
                 }
             });
 
-        if !matches!(sidebar_action, LauncherAction::None) {
-            sidebar_action
+        if exit_requested {
+            LauncherAction::Exit
         } else if quick_start {
             LauncherAction::ToggleHostServer
         } else {
@@ -405,7 +385,7 @@ impl LauncherUI {
         let avail_width = ui.available_width();
         let columns = compute_connect_column_widths(avail_width);
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("connect").show(ui, |ui| {
             if let Some((left_width, right_width)) = columns {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
@@ -651,7 +631,7 @@ impl LauncherUI {
         let mut action = LauncherAction::None;
         let card_width = (ui.available_width() - 64.0).clamp(280.0, 620.0);
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("host").show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(16.0);
 
@@ -756,8 +736,8 @@ impl LauncherUI {
                             }
                         });
 
-                        ui.add_space(6.0);
                         if let Some(ref vpn_ip) = self.cached_vpn_ip {
+                            ui.add_space(6.0);
                             let vpn_endpoint = format!("{}:48001", vpn_ip);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
@@ -786,37 +766,6 @@ impl LauncherUI {
                         }
 
                         if is_running {
-                            if let Some(wan_addr) =
-                                self.host_server_info.as_ref().and_then(|i| i.public_addr)
-                            {
-                                let wan_str = wan_addr.to_string();
-                                ui.add_space(6.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new("Внешний адрес")
-                                            .size(14.0)
-                                            .color(theme::TEXT_DIM),
-                                    );
-                                    ui.label(
-                                        RichText::new(&wan_str)
-                                            .size(14.0)
-                                            .color(theme::ACCENT_TEXT),
-                                    );
-                                    let copied = self
-                                        .copied_wan_at
-                                        .is_some_and(|t| t.elapsed().as_secs_f32() < 2.0);
-                                    let label = if copied {
-                                        "Скопировано!"
-                                    } else {
-                                        "Копировать"
-                                    };
-                                    if ui.button(RichText::new(label).size(14.0)).clicked() {
-                                        ui.output_mut(|o| o.copied_text = wan_str.clone());
-                                        self.copied_wan_at = Some(Instant::now());
-                                    }
-                                });
-                            }
-
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
@@ -913,10 +862,10 @@ impl LauncherUI {
     fn draw_settings_tab(&mut self, ui: &mut egui::Ui, config: &mut AppConfig) -> LauncherAction {
         let mut action = LauncherAction::None;
         let two_cols = ui.available_width() >= 600.0;
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("settings").show(ui, |ui| {
             theme::card(theme::CARD_PADDING).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(theme::section_title("Автозапуск Windows"));
+                ui.label(theme::section_title("Автозапуск на этом компьютере"));
                 let mut registered = self.startup_registration == Some(Registration::Current);
                 let can_change = matches!(self.startup_registration, Some(Registration::Missing | Registration::Current));
                 if ui.add_enabled(can_change, egui::Checkbox::new(&mut registered, "Запускать Remote-Ward при входе в Windows")).changed() {
@@ -931,8 +880,6 @@ impl LauncherUI {
                 if self.startup_registration == Some(Registration::Other) {
                     ui.label("Запись принадлежит другой копии Remote-Ward или отличается от ожидаемой. Эта копия её не меняет.");
                 }
-                ui.label("Хост использует те же порты, токен и сетевую доступность, что при ручном запуске. Существующий проброс портов продолжит действовать.");
-                ui.label("Только после входа в ваш аккаунт. Windows может отключить или отложить запуск.");
             });
             ui.add_space(12.0);
             if two_cols {
@@ -948,7 +895,7 @@ impl LauncherUI {
             ui.add_space(12.0);
             theme::card(theme::CARD_PADDING).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(theme::section_title("Сочетания клавиш"));
+                ui.label(theme::section_title("Сочетания клавиш клиента"));
                 ui.add_space(8.0);
                 for (action, title, binding) in [
                     (ShortcutAction::Menu, "Меню сессии", config.menu()),
@@ -986,12 +933,12 @@ impl LauncherUI {
             ui.add_space(12.0);
             theme::card(theme::CARD_PADDING).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(theme::section_title("Передача по сети (экономия трафика)"));
+                ui.label(theme::section_title("Звук и обмен данными"));
                 ui.add_space(8.0);
                 if ui
                     .checkbox(
                         &mut config.audio_enabled,
-                        "Системный звук с хоста (~1.6 Мбит/с)",
+                        "Слушать звук хоста на клиенте",
                     )
                     .on_hover_text("При выключении хост прекращает отправку аудиопотока по сети.")
                     .changed()
@@ -1001,7 +948,7 @@ impl LauncherUI {
                 if ui
                     .checkbox(
                         &mut config.mic_auto_enable,
-                        "Авто-включение микрофона (~1.6 Мбит/с)",
+                        "Передавать микрофон клиента на хост при подключении",
                     )
                     .on_hover_text("Автоматически запускать передачу микрофона с этого устройства при подключении.")
                     .changed()
@@ -1009,7 +956,7 @@ impl LauncherUI {
                     config.save();
                 }
                 if ui
-                    .checkbox(&mut config.clipboard, "Общий буфер обмена")
+                    .checkbox(&mut config.clipboard, "Общий буфер обмена (включите на обоих ПК)")
                     .on_hover_text("Синхронизация текста между буфером обмена клиента и хоста.")
                     .changed()
                 {
@@ -1035,7 +982,9 @@ impl LauncherUI {
         theme::card(theme::CARD_PADDING)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(theme::section_title("Видео"));
+                ui.label(theme::section_title("Видео сеанса"));
+                ui.label(theme::dim("Клиент запрашивает эти параметры у хоста."))
+                    .on_hover_text("При запуске встроенного хоста кодек, битрейт и FPS задают начальные значения. Разрешение выбирает клиент.");
                 ui.spacing_mut().combo_width = ui.available_width().min(300.0);
                 ui.add_space(10.0);
 
@@ -1167,7 +1116,7 @@ impl LauncherUI {
         theme::card(theme::CARD_PADDING)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(theme::section_title("Вывод"));
+                ui.label(theme::section_title("Вывод на клиенте"));
                 ui.spacing_mut().combo_width = ui.available_width().min(300.0);
                 ui.add_space(10.0);
 
@@ -1213,18 +1162,10 @@ impl LauncherUI {
                             .color(theme::TEXT),
                     );
                     ui.separator();
-                    let (vpn_text, vpn_color) = match self.cached_vpn_ip {
-                        Some(ref ip) => (
-                            format!("VPN / Tailscale IP: {}", ip),
-                            theme::SUCCESS,
-                        ),
-                        None => (
-                            "VPN / Tailscale IP: не обнаружен".to_string(),
-                            theme::TEXT_DIM,
-                        ),
-                    };
-                    ui.label(RichText::new(vpn_text).size(14.0).color(vpn_color));
-                    ui.separator();
+                    if let Some(ip) = &self.cached_vpn_ip {
+                        ui.label(RichText::new(format!("VPN IP: {ip}")).size(14.0).color(theme::SUCCESS));
+                        ui.separator();
+                    }
                     let fs_text = if self.tearing_supported {
                         "DXGI FastSync: Поддерживается"
                     } else {
@@ -1303,6 +1244,7 @@ impl LauncherUI {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 egui::ScrollArea::vertical()
+                    .id_salt("logs")
                     .stick_to_bottom(true)
                     .max_height(ui.available_height().max(180.0))
                     .show(ui, |ui| {
@@ -1577,8 +1519,10 @@ fn nav_button(ui: &egui::Ui, rect: egui::Rect, title: &str) -> egui::Response {
 }
 
 fn highlight_focus(ui: &egui::Ui, response: &egui::Response) {
-    if response.has_focus() {
+    if response.gained_focus() {
         response.scroll_to_me(None);
+    }
+    if response.has_focus() {
         ui.painter().rect_stroke(
             response.rect.expand(2.0),
             10.0,

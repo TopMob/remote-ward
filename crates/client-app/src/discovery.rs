@@ -5,7 +5,7 @@
 use core_protocol::{HostBeacon, DISCOVERY_PORT};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,17 @@ pub struct DiscoveredHost {
     pub beacon: HostBeacon,
     pub sender_addr: SocketAddr,
     pub last_seen: Instant,
+}
+
+fn remote_beacon(mut beacon: HostBeacon, sender: SocketAddr) -> Option<HostBeacon> {
+    let ip = sender.ip();
+    // Привязка без отправки пакетов проверяет все локальные интерфейсы, включая VPN.
+    // Проверяем источник UDP, а не имя или заявленный хостом адрес.
+    if ip.is_loopback() || ip.is_unspecified() || UdpSocket::bind((ip, 0)).is_ok() {
+        return None;
+    }
+    beacon.host_ip = ip.to_string();
+    Some(beacon)
 }
 
 fn upsert_discovered_host(
@@ -97,11 +108,10 @@ impl LanDiscovery {
             loop {
                 match socket.recv_from(&mut buf).await {
                     Ok((len, src)) => {
-                        if let Ok(mut beacon) = HostBeacon::from_bytes(&buf[..len]) {
-                            // Источник UDP-пакета всегда надёжнее поля в маяке (защита от VPN fake-IP на хосте)
-                            if !src.ip().is_loopback() && !src.ip().is_unspecified() {
-                                beacon.host_ip = src.ip().to_string();
-                            }
+                        if let Ok(beacon) = HostBeacon::from_bytes(&buf[..len]) {
+                            let Some(beacon) = remote_beacon(beacon, src) else {
+                                continue;
+                            };
                             let now = Instant::now();
                             let mut map = hosts_clone.lock();
                             if !upsert_discovered_host(&mut map, beacon, src, now) {
@@ -155,6 +165,22 @@ mod tests {
             max_fps: 60,
             gpu_name: "TestGPU".to_string(),
         }
+    }
+
+    #[test]
+    fn discovery_ignores_own_beacons_but_keeps_remote_namesakes() {
+        let beacon = make_beacon("127.0.0.1", 48001, "same-name");
+        for ip in ["127.0.0.1", "0.0.0.0"] {
+            let src = format!("{ip}:12345").parse().unwrap();
+            assert!(remote_beacon(beacon.clone(), src).is_none());
+        }
+        if let Some(ip) = core_transport::get_local_ip() {
+            assert!(remote_beacon(beacon.clone(), SocketAddr::new(ip, 12345)).is_none());
+        }
+        let src = "192.0.2.42:12345".parse().unwrap();
+        let remote = remote_beacon(beacon, src).unwrap();
+        assert_eq!(remote.host_ip, "192.0.2.42");
+        assert_eq!(remote.server_name, "same-name");
     }
 
     #[test]

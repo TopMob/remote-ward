@@ -315,6 +315,11 @@ pub struct RemoteWardClientApp {
     pub last_egui_paint_err_log: Option<Instant>,
 }
 
+fn launcher_scrolling(input: &egui::InputState) -> bool {
+    // Учитываем инерцию egui и последний кадр после применения смещения ScrollArea.
+    input.time_since_last_scroll() < 0.05 || input.pointer.is_decidedly_dragging()
+}
+
 fn log_egui_paint_error(last_log: &mut Option<Instant>, context: &str, err: &windows::core::Error) {
     if last_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
         tracing::warn!("Ошибка отрисовки egui ({}): {:?}", context, err);
@@ -996,7 +1001,6 @@ impl RemoteWardClientApp {
             let state = h.host.state();
             let is_running = state.is_running.load(Ordering::Relaxed);
             let client = *state.client_endpoint.read();
-            let public_addr = *state.public_endpoint.read();
             let frames = state.frame_counter.load(Ordering::Relaxed);
             let auth_token = h.host.config().auth_token;
             self.launcher_ui.host_server_info = Some(crate::launcher::HostLiveInfo {
@@ -1004,7 +1008,6 @@ impl RemoteWardClientApp {
                 is_stopping: !is_running,
                 is_ready: state.capture_primed.load(Ordering::Acquire),
                 client_addr: client,
-                public_addr,
                 frames_streamed: frames,
                 auth_token,
             });
@@ -1821,7 +1824,6 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                 }
                 LauncherAction::Retry => self.reconnect_manually(),
                 LauncherAction::ToggleHostServer => self.toggle_host(),
-                LauncherAction::HideLauncher => self.hide_launcher(),
                 LauncherAction::Exit => self.request_exit(event_loop),
                 LauncherAction::SetWindowsStartup(enabled) => {
                     self.launcher_ui.startup_error = windows_startup::set(enabled).err();
@@ -1831,10 +1833,17 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
             }
 
             if let Some(ref mut d3d11) = self.renderer {
+                // В лаунчере кадры синхронизируем с дисплеем. Стрим задаёт свой режим перед кадром.
+                d3d11.set_fastsync_enabled(false);
                 // Очистка SwapChain глубоким обсидиановым фоном #0c0a14
                 d3d11.clear([0.047, 0.039, 0.078, 1.0]);
             }
-            let _ = self.paint_egui_and_present(screen_w, screen_h, launcher_draw_data, "launcher");
+            if self.paint_egui_and_present(screen_w, screen_h, launcher_draw_data, "launcher")
+                && self.egui_ctx.input(launcher_scrolling)
+            {
+                // Present(1) уже ждёт VSync, дополнительная пауза в 33 мс пропускает кадры.
+                event_loop.set_control_flow(ControlFlow::Poll);
+            }
         }
     }
 }
@@ -3051,6 +3060,41 @@ mod tests {
     use super::*;
     use windows::Win32::UI::Input::{GetRegisteredRawInputDevices, RAWINPUTDEVICE};
     use winit::platform::windows::EventLoopBuilderExtWindows;
+
+    #[test]
+    fn launcher_tracks_smooth_scroll_until_it_settles() {
+        let ctx = egui::Context::default();
+        let mut offsets = Vec::new();
+        for frame in 0..60 {
+            let mut input = egui::RawInput {
+                time: Some(frame as f64 / 120.0),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(880., 580.))),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(egui::pos2(200., 100.)));
+            if frame == 2 {
+                input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0., -1.),
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let area = egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.allocate_space(egui::vec2(800., 1600.));
+                    });
+                    offsets.push(area.state.offset.y);
+                });
+            });
+            if (2..10).contains(&frame) {
+                assert!(ctx.input(launcher_scrolling));
+            }
+        }
+        assert!(offsets.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(offsets.windows(2).filter(|pair| pair[0] < pair[1]).count() > 5);
+        assert!(!ctx.input(launcher_scrolling));
+    }
 
     #[test]
     fn hud_without_mouse_presses_sends_nothing() {

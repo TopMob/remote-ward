@@ -14,6 +14,7 @@ fn percentile(samples: &mut [Duration], pct: f64) -> Duration {
 }
 
 #[test]
+#[ignore = "injects real Win32 input, use an isolated test desktop"]
 fn test_input_serialization_and_injection_stress() {
     println!("\n================================================================================");
     println!(" [STRESS TEST] High Frequency Input Serialization & Injection (20,000 Events)");
@@ -156,6 +157,7 @@ fn test_input_serialization_and_injection_stress() {
 }
 
 #[test]
+#[ignore = "injects real Win32 input, use an isolated test desktop"]
 fn test_stuck_keys_tracking_and_release_all() {
     println!("\n================================================================================");
     println!(" [STRESS TEST] Stuck Keys Tracking & Clean release_all Verification");
@@ -295,6 +297,7 @@ fn test_stuck_keys_tracking_and_release_all() {
 }
 
 #[test]
+#[ignore = "injects real Win32 input, use an isolated test desktop"]
 fn test_scancode_validation_and_cap_regression() {
     let injector = WindowsInputInjector::with_dimensions(1920, 1080);
 

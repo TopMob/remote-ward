@@ -1,0 +1,131 @@
+use super::*;
+#[derive(Default)]
+pub(super) struct HeldMouseButtons(u8);
+
+impl HeldMouseButtons {
+    pub(super) fn forward(
+        &mut self,
+        tx: &mpsc::UnboundedSender<InputEvent>,
+        button: MouseButton,
+        state: ButtonState,
+    ) {
+        let bit = 1u8 << (button as u8);
+        let pressed = state == ButtonState::Pressed;
+        if (self.0 & bit != 0) == pressed {
+            return;
+        }
+        if tx.send(InputEvent::MouseButton { button, state }).is_ok() {
+            self.0 ^= bit;
+        }
+    }
+
+    pub(super) fn release(&mut self, tx: &mpsc::UnboundedSender<InputEvent>) {
+        // An unmatched right-button up can open the desktop context menu.
+        for button in [
+            MouseButton::Left,
+            MouseButton::Right,
+            MouseButton::Middle,
+            MouseButton::X1,
+            MouseButton::X2,
+        ] {
+            self.forward(tx, button, ButtonState::Released);
+        }
+        self.0 = 0;
+    }
+}
+
+impl RemoteWardClientApp {
+    pub(super) fn shortcut_failure(&mut self, error: String) {
+        if self.shortcut_error.as_ref() != Some(&error) {
+            tracing::error!("Shortcut capture: {error}");
+        }
+        self.shortcut_error = Some(error);
+        self.shortcut_retry = Some(Instant::now() + Duration::from_secs(2));
+    }
+
+    pub(super) fn maintain_keyboard_worker(&mut self) {
+        if self
+            .shortcuts
+            .as_ref()
+            .is_some_and(shortcuts::ShortcutHook::finished)
+        {
+            if let Some(mut worker) = self.shortcuts.take() {
+                let error = worker
+                    .stop()
+                    .unwrap_or_else(|| "Поток клавиатуры завершён".into());
+                self.shortcut_failure(error);
+            }
+        }
+        if self.shortcuts.is_none() && self.shortcut_retry.is_none_or(|t| Instant::now() >= t) {
+            if let Some(hwnd) = self.get_hwnd() {
+                match shortcuts::ShortcutHook::install(hwnd, self.keyboard.clone()) {
+                    Ok(hook) => {
+                        self.shortcuts = Some(hook);
+                        self.shortcut_retry = None;
+                    }
+                    Err(e) => self.shortcut_failure(e.to_string()),
+                }
+            }
+        }
+    }
+
+    pub(super) fn sync_stream_input(&mut self) {
+        let focused = self.window.as_ref().is_some_and(Window::has_focus);
+        if let Some(session) = self
+            .session
+            .as_ref()
+            .filter(|s| focused && !self.launcher_ui.show_overlay && s.accepts_input())
+        {
+            self.keyboard.resume(&session.input_tx);
+            self.set_mouse_capture(self.launcher_ui.relative_mouse);
+        } else {
+            self.keyboard.pause();
+            self.set_mouse_capture(false);
+        }
+    }
+
+    pub(super) fn set_mouse_capture(&mut self, capture: bool) {
+        if self.mouse_captured == capture {
+            return;
+        }
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let mode = if capture {
+            winit::window::CursorGrabMode::Confined
+        } else {
+            winit::window::CursorGrabMode::None
+        };
+        if let Err(e) = window.set_cursor_grab(mode) {
+            tracing::warn!("Cursor grab {mode:?}: {e}");
+            if capture {
+                self.launcher_ui.relative_mouse = false;
+                return;
+            }
+        }
+        window.set_cursor_visible(!capture);
+        self.mouse_captured = capture;
+    }
+
+    pub(super) fn release_held_inputs(&mut self) {
+        self.keyboard.pause();
+        self.set_mouse_capture(false);
+        if let Some(ref session) = self.session {
+            self.held_mouse.release(&session.input_tx);
+        }
+    }
+}
+pub(super) fn cursor_pixel(
+    (x, y): (f64, f64),
+    (ox, oy, w, h): (f64, f64, f64, f64),
+    (fw, fh): (u32, u32),
+) -> Option<(u32, u32)> {
+    let axis = |v: f64, origin: f64, extent: f64, pixels: u32| {
+        let local = v - origin;
+        if pixels == 0 || extent < 1. || !(0.0..extent).contains(&local) {
+            return None;
+        }
+        Some(((local / (extent - 1.).max(1.)).min(1.) * (pixels - 1) as f64).round() as u32)
+    };
+    Some((axis(x, ox, w, fw)?, axis(y, oy, h, fh)?))
+}

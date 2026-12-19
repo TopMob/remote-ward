@@ -246,16 +246,20 @@ fn test_synthetic_packet_loss_and_nack_recovery() {
         );
     }
 
-    // Test 2: 5% packet loss with realistic network jitter and occasional unrecoverable frames
+    // Test 2: one NACK after the last datagram, including losses at the tail.
     {
         println!("--> Scenario B: 5% Packet Loss & Dirty Frame Dropping");
         let mut reassembler = FrameReassembler::new(Duration::from_millis(30));
         let mut nack_buffer = NackBuffer::new();
         let mut rng = SimpleRng::new(12345);
 
-        let total_frames = 200;
+        // 35 datagrams/frame at MTU 1280. With independent drops the expected
+        // completion rate is (1 - 0.05 * 0.10)^35, about 84%. Exercise enough
+        // frames to distinguish that from the 80% floor and check each delivery.
+        let total_frames = 2000;
         let mut completed_frames = 0;
         let mut dropped_frames = 0;
+        let mut requests = Vec::new();
 
         for frame_id in 0..total_frames {
             let is_kf = (frame_id % 20) == 0;
@@ -275,9 +279,11 @@ fn test_synthetic_packet_loss_and_nack_recovery() {
             }
 
             let mut completed = None;
-            for pkt in &packets {
-                let drop = rng.next_f32() < 0.05;
-                if !drop {
+            let mut lost = Vec::new();
+            for (idx, pkt) in packets.iter().enumerate() {
+                if rng.next_f32() < 0.05 {
+                    lost.push(idx as u16);
+                } else {
                     if let Ok(Some(f)) = reassembler.process_packet(pkt) {
                         completed = Some(f);
                     }
@@ -285,20 +291,29 @@ fn test_synthetic_packet_loss_and_nack_recovery() {
             }
 
             // One NACK attempt with 90% retransmit delivery success
-            if completed.is_none() {
-                if let Some(missing) = reassembler.get_missing_packets(frame_id) {
-                    let retransmitted = nack_buffer.get_packets_for_nack(frame_id, &missing);
-                    for pkt in retransmitted {
-                        if rng.next_f32() >= 0.10 {
-                            if let Ok(Some(f)) = reassembler.process_packet(&pkt) {
-                                completed = Some(f);
-                            }
+            let mut unrepaired = 0;
+            if !lost.is_empty() {
+                // Simulate the client's idle timer without sleeping in the test.
+                reassembler.collect_pending_nacks(Duration::ZERO, None, 32, &mut requests);
+                let (_, missing) = requests.iter().find(|(id, _)| *id == frame_id).unwrap();
+                assert_eq!(*missing, lost);
+                let retransmitted = nack_buffer.get_packets_for_nack(frame_id, missing);
+                assert_eq!(retransmitted.len(), lost.len());
+                for pkt in retransmitted {
+                    if rng.next_f32() >= 0.10 {
+                        if let Ok(Some(f)) = reassembler.process_packet(&pkt) {
+                            completed = Some(f);
                         }
+                    } else {
+                        unrepaired += 1;
                     }
                 }
             }
 
-            if completed.is_some() {
+            assert_eq!(completed.is_some(), unrepaired == 0, "frame {frame_id}");
+            if let Some(frame) = completed {
+                assert_eq!(frame.frame_id, frame_id);
+                assert_eq!(frame.data, frame_data);
                 completed_frames += 1;
             } else {
                 dropped_frames += 1;
@@ -314,7 +329,7 @@ fn test_synthetic_packet_loss_and_nack_recovery() {
             (dropped_frames as f32 / total_frames as f32) * 100.0
         );
         assert!(
-            completed_frames >= 160,
+            completed_frames * 100 >= total_frames * 80,
             "At 5% loss with single NACK attempt, >=80% of frames must complete"
         );
     }

@@ -146,6 +146,12 @@ fn sized_source(level: u8, w: u32, h: u32) -> (ID3D11Device, ID3D11Texture2D) {
         )
         .unwrap();
         let device = device.unwrap();
+        let _ = device
+            .GetImmediateContext()
+            .unwrap()
+            .cast::<ID3D11Multithread>()
+            .unwrap()
+            .SetMultithreadProtected(true);
         device
             .CreateTexture2D(
                 &D3D11_TEXTURE2D_DESC {

@@ -8,7 +8,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{oneshot, Notify};
 use tokio::time::{timeout, timeout_at, Instant};
 
-pub(super) trait Channel: Sync {
+pub trait Channel: Sync {
     fn send_to(
         &self,
         data: &[u8],
@@ -34,7 +34,7 @@ macro_rules! channel {
 channel!(core_transport::secure::Control);
 #[cfg(test)]
 channel!(UdpSocket);
-pub(super) struct Handshake<'a, S: Channel> {
+pub struct Handshake<'a, S: Channel> {
     pub socket: &'a S,
     pub host: SocketAddr,
     pub running: &'a AtomicBool,
@@ -44,7 +44,7 @@ pub(super) struct Handshake<'a, S: Channel> {
 }
 
 impl<S: Channel> Handshake<'_, S> {
-    pub(super) async fn release(&self, session_id: u64, reason: &str) {
+    pub async fn release(&self, session_id: u64, reason: &str) {
         if let Ok(bytes) = (ControlMessage::Disconnect {
             session_id,
             reason: reason.into(),
@@ -405,6 +405,9 @@ mod tests {
         let worker = worker.unwrap();
         let bytes = include_bytes!("../fixtures/levels.h264");
         let mut start = 0;
+        let mut levels = Vec::new();
+        // Feed at the fixture cadence. A burst spanning two GOPs can evict
+        // earlier outputs while the consumer is still reading the first pair.
         for (i, end) in bytes
             .windows(5)
             .enumerate()
@@ -424,10 +427,12 @@ mod tests {
                 recovery_epoch: 0
             }));
             start = end;
-        }
-        let mut levels = Vec::new();
-        for _ in 0..2 {
-            let frame = timeout(Duration::from_secs(2), async {
+            let wait = if end == bytes.len() {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(40)
+            };
+            let Ok(frame) = timeout(wait, async {
                 loop {
                     if let Some(frame) = worker.frame_queue.inner.lock().pop_front() {
                         break frame;
@@ -436,15 +441,23 @@ mod tests {
                 }
             })
             .await
-            .unwrap();
+            else {
+                continue;
+            };
             assert_eq!((frame.width, frame.height), (320, 240));
             let StreamFrameData::Cpu { data } = frame.payload else {
                 panic!("expected CPU delivery")
             };
             levels.push(data[0]);
+            if levels.len() == 2 {
+                break;
+            }
         }
         worker.raw_frame_queue.close();
-        assert!(levels[0].abs_diff(levels[1]) > 170);
+        assert!(
+            levels.len() == 2 && levels[0].abs_diff(levels[1]) > 170,
+            "luma samples {levels:?}"
+        );
     }
 
     #[tokio::test]

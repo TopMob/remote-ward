@@ -101,6 +101,17 @@ impl Default for Pipeline {
             Box::new(crate::nvenc::NvencFactory),
             std::env::var("REMOTE_WARD_ENCODE_WORKER").as_deref() != Ok("0"),
         );
+        let hardware = crate::mft::Factory { hardware: true };
+        let software = crate::mft::Factory { hardware: false };
+        match std::env::var("REMOTE_WARD_ENCODER").as_deref() {
+            Ok("software") => pipeline.factories = vec![Box::new(software)],
+            Ok("mft") => pipeline.factories = vec![Box::new(hardware), Box::new(software)],
+            Ok("nvenc") => {}
+            _ => {
+                pipeline.add_fallback(Box::new(hardware));
+                pipeline.add_fallback(Box::new(software));
+            }
+        }
         pipeline.native_nv12 = true;
         pipeline
     }
@@ -469,9 +480,6 @@ fn worker_surfaces(
 ) -> Result<(ID3D11DeviceContext, [ID3D11Texture2D; 2]), EncodeError> {
     let context = unsafe { device.GetImmediateContext()? };
     let protection = context.cast::<ID3D11Multithread>()?;
-    unsafe {
-        let _ = protection.SetMultithreadProtected(true);
-    }
     if !unsafe { protection.GetMultithreadProtected() }.as_bool() {
         return Err(EncodeError::Unsupported("unprotected D3D11 context"));
     }

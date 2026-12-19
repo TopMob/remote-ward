@@ -1,0 +1,460 @@
+//! Windows H.264 fallback. Keep all Media Foundation objects in one MTA.
+//! A staging texture provides packed NV12 even on devices without a DXGI manager.
+use crate::{EncodeError, Encoder, EncoderFactory, InputFormat, Settings};
+use core_protocol::VideoCodec;
+use std::{
+    mem::ManuallyDrop,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+use windows::{
+    core::{Interface, VARIANT},
+    Win32::{
+        Graphics::{Direct3D11::*, Dxgi::Common::*},
+        Media::MediaFoundation::*,
+        System::Com::*,
+    },
+};
+
+pub(crate) struct Factory {
+    pub hardware: bool,
+}
+type Result<T> = std::result::Result<T, EncodeError>;
+type Answer = Result<(Vec<u8>, bool)>;
+struct Request {
+    input: ID3D11Texture2D,
+    settings: Settings,
+    refresh: bool,
+}
+struct Handle {
+    tx: Option<mpsc::SyncSender<Request>>,
+    rx: mpsc::Receiver<Answer>,
+    worker: Option<thread::JoinHandle<()>>,
+    settings: Settings,
+}
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(t) = self.worker.take() {
+            let _ = t.join();
+        }
+    }
+}
+impl EncoderFactory for Factory {
+    fn open(
+        &self,
+        device: &ID3D11Device,
+        size: (u32, u32),
+        format: InputFormat,
+        settings: Settings,
+    ) -> Result<Box<dyn Encoder<ID3D11Texture2D>>> {
+        if settings.codec != VideoCodec::H264 || format != InputFormat::Nv12 {
+            return Err(EncodeError::EncoderNotFound(settings.codec));
+        }
+        let (tx, requests) = mpsc::sync_channel::<Request>(1);
+        let (answers, rx) = mpsc::channel();
+        let device = device.clone();
+        let hardware = self.hardware;
+        let worker = thread::Builder::new()
+            .name("mft-h264".into())
+            .spawn(move || {
+                let run = || -> Result<()> {
+                    let _mf = Runtime::new()?;
+                    let mut codec = Transform::open(hardware, size, settings)?;
+                    let mut staging = None;
+                    let desc = D3D11_TEXTURE2D_DESC {
+                        Width: size.0,
+                        Height: size.1,
+                        Format: DXGI_FORMAT_NV12,
+                        ArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_STAGING,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        ..Default::default()
+                    };
+                    unsafe {
+                        device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+                    }
+                    let staging = staging.ok_or(EncodeError::DeviceLost)?;
+                    let ctx = unsafe { device.GetImmediateContext()? };
+                    let mut current = settings;
+                    let mut packed = vec![0u8; (size.0 * size.1 * 3 / 2) as usize];
+                    for job in requests {
+                        let mut refresh = job.refresh;
+                        if job.settings.fps != current.fps
+                            || (job.settings.bitrate_kbps != current.bitrate_kbps
+                                && codec.rate(job.settings).is_err())
+                        {
+                            codec = Transform::open(hardware, size, job.settings)?;
+                            refresh = true;
+                        }
+                        current = job.settings;
+                        unsafe {
+                            let mut input_desc = D3D11_TEXTURE2D_DESC::default();
+                            job.input.GetDesc(&mut input_desc);
+                            if input_desc.Format != DXGI_FORMAT_NV12
+                                || (input_desc.Width, input_desc.Height) != size
+                                || job.input.GetDevice()?.as_raw() != device.as_raw()
+                            {
+                                return Err(EncodeError::DeviceLost);
+                            }
+                            ctx.CopyResource(&staging, &job.input);
+                            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+                            ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+                            if map.RowPitch < size.0 || map.pData.is_null() {
+                                ctx.Unmap(&staging, 0);
+                                return Err(EncodeError::DeviceLost);
+                            }
+                            for (row, dst) in packed.chunks_exact_mut(size.0 as usize).enumerate() {
+                                std::ptr::copy_nonoverlapping(
+                                    map.pData.cast::<u8>().add(row * map.RowPitch as usize),
+                                    dst.as_mut_ptr(),
+                                    dst.len(),
+                                );
+                            }
+                            ctx.Unmap(&staging, 0);
+                        }
+                        let out = codec.frame(&packed, refresh)?;
+                        if answers.send(Ok(out)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                };
+                if let Err(e) = run() {
+                    let _ = answers.send(Err(e));
+                }
+            })
+            .map_err(EncodeError::WorkerStart)?;
+        Ok(Box::new(Handle {
+            tx: Some(tx),
+            rx,
+            worker: Some(worker),
+            settings,
+        }))
+    }
+}
+impl Encoder<ID3D11Texture2D> for Handle {
+    fn reconfigure(&mut self, s: Settings) -> Result<()> {
+        self.settings = s;
+        Ok(())
+    }
+    fn encode(
+        &mut self,
+        input: &ID3D11Texture2D,
+        refresh: bool,
+        _: bool,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(bool, u64)> {
+        let now = Instant::now();
+        let _ = self.tx.as_ref().unwrap().send(Request {
+            input: input.clone(),
+            settings: self.settings,
+            refresh,
+        });
+        let (mut output, key) = self.rx.recv().map_err(|_| EncodeError::WorkerStopped)??;
+        std::mem::swap(bytes, &mut output);
+        Ok((key, now.elapsed().as_micros() as u64))
+    }
+}
+struct Runtime;
+impl Runtime {
+    fn new() -> Result<Self> {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            if let Err(e) = MFStartup(MF_VERSION, 0) {
+                CoUninitialize();
+                return Err(e.into());
+            }
+        }
+        Ok(Self)
+    }
+}
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+            CoUninitialize();
+        }
+    }
+}
+
+fn hardware_transforms() -> Result<Vec<IMFActivate>> {
+    let mut list = std::ptr::null_mut();
+    let mut n = 0;
+    let input = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_NV12,
+    };
+    let output = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_H264,
+    };
+    unsafe {
+        MFTEnumEx(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            Some(&input),
+            Some(&output),
+            &mut list,
+            &mut n,
+        )?;
+        if list.is_null() {
+            return Ok(vec![]);
+        }
+        let result = std::slice::from_raw_parts_mut(list, n as usize)
+            .iter_mut()
+            .filter_map(Option::take)
+            .collect();
+        CoTaskMemFree(Some(list.cast()));
+        Ok(result)
+    }
+}
+struct Transform {
+    transform: IMFTransform,
+    api: ICodecAPI,
+    events: Option<IMFMediaEventGenerator>,
+    input: u32,
+    output: u32,
+    credits: u32,
+    pts: i64,
+    duration: i64,
+    headers: Vec<u8>,
+}
+impl Transform {
+    fn open(hardware: bool, size: (u32, u32), settings: Settings) -> Result<Self> {
+        if hardware {
+            for activation in hardware_transforms()? {
+                unsafe {
+                    if let Ok(transform) = activation.ActivateObject::<IMFTransform>() {
+                        let _ = activation.DetachObject();
+                        if let Ok(codec) = Self::configure(transform, size, settings) {
+                            return Ok(codec);
+                        }
+                    }
+                }
+            }
+            return Err(EncodeError::EncoderNotFound(VideoCodec::H264));
+        }
+        let transform =
+            unsafe { CoCreateInstance(&CLSID_MSH264EncoderMFT, None, CLSCTX_INPROC_SERVER)? };
+        Self::configure(transform, size, settings)
+    }
+    fn configure(t: IMFTransform, size: (u32, u32), s: Settings) -> Result<Self> {
+        unsafe {
+            let events = if let Ok(attrs) = t.GetAttributes() {
+                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+                if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
+                    attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+                    Some(t.cast()?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let api: ICodecAPI = t.cast()?;
+            let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
+            let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
+            let mut input = [0];
+            let mut output = [0];
+            let _ = t.GetStreamIDs(&mut input, &mut output);
+            for (subtype, compressed) in [(MFVideoFormat_H264, true), (MFVideoFormat_NV12, false)] {
+                let ty = MFCreateMediaType()?;
+                ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                ty.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+                ty.SetUINT64(&MF_MT_FRAME_SIZE, ((size.0 as u64) << 32) | size.1 as u64)?;
+                ty.SetUINT64(&MF_MT_FRAME_RATE, ((s.fps as u64) << 32) | 1)?;
+                ty.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
+                ty.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                ty.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+                ty.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+                if compressed {
+                    ty.SetUINT32(&MF_MT_AVG_BITRATE, s.bitrate_kbps * 1000)?;
+                    ty.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)?;
+                    t.SetOutputType(output[0], &ty, 0)?;
+                } else {
+                    ty.SetUINT32(&MF_MT_DEFAULT_STRIDE, size.0)?;
+                    t.SetInputType(input[0], &ty, 0)?;
+                }
+            }
+            t.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            t.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            let output_type = t.GetOutputCurrentType(output[0])?;
+            let mut headers = vec![
+                0;
+                output_type
+                    .GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER)
+                    .unwrap_or(0) as usize
+            ];
+            if !headers.is_empty() {
+                output_type.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut headers, None)?;
+            }
+            Ok(Self {
+                transform: t,
+                api,
+                events,
+                input: input[0],
+                output: output[0],
+                credits: 0,
+                pts: 0,
+                duration: 10_000_000 / i64::from(s.fps.max(1)),
+                headers,
+            })
+        }
+    }
+    fn rate(&self, s: Settings) -> windows::core::Result<()> {
+        unsafe {
+            self.api.SetValue(
+                &CODECAPI_AVEncCommonMeanBitRate,
+                &VARIANT::from(s.bitrate_kbps * 1000),
+            )
+        }
+    }
+    fn wait(&mut self, input: bool) -> Result<()> {
+        let Some(events) = &self.events else {
+            return Ok(());
+        };
+        let until = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < until {
+            if input && self.credits > 0 {
+                self.credits -= 1;
+                return Ok(());
+            }
+            unsafe {
+                match events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                    Ok(e) => {
+                        e.GetStatus()?.ok()?;
+                        let kind = e.GetType()? as i32;
+                        if kind == METransformNeedInput.0 {
+                            self.credits += 1;
+                        }
+                        if !input && kind == METransformHaveOutput.0 {
+                            return Ok(());
+                        }
+                    }
+                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                        thread::sleep(Duration::from_millis(1))
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Err(EncodeError::Unsupported("MFT event timeout"))
+    }
+    fn frame(&mut self, nv12: &[u8], refresh: bool) -> Answer {
+        self.wait(true)?;
+        unsafe {
+            if refresh && self.pts > 0 {
+                self.api
+                    .SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32))?;
+            }
+            let sample = MFCreateSample()?;
+            let buffer = MFCreateMemoryBuffer(nv12.len() as u32)?;
+            let mut ptr = std::ptr::null_mut();
+            buffer.Lock(&mut ptr, None, None)?;
+            std::ptr::copy_nonoverlapping(nv12.as_ptr(), ptr, nv12.len());
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(nv12.len() as u32)?;
+            sample.AddBuffer(&buffer)?;
+            sample.SetSampleTime(self.pts)?;
+            sample.SetSampleDuration(self.duration)?;
+            self.pts += self.duration;
+            self.transform.ProcessInput(self.input, &sample, 0)?;
+            self.wait(false)?;
+            let info = self.transform.GetOutputStreamInfo(self.output)?;
+            let out = if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {
+                let s = MFCreateSample()?;
+                let b = MFCreateAlignedMemoryBuffer(
+                    info.cbSize.max(nv12.len() as u32),
+                    info.cbAlignment,
+                )?;
+                s.AddBuffer(&b)?;
+                Some(s)
+            } else {
+                None
+            };
+            let mut data = MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: self.output,
+                pSample: ManuallyDrop::new(out),
+                ..Default::default()
+            };
+            let r = self
+                .transform
+                .ProcessOutput(0, std::slice::from_mut(&mut data), &mut 0);
+            let out = ManuallyDrop::into_inner(data.pSample);
+            drop(ManuallyDrop::into_inner(data.pEvents));
+            r?;
+            let out = out.ok_or(EncodeError::Unsupported("empty MFT output"))?;
+            let b = out.ConvertToContiguousBuffer()?;
+            let mut len = 0;
+            b.Lock(&mut ptr, None, Some(&mut len))?;
+            let mut bytes = if len == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(ptr, len as usize).to_vec()
+            };
+            b.Unlock()?;
+            if refresh && !crate::nvenc::has_refresh_headers(VideoCodec::H264, &bytes) {
+                let mut unit = self.headers.clone();
+                unit.append(&mut bytes);
+                bytes = unit;
+            }
+            let key = crate::nvenc::has_refresh_headers(VideoCodec::H264, &bytes);
+            if refresh && !key {
+                return Err(EncodeError::Unsupported("MFT missing Annex B IDR"));
+            }
+            Ok((bytes, key))
+        }
+    }
+}
+impl Drop for Transform {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires Windows Media Foundation H.264 encoder"]
+    fn software_refresh() {
+        check_refresh(false);
+    }
+    #[test]
+    #[ignore = "requires a hardware H.264 MFT with low latency support"]
+    fn hardware_refresh() {
+        check_refresh(true);
+    }
+    fn check_refresh(hardware: bool) {
+        thread::spawn(move || {
+            let _mf = Runtime::new().unwrap();
+            let s = Settings {
+                codec: VideoCodec::H264,
+                fps: 30,
+                bitrate_kbps: 1500,
+            };
+            let mut codec = Transform::open(hardware, (1280, 720), s).unwrap();
+            for refresh in [true, false, true] {
+                let (data, key) = codec
+                    .frame(&vec![128; 1280 * 720 * 3 / 2], refresh)
+                    .unwrap();
+                assert!(!data.is_empty());
+                assert!(!refresh || key);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+}

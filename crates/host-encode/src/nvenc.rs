@@ -5,9 +5,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::time::Instant;
 use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11Multithread, ID3D11Texture2D, D3D11_TEXTURE2D_DESC,
-};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D, D3D11_TEXTURE2D_DESC};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12};
 
 /// GUID для пресета P1 (ultra-low latency / fastest) кодировщика NVIDIA NVENC
@@ -75,7 +73,7 @@ struct RegisteredTexture {
 
 /// Only mark a stream entry point when the first coded slice is IDR and
 /// its in-band parameter sets precede it. NVENC produces Annex B units.
-fn has_refresh_headers(codec: VideoCodec, data: &[u8]) -> bool {
+pub(crate) fn has_refresh_headers(codec: VideoCodec, data: &[u8]) -> bool {
     let mut headers = 0;
     for (i, prefix) in data.windows(3).enumerate() {
         if prefix != [0, 0, 1] {
@@ -448,18 +446,6 @@ impl NvencEncoder {
         // `from_raw_borrowed` не переносит владение, а `.clone()` вызывает IUnknown::AddRef.
         let device_ref: Option<ID3D11Device> =
             unsafe { ID3D11Device::from_raw_borrowed(&device_ptr).cloned() };
-
-        // Defense-in-depth: ensure the device's immediate context is multithread-protected
-        // before opening an NVENC session that may execute on a dedicated worker thread.
-        if let Some(ref dev) = device_ref {
-            if let Ok(ctx) = unsafe { dev.GetImmediateContext() } {
-                if let Ok(mt) = ctx.cast::<ID3D11Multithread>() {
-                    unsafe {
-                        let _ = mt.SetMultithreadProtected(true);
-                    }
-                }
-            }
-        }
 
         // 1. Загрузка DLL
         let lib = unsafe {

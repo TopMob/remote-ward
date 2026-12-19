@@ -1,0 +1,1135 @@
+use super::*;
+impl RemoteWardClientApp {
+    pub(super) fn get_hwnd(&self) -> Option<HWND> {
+        let window = self.window.as_ref()?;
+        if let Ok(handle) = window.window_handle() {
+            if let RawWindowHandle::Win32(win32_handle) = handle.as_raw() {
+                return Some(HWND(win32_handle.hwnd.get() as *mut _));
+            }
+        }
+        None
+    }
+
+    pub(super) fn get_letterbox(&self) -> (f64, f64, f64, f64) {
+        if let Some(hwnd) = self.get_hwnd() {
+            let mut rect = RECT::default();
+            if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() {
+                let dest_w = (rect.right - rect.left) as f64;
+                let dest_h = (rect.bottom - rect.top) as f64;
+                let (host_w, host_h) = if self.last_frame_size.0 > 0 && self.last_frame_size.1 > 0 {
+                    (self.last_frame_size.0 as f64, self.last_frame_size.1 as f64)
+                } else {
+                    (2560.0, 1440.0)
+                };
+
+                if dest_w > 0.0 && dest_h > 0.0 && host_w > 0.0 && host_h > 0.0 {
+                    let scale = (dest_w / host_w).min(dest_h / host_h);
+                    let target_w = (host_w * scale).round();
+                    let target_h = (host_h * scale).round();
+                    let offset_x = ((dest_w - target_w) / 2.0).round();
+                    let offset_y = ((dest_h - target_h) / 2.0).round();
+                    return (offset_x, offset_y, target_w, target_h);
+                }
+            }
+        }
+        (0.0, 0.0, 1920.0, 1080.0)
+    }
+
+    pub fn set_fullscreen_mode(&mut self, fullscreen: bool) {
+        let window = match self.window.as_ref() {
+            Some(w) => w,
+            None => return,
+        };
+
+        if fullscreen {
+            tracing::info!(
+                "Переключение окна в честный полноэкранный режим (Borderless Fullscreen)..."
+            );
+            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+
+            // Гарантируем через Win32 API, что окно занимает весь физический экран монитора
+            if let Some(hwnd) = self.get_hwnd() {
+                unsafe {
+                    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                        let rc = mi.rcMonitor;
+                        let w = rc.right - rc.left;
+                        let h = rc.bottom - rc.top;
+
+                        let style = GetWindowLongW(hwnd, GWL_STYLE);
+                        let clean_style = (style
+                            & !(WS_CAPTION.0 as i32
+                                | WS_THICKFRAME.0 as i32
+                                | WS_MINIMIZEBOX.0 as i32
+                                | WS_MAXIMIZEBOX.0 as i32
+                                | WS_SYSMENU.0 as i32))
+                            | WS_POPUP.0 as i32;
+                        SetWindowLongW(hwnd, GWL_STYLE, clean_style);
+
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOP,
+                            rc.left,
+                            rc.top,
+                            w,
+                            h,
+                            SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                        );
+                        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
+
+                        let resize_res =
+                            self.renderer.as_mut().map(|r| r.resize(w as u32, h as u32));
+                        if let Some(Err(e)) = resize_res {
+                            let _ = self.handle_renderer_error("fullscreen resize", &e);
+                        }
+                    }
+                }
+            }
+        } else {
+            tracing::info!("Возврат окна в режим компактного лаунчера (1080x700)...");
+            window.set_fullscreen(None);
+
+            if let Some(hwnd) = self.get_hwnd() {
+                unsafe {
+                    let style = GetWindowLongW(hwnd, GWL_STYLE);
+                    let windowed_style = (style & !(WS_POPUP.0 as i32))
+                        | (WS_OVERLAPPED.0 as i32
+                            | WS_CAPTION.0 as i32
+                            | WS_SYSMENU.0 as i32
+                            | WS_MINIMIZEBOX.0 as i32
+                            | WS_THICKFRAME.0 as i32
+                            | WS_MAXIMIZEBOX.0 as i32);
+                    SetWindowLongW(hwnd, GWL_STYLE, windowed_style);
+
+                    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    let (x, y) = if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                        let mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
+                        let mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+                        (
+                            mi.rcMonitor.left + (mon_w - 1080) / 2,
+                            mi.rcMonitor.top + (mon_h - 700) / 2,
+                        )
+                    } else {
+                        (100, 100)
+                    };
+
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_NOTOPMOST,
+                        x,
+                        y,
+                        1080,
+                        700,
+                        SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    );
+
+                    let resize_res = self.renderer.as_mut().map(|r| r.resize(1080, 700));
+                    if let Some(Err(e)) = resize_res {
+                        let _ = self.handle_renderer_error("windowed resize", &e);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn reset_egui_after_renderer_recreate(&mut self) {
+        let egui_ctx = egui::Context::default();
+        LauncherUI::setup_theme(&egui_ctx);
+        self.egui_ctx = egui_ctx;
+        if let Some(ref window) = self.window {
+            self.egui_winit_state = Some(egui_winit::State::new(
+                self.egui_ctx.clone(),
+                egui::ViewportId::ROOT,
+                window,
+                Some(window.scale_factor() as f32),
+                None,
+                None,
+            ));
+        } else {
+            self.egui_winit_state = None;
+        }
+    }
+
+    pub(super) fn drop_session_gpu_frames(&mut self) {
+        if let Some(ref mut session) = self.session {
+            session.frame_queue.clear();
+        }
+    }
+
+    pub(super) fn try_recreate_renderer(&mut self, force_now: bool) {
+        if self.renderer.is_some() {
+            return;
+        }
+        if !force_now && self.last_renderer_retry.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+
+        let Some(hwnd) = self.get_hwnd() else {
+            return;
+        };
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let inner_size = window.inner_size();
+        if inner_size.width == 0 || inner_size.height == 0 {
+            return;
+        }
+
+        self.last_renderer_retry = Instant::now();
+        match crate::renderer::D3D11Renderer::new(hwnd, inner_size.width, inner_size.height) {
+            Ok(mut new_r) => {
+                self.launcher_ui.tearing_supported = new_r.tearing_supported;
+                new_r.set_cas_strength(self.app_config.cas_sharpening);
+                new_r.set_fastsync_enabled(self.app_config.fastsync_tearing);
+                self.probe_decoders(new_r.device());
+                self.renderer = Some(new_r);
+                self.reset_egui_after_renderer_recreate();
+                if let Some(ref session) = self.session {
+                    session.reset_decoder(&self.launcher_ui.decoder_probe);
+                }
+                tracing::info!("D3D11Renderer и egui контекст успешно пересозданы");
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Не удалось пересоздать D3D11Renderer (повтор через 500 мс): {:?}",
+                    e
+                );
+            }
+        }
+    }
+
+    pub(super) fn probe_decoders(&mut self, device: &ID3D11Device) {
+        let probe = Arc::new(DecoderProbe::new(device.clone()));
+        self.launcher_ui.decoder_probe = probe.clone();
+        tokio::task::spawn_blocking(move || probe.routes());
+    }
+
+    pub(super) fn handle_renderer_error(
+        &mut self,
+        context: &str,
+        err: &windows::core::Error,
+    ) -> bool {
+        let is_lost = self.renderer.as_ref().is_some_and(|r| r.is_device_lost());
+        if is_lost {
+            tracing::warn!(
+                "Обнаружен сброс GPU устройства (DXGI_ERROR_DEVICE_REMOVED) в {}: {:?}",
+                context,
+                err
+            );
+            self.drop_session_gpu_frames();
+            self.renderer = None;
+            self.launcher_ui.decoder_probe = Arc::default();
+            self.try_recreate_renderer(true);
+            true
+        } else {
+            tracing::debug!("Ошибка D3D11 ({}): {:?}", context, err);
+            false
+        }
+    }
+
+    pub(super) fn paint_egui_and_present(
+        &mut self,
+        screen_w: u32,
+        screen_h: u32,
+        draw_data: Option<EguiDrawData>,
+        context: &str,
+    ) -> bool {
+        if let Some(data) = draw_data {
+            let clipped = self.egui_ctx.tessellate(data.shapes, data.pixels_per_point);
+            let paint_res = if let Some(ref mut d3d11) = self.renderer {
+                if let Err(e) = d3d11.update_egui_textures(&data.textures_delta) {
+                    tracing::debug!("Ошибка обновления текстур egui ({}): {:?}", context, e);
+                }
+                d3d11.paint_egui(screen_w, screen_h, data.pixels_per_point, &clipped)
+            } else {
+                return false;
+            };
+
+            if let Err(e) = paint_res {
+                if self.handle_renderer_error(context, &e) {
+                    return false;
+                }
+                log_egui_paint_error(&mut self.last_egui_paint_err_log, context, &e);
+            }
+        }
+
+        let present_res = match self.renderer.as_ref() {
+            Some(d3d11) => d3d11.present(),
+            None => return false,
+        };
+        if let Err(e) = present_res {
+            let _ = self.handle_renderer_error(context, &e);
+            return false;
+        }
+        true
+    }
+}
+impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.keyboard.pause();
+        self.shortcuts.take();
+        self.tray.take();
+    }
+
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_none() {
+            // Лаунчер открывается в современном окне 1080x700 с минимальным размером 880x580
+            use winit::platform::windows::IconExtWindows;
+            let icon = winit::window::Icon::from_resource(1, None)
+                .inspect_err(|e| tracing::warn!("Failed to load app icon: {e}"))
+                .ok();
+            let window_attributes = Window::default_attributes()
+                .with_window_icon(icon.clone())
+                .with_taskbar_icon(icon)
+                .with_title("Remote-Ward")
+                .with_class_name(tray::WINDOW_CLASS)
+                .with_visible(!self.windows_launch)
+                .with_inner_size(winit::dpi::LogicalSize::new(1080.0, 700.0))
+                .with_min_inner_size(winit::dpi::LogicalSize::new(880.0, 580.0))
+                .with_resizable(true)
+                .with_drag_and_drop(false);
+
+            match event_loop.create_window(window_attributes) {
+                Ok(window) => {
+                    tracing::info!("Окно лаунчера Remote-Ward успешно создано (1080x700)");
+                    window.set_cursor_visible(true);
+                    let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
+
+                    if let Ok(handle) = window.window_handle() {
+                        if let RawWindowHandle::Win32(win32_handle) = handle.as_raw() {
+                            let hwnd = HWND(win32_handle.hwnd.get() as *mut _);
+
+                            let inner_size = window.inner_size();
+                            let render_w = if inner_size.width > 0 {
+                                inner_size.width
+                            } else {
+                                1080
+                            };
+                            let render_h = if inner_size.height > 0 {
+                                inner_size.height
+                            } else {
+                                700
+                            };
+                            match crate::renderer::D3D11Renderer::new(hwnd, render_w, render_h) {
+                                Ok(mut d3d11) => {
+                                    tracing::info!("Аппаратный рендерер Direct3D 11 для лаунчера и стрима готов!");
+                                    self.launcher_ui.tearing_supported = d3d11.tearing_supported;
+                                    d3d11.set_cas_strength(self.app_config.cas_sharpening);
+                                    d3d11.set_fastsync_enabled(self.app_config.fastsync_tearing);
+                                    self.probe_decoders(d3d11.device());
+                                    self.renderer = Some(d3d11);
+                                }
+                                Err(e) => {
+                                    tracing::warn!("Не удалось инициализировать D3D11: {:?}", e);
+                                    self.last_renderer_retry = Instant::now();
+                                }
+                            }
+                        }
+                    }
+
+                    // Инициализация egui-winit состояния
+                    let egui_state = egui_winit::State::new(
+                        self.egui_ctx.clone(),
+                        egui::ViewportId::ROOT,
+                        &window,
+                        Some(window.scale_factor() as f32),
+                        None,
+                        None,
+                    );
+                    self.egui_winit_state = Some(egui_state);
+                    self.window = Some(window);
+                    if let (Some(hwnd), Some(proxy)) = (self.get_hwnd(), self.tray_proxy.clone()) {
+                        self.tray = Tray::new(hwnd, proxy)
+                            .inspect_err(|error| {
+                                tracing::warn!(%error, "tray initialization failed");
+                            })
+                            .ok();
+                    }
+                    let tray_ready = self.tray.as_mut().is_some_and(Tray::register);
+                    let windows_launch = std::mem::take(&mut self.windows_launch);
+                    if !tray_ready {
+                        self.tray_failed();
+                    } else if windows_launch {
+                        self.window_hidden = true;
+                    }
+                    if windows_launch && self.app_config.autostart_host {
+                        self.toggle_host();
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("Ошибка создания окна приложения: {:?}", e);
+                }
+            }
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: tray::Event) {
+        if self.closing {
+            return;
+        }
+        match event {
+            tray::Event::Wake => {}
+            tray::Event::Open => self.show_launcher(),
+            tray::Event::ExplorerRestarted => {
+                if self.tray.as_mut().is_some_and(Tray::register) {
+                    self.launcher_ui.tray_error = None;
+                } else {
+                    self.tray_failed();
+                }
+            }
+            tray::Event::HostChanged => self.update_host_status(),
+            tray::Event::Menu => {
+                self.update_host_status();
+                let action = self.tray.as_ref().and_then(|tray| {
+                    tray.menu()
+                        .inspect_err(|error| {
+                            tracing::warn!(%error, "tray menu failed");
+                        })
+                        .ok()
+                        .flatten()
+                });
+                match action {
+                    Some(tray::MenuAction::Open) => self.show_launcher(),
+                    Some(tray::MenuAction::ToggleHost) => self.toggle_host(),
+                    Some(tray::MenuAction::Exit) => self.request_exit(event_loop),
+                    None => {}
+                }
+            }
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _: &ActiveEventLoop,
+        _: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        if !self.mouse_captured
+            || self.launcher_ui.show_overlay
+            || !self
+                .session
+                .as_ref()
+                .is_some_and(StreamingSession::accepts_input)
+        {
+            return;
+        }
+        if let (Some(session), winit::event::DeviceEvent::MouseMotion { delta: (x, y) }) =
+            (&self.session, event)
+        {
+            let (dx, dy) = (x as i32, y as i32);
+            if dx != 0 || dy != 0 {
+                let _ = session
+                    .input_tx
+                    .send(InputEvent::MouseMoveRelative { dx, dy });
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        if matches!(&event, WindowEvent::CloseRequested) {
+            if !self.closing
+                && self.session.is_none()
+                && self.connecting_target.is_none()
+                && self.auto_reconnect.is_none()
+            {
+                self.hide_launcher();
+            } else {
+                self.request_exit(event_loop);
+            }
+            return;
+        }
+
+        if matches!(
+            event,
+            WindowEvent::KeyboardInput {
+                is_synthetic: true,
+                ..
+            }
+        ) && self.session.is_some()
+        {
+            return;
+        }
+        let is_overlay = self.launcher_ui.show_overlay || self.stream_notice().is_some();
+        let is_streaming = self
+            .session
+            .as_ref()
+            .is_some_and(StreamingSession::accepts_input)
+            && !is_overlay;
+        let forward_input = is_streaming && self.window.as_ref().is_some_and(Window::has_focus);
+
+        // #25: Перехватываем Ctrl+Shift+O, Esc (при открытом оверлее) и потерю фокуса ДО egui_winit_state,
+        // чтобы виджеты egui не могли поглотить системные хоткеи HUD или оставить залипшие клавиши.
+        match &event {
+            WindowEvent::ModifiersChanged(mods) => self.modifiers = mods.state(),
+            WindowEvent::Focused(true) => self.sync_stream_input(),
+            WindowEvent::Focused(false) => {
+                self.modifiers = Default::default();
+                self.launcher_ui.recording = None;
+                self.release_held_inputs();
+            }
+            WindowEvent::KeyboardInput {
+                event: key_event, ..
+            } => {
+                if let PhysicalKey::Code(key_code) = key_event.physical_key {
+                    let is_pressed = key_event.state == ElementState::Pressed;
+                    if is_streaming {
+                        if !forward_input || shortcuts::injected_window_input() {
+                            return;
+                        }
+                        self.keyboard
+                            .window_key(key_code, is_pressed, key_event.repeat);
+                        return;
+                    }
+                    let binding = crate::config::Binding::new(key_code, self.modifiers);
+                    if let Some(action) = self.launcher_ui.recording {
+                        use crate::launcher::ShortcutAction;
+                        if !is_pressed || key_event.repeat {
+                            return;
+                        }
+                        if key_code == KeyCode::Escape {
+                            self.launcher_ui.recording = None;
+                            return;
+                        }
+                        if matches!(
+                            key_code,
+                            KeyCode::ControlLeft
+                                | KeyCode::ControlRight
+                                | KeyCode::ShiftLeft
+                                | KeyCode::ShiftRight
+                                | KeyCode::AltLeft
+                                | KeyCode::AltRight
+                        ) {
+                            return;
+                        }
+                        if !binding.valid() || self.modifiers.super_key() {
+                            self.launcher_ui.binding_error = Some("Выберите другое сочетание");
+                            return;
+                        }
+                        let other = match action {
+                            ShortcutAction::Menu => self.app_config.monitor(),
+                            ShortcutAction::Monitor => self.app_config.menu(),
+                        };
+                        if binding == other {
+                            self.launcher_ui.binding_error = Some("Сочетание уже занято");
+                            return;
+                        }
+                        match action {
+                            ShortcutAction::Menu => self.app_config.menu_binding = Some(binding),
+                            ShortcutAction::Monitor => {
+                                self.app_config.monitor_binding = Some(binding)
+                            }
+                        }
+                        self.app_config.save();
+                        self.launcher_ui.recording = None;
+                        return;
+                    }
+                    if is_overlay
+                        && (key_code == KeyCode::Escape || binding == self.app_config.menu())
+                        && is_pressed
+                        && !key_event.repeat
+                        && self
+                            .session
+                            .as_ref()
+                            .is_some_and(StreamingSession::accepts_input)
+                    {
+                        self.toggle_hud_overlay();
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // Если активен лаунчер или открыт оверлей, события окна передаются в egui
+        if !is_streaming {
+            if let Some(ref window) = self.window {
+                if let Some(ref mut state) = self.egui_winit_state {
+                    let response = state.on_window_event(window, &event);
+                    if response.consumed {
+                        return;
+                    }
+                }
+            }
+        }
+
+        match event {
+            WindowEvent::Resized(size) => {
+                let resize_res = self
+                    .renderer
+                    .as_mut()
+                    .map(|r| r.resize(size.width, size.height));
+                if let Some(Err(e)) = resize_res {
+                    let _ = self.handle_renderer_error("WindowEvent::Resized", &e);
+                }
+            }
+
+            WindowEvent::Focused(_) => {}
+
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(ref session) = self.session {
+                    if forward_input && !self.mouse_captured {
+                        let (ox, oy, tw, th) = self.get_letterbox();
+                        let pixel = cursor_pixel(
+                            (position.x, position.y),
+                            (ox, oy, tw, th),
+                            self.last_frame_size,
+                        );
+                        self.cursor_in_bar = pixel.is_none();
+                        if let Some((host_x, host_y)) = pixel {
+                            let _ = session.input_tx.send(InputEvent::MouseMoveAbsolute {
+                                x: host_x,
+                                y: host_y,
+                            });
+                        }
+                    }
+                }
+            }
+
+            WindowEvent::MouseInput {
+                state: btn_state,
+                button,
+                ..
+            } => {
+                if let Some(ref session) = self.session {
+                    if forward_input
+                        && (self.mouse_captured
+                            || !self.cursor_in_bar
+                            || btn_state == ElementState::Released)
+                    {
+                        let mb = match button {
+                            WinitMouseButton::Left => MouseButton::Left,
+                            WinitMouseButton::Right => MouseButton::Right,
+                            WinitMouseButton::Middle => MouseButton::Middle,
+                            WinitMouseButton::Back => MouseButton::X1,
+                            WinitMouseButton::Forward => MouseButton::X2,
+                            _ => return,
+                        };
+
+                        let state = match btn_state {
+                            ElementState::Pressed => ButtonState::Pressed,
+                            ElementState::Released => ButtonState::Released,
+                        };
+
+                        self.held_mouse.forward(&session.input_tx, mb, state);
+                    }
+                }
+            }
+
+            WindowEvent::MouseWheel { delta, .. } => {
+                if let Some(ref session) = self.session {
+                    if forward_input && (self.mouse_captured || !self.cursor_in_bar) {
+                        let (delta_x, delta_y) = match delta {
+                            winit::event::MouseScrollDelta::LineDelta(x, y) => {
+                                ((x * 120.0) as i16, (y * 120.0) as i16)
+                            }
+                            winit::event::MouseScrollDelta::PixelDelta(pos) => {
+                                (pos.x as i16, pos.y as i16)
+                            }
+                        };
+                        let _ = session
+                            .input_tx
+                            .send(InputEvent::MouseWheel { delta_y, delta_x });
+                    }
+                }
+            }
+
+            WindowEvent::RedrawRequested => {
+                if let Some(ref window) = self.window {
+                    window.pre_present_notify();
+                }
+            }
+
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.update_host_status();
+        if self.closing {
+            if self.host_handle.is_none() {
+                event_loop.exit();
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(33),
+                ));
+            }
+            return;
+        }
+        if self.window_hidden {
+            event_loop.set_control_flow(if self.host_handle.is_some() {
+                ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(300))
+            } else {
+                ControlFlow::Wait
+            });
+            return;
+        }
+        self.update_stream_health();
+        self.maintain_keyboard_worker();
+        if self.keyboard.take_monitor()
+            && self.last_monitor_switch.elapsed() >= Duration::from_millis(300)
+        {
+            if let Some(session) = self.session.as_ref().filter(|s| s.accepts_input()) {
+                self.last_monitor_switch = Instant::now();
+                session.switch_monitor();
+            }
+        }
+        if self.keyboard.hud_requested()
+            && !self.launcher_ui.show_overlay
+            && self
+                .session
+                .as_ref()
+                .is_some_and(StreamingSession::accepts_input)
+        {
+            self.toggle_hud_overlay();
+        }
+        self.sync_stream_input();
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_millis(32),
+        ));
+
+        // 1. Автоматическое переподключение в полноэкранном режиме по расписанию backoff
+        if self.session.is_none() && self.session_rx.is_none() {
+            let next_target = self.auto_reconnect.as_mut().and_then(|(target, ar)| {
+                ar.poll_ready(Instant::now())
+                    .map(|attempt| (target.clone(), attempt))
+            });
+            if let Some((target, attempt)) = next_target {
+                tracing::info!(attempt, %target, "attempting fullscreen auto-reconnect");
+                self.start_connection(target);
+            }
+        }
+
+        // 2. Проверяем результат асинхронного подключения
+        if let Some(ref mut rx) = self.session_rx {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    Some(Err("Фоновая задача подключения завершилась".into()))
+                }
+                Err(mpsc::error::TryRecvError::Empty) => None,
+            };
+            if let Some(res) = result {
+                self.session_rx = None;
+                self.connecting_target = None;
+                self.pending_cancel = None;
+                if let Some(task) = self.connection_task.take() {
+                    finish_tasks(vec![task]);
+                }
+                match res {
+                    Ok(session) => {
+                        let was_reconnecting = self.auto_reconnect.is_some();
+                        if !was_reconnecting {
+                            tracing::info!(
+                                "Подключение успешно! Разворачиваем окно в полноэкранный стрим."
+                            );
+                            self.set_fullscreen_mode(true);
+                        } else {
+                            tracing::info!("Автопереподключение успешно в полноэкранном режиме.");
+                        }
+
+                        if let Some(ref window) = self.window {
+                            window.set_cursor_visible(true);
+                            let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
+                        }
+                        self.keyboard.reset();
+                        self.keyboard.configure(&self.app_config);
+                        self.frames_rendered = 0;
+                        self.last_fps = 0;
+                        self.last_stats_instant = Instant::now();
+                        // Renderer replacement can race the asynchronous handshake.
+                        let current = &self.launcher_ui.decoder_probe;
+                        if !session.initial_probe.ptr_eq(&Arc::downgrade(current)) {
+                            session.reset_decoder(current);
+                        }
+                        self.session = Some(session);
+                        self.sync_stream_input();
+                    }
+                    Err(err) => {
+                        tracing::warn!("Не удалось подключиться к хосту: {}", err);
+                        if let Some((_, ref mut ar)) = self.auto_reconnect {
+                            if !ar.on_failure(Instant::now(), err.clone()) {
+                                let last = ar.last_error().unwrap_or(&err).to_string();
+                                self.failed_session(format!(
+                                    "Не удалось переподключиться после {} попыток: {}",
+                                    health::AutoReconnect::MAX_ATTEMPTS,
+                                    last
+                                ));
+                            }
+                        } else {
+                            self.failed_session(format!("Ошибка подключения: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Отрисовка кадров
+        let (screen_w, screen_h) = match self.window.as_ref() {
+            Some(w) => {
+                let sz = w.inner_size();
+                (sz.width, sz.height)
+            }
+            None => return,
+        };
+
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| !s.is_running.load(Ordering::Acquire))
+        {
+            let reason = self
+                .session
+                .as_ref()
+                .and_then(|s| s.disconnect_reason.lock().take());
+            match reason.as_deref() {
+                Some("host_stopped") => self.failed_session("Хост завершил сеанс.".into()),
+                Some("session_timeout") => {
+                    self.begin_auto_reconnect("Хост закрыл сеанс по тайм-ауту.".into())
+                }
+                _ => self.failed_session("Хост завершил подключение.".into()),
+            }
+            return;
+        }
+
+        if self.session.is_some() || self.auto_reconnect.is_some() {
+            // #28: Повторная инициализация рендерера с кулдауном 500 мс, если устройство было потеряно
+            if self.renderer.is_none() {
+                self.try_recreate_renderer(false);
+            }
+
+            // Режим СТРИМИНГА (или полноэкранного переподключения)
+            let mut latest_frame: Option<StreamFrame> = None;
+            if let Some(ref mut session) = self.session {
+                let mut drained = Vec::new();
+                session.frame_queue.drain_into(&mut drained);
+                for frame in drained {
+                    if session.recovery.status() == Status::Unreachable
+                        || frame.recovery_epoch != session.recovery.epoch()
+                    {
+                        if let StreamFrameData::Cpu { data } = frame.payload {
+                            let _ = session.buf_pool_tx.try_send(data);
+                        }
+                        continue;
+                    }
+                    // Если в очереди было несколько кадров, возвращаем пропущенные CPU-буферы в пул
+                    // (GPU-текстуры освобождаются немедленно при замене Option)
+                    if let Some(prev) = latest_frame.replace(frame) {
+                        if let StreamFrameData::Cpu { data } = prev.payload {
+                            let _ = session.buf_pool_tx.try_send(data);
+                        }
+                    }
+                }
+            }
+
+            let handle_hud_action = |app: &mut Self, action: LauncherAction| -> bool {
+                match action {
+                    LauncherAction::Disconnect => {
+                        app.disconnect_to_launcher();
+                        true
+                    }
+                    LauncherAction::Retry => {
+                        app.reconnect_manually();
+                        true
+                    }
+                    LauncherAction::SwitchMonitor => {
+                        if let Some(session) = &app.session {
+                            session.switch_monitor();
+                        }
+                        false
+                    }
+                    LauncherAction::TogglePrivacyDisplay => {
+                        if let Some(session) = &app.session {
+                            session.toggle_privacy_display();
+                        }
+                        false
+                    }
+                    LauncherAction::ToggleMic => {
+                        if let Some(session) = &app.session {
+                            session.toggle_mic();
+                        }
+                        false
+                    }
+                    _ => false,
+                }
+            };
+
+            if let Some(frame) = latest_frame {
+                self.last_decode_ms = frame.latency_us as f64 / 1000.0;
+                self.last_frame_size = (frame.width, frame.height);
+
+                let overlay_draw_data =
+                    if self.launcher_ui.show_overlay || self.stream_notice().is_some() {
+                        let (hud_action, draw_data) = self.build_hud_draw_data();
+                        if handle_hud_action(self, hud_action) {
+                            if let StreamFrameData::Cpu { data } = frame.payload {
+                                if let Some(ref session) = self.session {
+                                    let _ = session.buf_pool_tx.try_send(data);
+                                }
+                            }
+                            return;
+                        }
+                        draw_data
+                    } else {
+                        None
+                    };
+
+                let cas_strength = self.app_config.cas_sharpening;
+                let fastsync_tearing = self.app_config.fastsync_tearing;
+                let render_start = Instant::now();
+                let mut draw_res: Option<Result<(), windows::core::Error>> = None;
+
+                if let Some(ref mut d3d11) = self.renderer {
+                    d3d11.set_cas_strength(cas_strength);
+                    d3d11.set_fastsync_enabled(fastsync_tearing);
+                    match frame.payload {
+                        StreamFrameData::Gpu {
+                            texture,
+                            subresource,
+                            lease,
+                            crop,
+                        } => {
+                            draw_res = Some(d3d11.draw_nv12_texture(
+                                &texture,
+                                subresource,
+                                crop,
+                                frame.width,
+                                frame.height,
+                            ));
+                            drop(texture);
+                            drop(lease);
+                        }
+                        StreamFrameData::Cpu { data } => {
+                            draw_res = Some(d3d11.draw_nv12(&data, frame.width, frame.height));
+                            if let Some(ref session) = self.session {
+                                let _ = session.buf_pool_tx.try_send(data);
+                            }
+                        }
+                    }
+                } else if let StreamFrameData::Cpu { data } = frame.payload {
+                    if let Some(ref session) = self.session {
+                        let _ = session.buf_pool_tx.try_send(data);
+                    }
+                }
+
+                let drew_frame = matches!(draw_res, Some(Ok(())));
+                if let Some(Err(e)) = draw_res {
+                    if self.handle_renderer_error("video draw", &e) {
+                        return;
+                    }
+                }
+
+                if self.renderer.is_some()
+                    && self.paint_egui_and_present(
+                        screen_w,
+                        screen_h,
+                        overlay_draw_data,
+                        "HUD over video",
+                    )
+                {
+                    self.last_hud_present = Instant::now();
+                    if drew_frame {
+                        self.frames_rendered += 1;
+                        if let Some(session) = &mut self.session {
+                            if !session.recovery.has_presented() {
+                                tracing::info!(
+                                    session_id = session.session_id,
+                                    width = frame.width,
+                                    height = frame.height,
+                                    "first frame presented"
+                                );
+                            }
+                            let was_live = session.accepts_input();
+                            session.recovery.present(frame.recovery_epoch);
+                            let live = session.accepts_input();
+                            if live {
+                                self.auto_reconnect = None;
+                            }
+                            self.clear_stream_notice = !was_live && live;
+                            session.input_suspended.store(!live, Ordering::Release);
+                            let render_us =
+                                render_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                            session
+                                .metrics
+                                .render_us
+                                .store(render_us, Ordering::Relaxed);
+                            session.metrics.decode_us.store(
+                                frame.latency_us.min(u32::MAX as u64) as u32,
+                                Ordering::Relaxed,
+                            );
+                            tracing::trace!(
+                                render_us,
+                                decode_us = frame.latency_us,
+                                "present submitted"
+                            );
+                        }
+                    }
+                }
+            } else if self.clear_stream_notice
+                || ((self.launcher_ui.show_overlay || self.stream_notice().is_some())
+                    && self.last_hud_present.elapsed() >= Duration::from_millis(16))
+            {
+                // #23: Перерисовываем последний видеокадр перед HUD (FLIP_DISCARD) и ограничиваем HUD ~60 Hz
+                let (hud_action, overlay_draw_data) =
+                    if self.launcher_ui.show_overlay || self.stream_notice().is_some() {
+                        self.build_hud_draw_data()
+                    } else {
+                        (LauncherAction::None, None)
+                    };
+                if handle_hud_action(self, hud_action) {
+                    return;
+                }
+
+                let redraw_res = self
+                    .renderer
+                    .as_mut()
+                    .map(|d3d11| d3d11.redraw_last_frame());
+                if let Some(Err(e)) = redraw_res {
+                    if self.handle_renderer_error("HUD redraw_last_frame", &e) {
+                        return;
+                    }
+                }
+
+                if self.renderer.is_some()
+                    && self.paint_egui_and_present(
+                        screen_w,
+                        screen_h,
+                        overlay_draw_data,
+                        "HUD idle",
+                    )
+                {
+                    self.clear_stream_notice = false;
+                    self.last_hud_present = Instant::now();
+                }
+            }
+
+            // Статистика FPS
+            if self.last_stats_instant.elapsed() >= Duration::from_secs(1) {
+                self.last_fps = (self.frames_rendered as f64
+                    / self.last_stats_instant.elapsed().as_secs_f64())
+                .round() as u32;
+                self.frames_rendered = 0;
+                self.last_stats_instant = Instant::now();
+                let rtt_ms = self.session.as_ref().map_or(0.0, |s| {
+                    s.current_rtt_us.load(Ordering::Relaxed) as f32 / 1000.0
+                });
+                if let Some(ref window) = self.window {
+                    window.set_title(&format!(
+                        "Remote-Ward | {} FPS [FastSync] | RTT: {:.1} мс | Декод: {:.1} мс ({}: меню)",
+                        self.last_fps, rtt_ms, self.last_decode_ms,
+                        self.app_config.menu().label()
+                    ));
+                }
+            }
+        } else {
+            // Режим ЛАУНЧЕРА: ограничиваем частоту опроса, чтобы не крутить UI на 1000 FPS в простое
+            let idle_wait = if self.connecting_target.is_some() {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(33)
+            };
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + idle_wait));
+
+            if self.renderer.is_none() {
+                self.try_recreate_renderer(false);
+            }
+
+            // Обновляем статус встроенного хост-сервера для отображения в UI
+            self.update_host_info();
+            if self.launcher_ui.active_tab == LauncherTab::Settings
+                && self
+                    .last_startup_refresh
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+            {
+                self.refresh_startup();
+            }
+
+            let mut launcher_action = LauncherAction::None;
+            let mut launcher_draw_data = None;
+
+            if let (Some(ref window), Some(ref mut state)) =
+                (&self.window, &mut self.egui_winit_state)
+            {
+                if self.launcher_ui.connecting_addr != self.connecting_target {
+                    self.launcher_ui.connecting_addr = self.connecting_target.clone();
+                }
+                let raw_input = state.take_egui_input(window);
+                let full_output = self.egui_ctx.run(raw_input, |ctx| {
+                    launcher_action = self.launcher_ui.draw_launcher(ctx, &mut self.app_config);
+                });
+                state.handle_platform_output(window, full_output.platform_output);
+                launcher_draw_data = Some(EguiDrawData {
+                    shapes: full_output.shapes,
+                    textures_delta: full_output.textures_delta,
+                    pixels_per_point: full_output.pixels_per_point,
+                });
+            }
+
+            match launcher_action {
+                LauncherAction::Connect(target_endpoint) => {
+                    self.start_connection(target_endpoint);
+                }
+                LauncherAction::Retry => self.reconnect_manually(),
+                LauncherAction::ToggleHostServer => self.toggle_host(),
+                LauncherAction::Exit => self.request_exit(event_loop),
+                LauncherAction::SetWindowsStartup(enabled) => {
+                    self.launcher_ui.startup_error = windows_startup::set(enabled).err();
+                    self.refresh_startup();
+                }
+                _ => {}
+            }
+
+            if let Some(ref mut d3d11) = self.renderer {
+                // В лаунчере кадры синхронизируем с дисплеем. Стрим задаёт свой режим перед кадром.
+                d3d11.set_fastsync_enabled(false);
+                // Очистка SwapChain глубоким обсидиановым фоном #0c0a14
+                d3d11.clear([0.047, 0.039, 0.078, 1.0]);
+            }
+            if self.paint_egui_and_present(screen_w, screen_h, launcher_draw_data, "launcher")
+                && self.egui_ctx.input(launcher_scrolling)
+            {
+                // Present(1) уже ждёт VSync, дополнительная пауза в 33 мс пропускает кадры.
+                event_loop.set_control_flow(ControlFlow::Poll);
+            }
+        }
+    }
+}
+
+pub(super) fn client_event_loop<T: 'static>(
+    builder: &mut winit::event_loop::EventLoopBuilder<T>,
+) -> Result<EventLoop<T>, winit::error::EventLoopError> {
+    use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_REMOVE};
+
+    let event_loop = builder.build()?;
+    // winit registers both mouse and keyboard here. Raw keyboard registration
+    // can stop WH_KEYBOARD_LL callbacks while our own window has focus.
+    // Keep DeviceEvent::MouseMotion and the regular WindowEvent::KeyboardInput
+    // fallback. Any future listen_device_events() call resets both registrations.
+    let keyboard = RAWINPUTDEVICE {
+        usUsagePage: 0x01, // Generic Desktop
+        usUsage: 0x06,     // Keyboard
+        dwFlags: RIDEV_REMOVE,
+        hwndTarget: HWND::default(),
+    };
+    // SAFETY: this process owns the registration. The single entry lives
+    // through the synchronous call and RIDEV_REMOVE requires a null target.
+    if let Err(error) =
+        unsafe { RegisterRawInputDevices(&[keyboard], size_of::<RAWINPUTDEVICE>() as u32) }
+    {
+        tracing::warn!(%error, "Could not remove raw keyboard registration; system shortcuts may stay local");
+    }
+    Ok(event_loop)
+}

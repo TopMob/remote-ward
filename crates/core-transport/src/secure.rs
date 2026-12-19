@@ -62,6 +62,7 @@ impl Window {
 struct Peer {
     addr: SocketAddr,
     state: snow::StatelessTransportState,
+    media_session: AtomicU64,
     tx: [AtomicU64; 2],
     rx: [Mutex<Window>; 2],
 }
@@ -72,6 +73,7 @@ impl Peer {
             state: h
                 .into_stateless_transport_mode()
                 .map_err(io::Error::other)?,
+            media_session: AtomicU64::new(0),
             tx: Default::default(),
             rx: Default::default(),
         }))
@@ -182,7 +184,8 @@ impl Control {
             .filter(|p| p.addr == src)?
             .open(0, data, plain)?;
         if let Ok(
-            core_protocol::ControlMessage::ClientHello(_)
+            core_protocol::ControlMessage::BandwidthTest { .. }
+            | core_protocol::ControlMessage::ClientHello(_)
             | core_protocol::ControlMessage::ClientHelloWithRate { .. }
             | core_protocol::ControlMessage::ClientHelloWithSize { .. },
         ) = core_protocol::ControlMessage::from_packet(&plain[..n])
@@ -192,7 +195,7 @@ impl Control {
         }
         None
     }
-    pub fn activate(&self, src: SocketAddr) {
+    pub fn activate(&self, src: SocketAddr, session_id: u64) {
         let peer = {
             let mut confirmed = self.confirmed.lock();
             if confirmed.as_ref().is_some_and(|p| p.addr == src) {
@@ -202,7 +205,10 @@ impl Control {
             }
         };
         if let Some(peer) = peer {
+            peer.media_session.store(session_id, Ordering::Release);
             *self.active.write() = Some(peer);
+        } else if let Some(peer) = self.active.read().as_ref().filter(|p| p.addr == src) {
+            peer.media_session.store(session_id, Ordering::Release);
         }
     }
     pub fn media(&self, raw: std::net::UdpSocket) -> Arc<Media> {
@@ -252,6 +258,15 @@ impl Media {
             .read()
             .clone()
             .ok_or(io::ErrorKind::NotConnected)?;
+        // An old sender or retransmit may race activation of the next session.
+        // Never seal its queued data under the next peer's key.
+        let sid = peer.media_session.load(Ordering::Acquire);
+        if sid != 0
+            && !core_protocol::DatagramHeader::parse(data)
+                .is_ok_and(|(header, _)| header.get_session_id() == sid)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let mut buf = [0; 2072];
         self.raw.send_to(peer.seal(1, data, &mut buf)?, target)?;
         Ok(data.len())
@@ -306,7 +321,13 @@ mod tests {
                         core_protocol::ControlMessage::from_packet(&plain[..n]),
                         Ok(core_protocol::ControlMessage::ClientHello(_))
                     ));
-                    host.activate(from);
+                    host.activate(from, 42);
+                    let media = host.media(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+                    let stale = core_protocol::DatagramHeader::new_hole_punch(41);
+                    assert_eq!(
+                        media.send_to(stale.as_bytes(), from).unwrap_err().kind(),
+                        io::ErrorKind::InvalidData
+                    );
                     host.send_to(b"ready", from).await.unwrap();
                     break;
                 }

@@ -1,0 +1,305 @@
+use super::*;
+pub(super) fn select_codec(
+    hello: &core_protocol::ClientHello,
+    mut open: impl FnMut(VideoCodec) -> bool,
+) -> Option<VideoCodec> {
+    let mut candidates = [VideoCodec::H264, VideoCodec::HEVC];
+    if hello.preferred_codec == Some(VideoCodec::HEVC) {
+        candidates.reverse();
+    }
+    candidates
+        .into_iter()
+        .find(|c| hello.supported_codecs.contains(c) && open(*c))
+}
+
+pub(super) fn source_pixel(pixel: u32, coded: u32, source: u32) -> u32 {
+    if coded < 2 || source < 2 {
+        return 0;
+    }
+    let span = u64::from(coded - 1);
+    ((u64::from(pixel.min(coded - 1)) * u64::from(source - 1) + span / 2) / span) as u32
+}
+
+pub(super) fn prepare_session(
+    state: &ServerState,
+    video: &Mutex<Pipeline>,
+    hello: &core_protocol::ClientHello,
+    src: SocketAddr,
+    (expected_token, activate): (u64, impl FnOnce(u64)),
+    fps: u32,
+    (requested_rate, size): (Option<u32>, StreamSize),
+) -> Result<(u64, VideoCodec, u32, u32), &'static str> {
+    if hello.protocol_version != u32::from(PROTOCOL_VERSION) {
+        return Err("incompatible protocol");
+    }
+    let bitrate_kbps = requested_rate.unwrap_or(state.initial_bitrate_kbps);
+    if !(core_protocol::MIN_VIDEO_KBPS..=core_protocol::MAX_VIDEO_KBPS).contains(&bitrate_kbps) {
+        return Err("invalid video rate");
+    }
+    if !(core_protocol::MIN_FPS..=core_protocol::MAX_FPS).contains(&fps) {
+        return Err("invalid frame rate");
+    }
+    if hello.screen_width == 0
+        || hello.screen_height == 0
+        || !hello.dpi_scale.is_finite()
+        || hello.dpi_scale <= 0.0
+    {
+        return Err("invalid display");
+    }
+    if expected_token == 0 || !constant_time_eq_u64(expected_token, hello.client_token) {
+        return Err("invalid token");
+    }
+    let _guard = state.session_lifecycle_lock.lock();
+    if !state.is_running.load(Ordering::Acquire) {
+        return Err("host stopping");
+    }
+    let endpoint = *state.client_control_endpoint.read();
+    let elapsed = state.last_client_activity.lock().elapsed();
+    should_accept_client_hello(expected_token, hello.client_token, endpoint, src, elapsed)?;
+    let mut slot = video.lock();
+    let (w, h) = slot.dimensions().ok_or("waiting for capture device")?;
+    if !core_protocol::valid_stream_size(w, h) {
+        return Err("invalid capture dimensions");
+    }
+    let (w, h) = size.fit((w, h));
+    let video_addr = if hello.video_port == 0 {
+        src
+    } else {
+        SocketAddr::new(src.ip(), hello.video_port)
+    };
+    // A delayed reply may race a retransmitted hello. Reuse an identical live
+    // session so the client can safely consume either response.
+    let active = state.session_id.load(Ordering::Acquire);
+    if active != 0
+        && endpoint == Some(src)
+        && *state.client_endpoint.read() == Some(video_addr)
+        && state.target_fps.load(Ordering::Relaxed) == fps
+        && slot.limit() == size
+        && requested_rate.is_none_or(|rate| rate == state.congestion.read().bitrate_ceiling())
+        && slot
+            .codec()
+            .is_some_and(|codec| hello.supported_codecs.contains(&codec))
+        && elapsed < Duration::from_secs(2)
+    {
+        *state.last_client_activity.lock() = Instant::now();
+        state.force_keyframe.store(true, Ordering::Release);
+        state.keyframe_notify.notify_one();
+        activate(active);
+        return Ok((active, slot.codec().ok_or("no common encoder")?, w, h));
+    }
+    let sid = generate_nonzero_random_u64().map_err(|_| "session ID unavailable")?;
+    let previous = slot.limit();
+    slot.set_limit(size);
+    let codec = select_codec(hello, |codec| {
+        match slot.prepare(Settings {
+            codec,
+            fps,
+            bitrate_kbps,
+        }) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(stage = "encoder_prepare", ?codec, width = w, height = h,
+                    fps, bitrate_kbps, ?size, %error, "encoder unavailable");
+                false
+            }
+        }
+    })
+    .ok_or_else(|| {
+        slot.set_limit(previous);
+        "no common encoder"
+    })?;
+    tracing::info!(
+        stage = "encoder_prepare",
+        ?codec,
+        width = w,
+        height = h,
+        fps,
+        bitrate_kbps,
+        ?size,
+        "encoder opened and produced a probe frame"
+    );
+    *state.stream_size.write() = size;
+    *state.last_client_activity.lock() = Instant::now();
+    *state.client_control_endpoint.write() = Some(src);
+    *state.client_endpoint.write() = Some(video_addr);
+    *state.selected_codec.write() = codec;
+    start_congestion(state, bitrate_kbps);
+    state.target_fps.store(fps, Ordering::Relaxed);
+    state.host_audio_enabled.store(true, Ordering::Release);
+    state.force_keyframe.store(true, Ordering::Release);
+    activate(sid);
+    state.session_id.store(sid, Ordering::Release);
+    state.keyframe_notify.notify_one();
+    Ok((sid, codec, w, h))
+}
+
+/// Сравнение двух 64-битных токенов за постоянное время (защита от timing-атак).
+#[inline(never)]
+pub(super) fn constant_time_eq_u64(a: u64, b: u64) -> bool {
+    let mut diff = std::hint::black_box(a ^ b);
+    diff |= diff >> 32;
+    diff |= diff >> 16;
+    diff |= diff >> 8;
+    diff |= diff >> 4;
+    diff |= diff >> 2;
+    diff |= diff >> 1;
+    (diff & 1) == 0
+}
+
+/// Криптостойкая генерация ненулевого `u64` через `getrandom::getrandom`.
+pub(super) fn generate_nonzero_random_u64() -> Result<u64, String> {
+    let mut buf = [0u8; 8];
+    for _ in 0..16 {
+        getrandom::getrandom(&mut buf).map_err(|e| format!("getrandom failed: {e}"))?;
+        let val = u64::from_le_bytes(buf);
+        if val != 0 {
+            return Ok(val);
+        }
+    }
+    Err("CSPRNG repeatedly produced zero".to_string())
+}
+
+pub(super) fn parse_auth_token_from_json(content: &str) -> Option<u64> {
+    let obj: serde_json::Value = serde_json::from_str(content).ok()?;
+    let token = obj
+        .get("host_auth_token")
+        .or_else(|| obj.get("auth_token"))?;
+    token
+        .as_u64()
+        .filter(|n| *n != 0)
+        .or_else(|| HostConfig::parse_auth_token_str(token.as_str()?))
+}
+
+pub(super) fn active_pong(
+    state: &ServerState,
+    src: SocketAddr,
+    session_id: u64,
+    sequence: u32,
+    send_timestamp_us: u64,
+) -> Option<ControlMessage> {
+    let _guard = state.session_lifecycle_lock.lock();
+    (state.is_running.load(Ordering::Acquire)
+        && session_id != 0
+        && session_id == state.session_id.load(Ordering::Acquire)
+        && is_exact_endpoint(*state.client_control_endpoint.read(), src))
+    .then_some(ControlMessage::Pong {
+        session_id,
+        sequence,
+        send_timestamp_us,
+    })
+}
+
+pub(super) fn retire_for_shutdown(state: &ServerState) -> Option<(u64, SocketAddr)> {
+    let _guard = state.session_lifecycle_lock.lock();
+    let sid = state.session_id.swap(0, Ordering::AcqRel);
+    let addr = state.client_control_endpoint.write().take();
+    *state.client_endpoint.write() = None;
+    *state.virtual_mic.lock() = None;
+    addr.filter(|_| sid != 0).map(|addr| (sid, addr))
+}
+
+pub(super) fn is_exact_endpoint(endpoint: Option<SocketAddr>, src: SocketAddr) -> bool {
+    endpoint.is_some_and(|ep| ep == src)
+}
+
+/// Проверка допуска пакета `HOLE_PUNCH` на видеосокет:
+/// требуется активная сессия (`expected_sid != 0`), установленный `client_control_endpoint`,
+/// совпадение IP и точное совпадение `session_id`.
+pub(super) fn should_accept_hole_punch(
+    expected_sid: u64,
+    packet_sid: u64,
+    client_control_endpoint: Option<SocketAddr>,
+    src: SocketAddr,
+) -> bool {
+    if expected_sid == 0 || packet_sid != expected_sid {
+        return false;
+    }
+    match client_control_endpoint {
+        Some(ctrl) => src.ip() == ctrl.ip(),
+        None => false,
+    }
+}
+
+/// Проверка допуска `ClientHello`: ненулевой токен (constant-time) и отсутствие чужой активной сессии.
+pub(super) fn should_accept_client_hello(
+    expected_token: u64,
+    client_token: u64,
+    existing_ctrl: Option<SocketAddr>,
+    src: SocketAddr,
+    last_activity_elapsed: Duration,
+) -> Result<(), &'static str> {
+    if expected_token == 0 || !constant_time_eq_u64(client_token, expected_token) {
+        return Err("неверный или пустой auth_token");
+    }
+
+    let can_accept = match existing_ctrl {
+        None => true,
+        Some(existing) if existing == src => true,
+        Some(_) => last_activity_elapsed > Duration::from_millis(2000),
+    };
+    if !can_accept {
+        return Err("уже есть активная сессия");
+    }
+
+    Ok(())
+}
+
+/// Атомарно завершает устаревшую сессию клиента по таймауту (защита от TOCTOU-гонки с новым `ClientHello`).
+pub(super) fn try_expire_session_atomic(
+    state: &ServerState,
+    timed_out_sid: u64,
+    timeout: Duration,
+) -> bool {
+    let _session_guard = state.session_lifecycle_lock.lock();
+    if state.last_client_activity.lock().elapsed() <= timeout {
+        return false;
+    }
+
+    if timed_out_sid != 0 {
+        if state
+            .session_id
+            .compare_exchange(timed_out_sid, 0, Ordering::SeqCst, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+    } else if state.session_id.load(Ordering::Acquire) != 0 {
+        return false;
+    }
+
+    *state.client_endpoint.write() = None;
+    *state.client_control_endpoint.write() = None;
+    *state.virtual_mic.lock() = None;
+    reset_session_congestion(state);
+    true
+}
+
+#[inline]
+pub(super) fn clamp_target_fps(fps: u32) -> u32 {
+    fps.clamp(core_protocol::MIN_FPS, core_protocol::MAX_FPS)
+}
+
+#[inline]
+pub(super) fn negotiate_client_fps(requested_fps: u32, fallback_fps: u32) -> u32 {
+    if requested_fps > 0 {
+        clamp_target_fps(requested_fps)
+    } else {
+        clamp_target_fps(fallback_fps)
+    }
+}
+
+pub(super) fn reset_session_congestion(state: &ServerState) {
+    start_congestion(state, state.initial_bitrate_kbps);
+}
+
+pub(super) fn start_congestion(state: &ServerState, initial_bitrate: u32) {
+    let cc_config = CongestionConfig {
+        initial_bitrate_kbps: initial_bitrate,
+        max_bitrate_kbps: initial_bitrate,
+        ..Default::default()
+    };
+    *state.congestion.write() = CongestionController::new(cc_config);
+    state
+        .target_bitrate_kbps
+        .store(initial_bitrate, Ordering::SeqCst);
+}

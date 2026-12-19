@@ -1,7 +1,7 @@
 use crate::{session::Session, EncodeError, FrameInfo, Output};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+    mpsc::{self, Receiver, TryRecvError},
     Arc,
 };
 use std::thread;
@@ -15,7 +15,8 @@ struct Job<T> {
 /// The two owned slots bound both GPU memory and outstanding work. Only the
 /// worker gives a submitted slot back, after the backend has finished reading.
 pub(crate) struct Worker<T> {
-    submit: Option<SyncSender<Job<T>>>,
+    submit: Option<crossbeam_channel::Sender<Job<T>>>,
+    pending: crossbeam_channel::Receiver<Job<T>>,
     free: Receiver<T>,
     spare: Option<T>,
     live: Arc<AtomicBool>,
@@ -26,7 +27,8 @@ pub(crate) struct Worker<T> {
 
 impl<T: Send + 'static> Worker<T> {
     pub fn start(mut session: Session<T>, slots: [T; 2]) -> Result<Self, std::io::Error> {
-        let (submit, queue) = mpsc::sync_channel::<Job<T>>(1);
+        let (submit, queue) = crossbeam_channel::bounded::<Job<T>>(1);
+        let pending = queue.clone();
         let (release, free) = mpsc::sync_channel(2);
         for slot in slots {
             let _ = release.try_send(slot);
@@ -56,6 +58,7 @@ impl<T: Send + 'static> Worker<T> {
             })?;
         Ok(Self {
             submit: Some(submit),
+            pending,
             free,
             spare: None,
             live,
@@ -67,37 +70,42 @@ impl<T: Send + 'static> Worker<T> {
 
     pub fn submit(
         &mut self,
-        info: FrameInfo,
+        mut info: FrameInfo,
         output: Output,
         copy: impl FnOnce(&T) -> Result<(), EncodeError>,
     ) -> Result<(), EncodeError> {
         if !self.live.load(Ordering::Acquire) {
             return Err(EncodeError::WorkerStopped);
         }
-        let surface = match self.spare.take() {
-            Some(t) => t,
-            None => match self.free.try_recv() {
-                Ok(t) => t,
-                Err(TryRecvError::Empty) => return Err(EncodeError::Busy),
-                Err(TryRecvError::Disconnected) => return Err(EncodeError::WorkerStopped),
-            },
+        // Receiving the pending job transfers exclusive ownership. A slot already
+        // claimed by the encoder can only return via the release channel.
+        let surface = if let Ok(old) = self.pending.try_recv() {
+            info.refresh |= old.info.refresh;
+            old.surface
+        } else {
+            match self.spare.take() {
+                Some(t) => t,
+                None => match self.free.try_recv() {
+                    Ok(t) => t,
+                    Err(TryRecvError::Empty) => return Err(EncodeError::Busy),
+                    Err(TryRecvError::Disconnected) => return Err(EncodeError::WorkerStopped),
+                },
+            }
         };
         if let Err(error) = copy(&surface) {
             self.spare = Some(surface);
             return Err(error);
         }
-        match self.submit.as_ref().unwrap().try_send(Job {
-            surface,
-            info,
-            output,
-        }) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(job)) => {
-                self.spare = Some(job.surface);
-                Err(EncodeError::Busy)
-            }
-            Err(TrySendError::Disconnected(_)) => Err(EncodeError::WorkerStopped),
-        }
+        // There is only one submitter and it drained the one-slot queue above.
+        self.submit
+            .as_ref()
+            .unwrap()
+            .try_send(Job {
+                surface,
+                info,
+                output,
+            })
+            .map_err(|_| EncodeError::WorkerStopped)
     }
 }
 
@@ -127,7 +135,7 @@ mod tests {
     use super::*;
     use crate::{Encoder, Settings};
     use core_protocol::VideoCodec;
-    use std::time::Duration;
+    use std::{sync::mpsc::SyncSender, time::Duration};
     struct Delayed {
         started: SyncSender<u8>,
         finish: Receiver<()>,
@@ -172,7 +180,11 @@ mod tests {
         )
         .unwrap();
         let (delivered, results) = mpsc::sync_channel(2);
-        let output: Output = Arc::new(move |u| delivered.send((u.bytes[0], u.keyframe)).is_ok());
+        let output: Output = Arc::new(move |u| {
+            delivered
+                .send((u.bytes[0], u.keyframe, u.timestamp_us))
+                .is_ok()
+        });
         let timeout = Duration::from_secs(2);
         // A failed conversion must return its slot without waking the encoder.
         assert!(matches!(
@@ -188,20 +200,36 @@ mod tests {
             .unwrap();
         assert_eq!(rx.recv_timeout(timeout).unwrap(), 1);
         worker
-            .submit(info, output.clone(), |s| {
-                assert_eq!(*s, 2);
-                Ok(())
-            })
+            .submit(
+                FrameInfo {
+                    refresh: true,
+                    ..info
+                },
+                output.clone(),
+                |s| {
+                    assert_eq!(*s, 2);
+                    Ok(())
+                },
+            )
             .unwrap();
-        assert!(matches!(
-            worker.submit(info, output, |_| panic!("reused live texture")),
-            Err(EncodeError::Busy)
-        ));
+        worker
+            .submit(
+                FrameInfo {
+                    timestamp_us: 25,
+                    ..info
+                },
+                output,
+                |slot| {
+                    assert_eq!(*slot, 2, "reused a live texture");
+                    Ok(())
+                },
+            )
+            .unwrap();
         tx.send(()).unwrap();
         assert_eq!(rx.recv_timeout(timeout).unwrap(), 2);
         tx.send(()).unwrap();
-        assert_eq!(results.recv_timeout(timeout).unwrap(), (1, true));
-        assert_eq!(results.recv_timeout(timeout).unwrap(), (2, false));
+        assert_eq!(results.recv_timeout(timeout).unwrap(), (1, true, 0));
+        assert_eq!(results.recv_timeout(timeout).unwrap(), (2, true, 25));
         drop(worker);
     }
 }

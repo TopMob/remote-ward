@@ -1,0 +1,1116 @@
+use super::*;
+pub(super) fn create_mft_decoder(
+    width: u32,
+    height: u32,
+    codec: VideoCodec,
+    fps: u32,
+    d3d11_device: Option<&ID3D11Device>,
+) -> Option<MftVideoDecoder> {
+    let res = MftVideoDecoder::new_with_device(width, height, codec, d3d11_device.cloned())
+        .or_else(|err| {
+            if d3d11_device.is_some() {
+                tracing::warn!(
+                    "Не удалось инициализировать MFT с D3D11Device ({:?}), переключаемся на CPU...",
+                    err
+                );
+                MftVideoDecoder::new_with_device(width, height, codec, None)
+            } else {
+                Err(err)
+            }
+        });
+    match res {
+        Ok(mut dec) => {
+            dec.set_fps(fps);
+            Some(dec)
+        }
+        Err(err) => {
+            tracing::warn!("Не удалось инициализировать MftVideoDecoder: {:?}", err);
+            None
+        }
+    }
+}
+
+pub(super) fn dispatch_decoded_output(
+    output: DecodedFrameOutput,
+    buffer: Vec<u8>,
+    frame_queue: &DecodedFrameQueue,
+    buf_pool_tx: &crossbeam_channel::Sender<Vec<u8>>,
+    recovery_epoch: u64,
+) {
+    match output {
+        DecodedFrameOutput::Gpu {
+            texture,
+            subresource,
+            lease,
+            crop,
+            width,
+            height,
+            decode_time_us,
+        } => {
+            let _ = buf_pool_tx.try_send(buffer);
+            frame_queue.push(StreamFrame {
+                width,
+                height,
+                latency_us: decode_time_us,
+                recovery_epoch,
+                payload: StreamFrameData::Gpu {
+                    texture,
+                    subresource,
+                    lease,
+                    crop,
+                },
+            });
+        }
+        DecodedFrameOutput::Cpu {
+            width,
+            height,
+            decode_time_us,
+        } => {
+            frame_queue.push(StreamFrame {
+                width,
+                height,
+                latency_us: decode_time_us,
+                recovery_epoch,
+                payload: StreamFrameData::Cpu { data: buffer },
+            });
+        }
+    }
+}
+
+pub(super) fn send_pending_nacks(
+    reassembler: &FrameReassembler,
+    session_id: u64,
+    current_frame_id: Option<u32>,
+    nack_scratch: &mut Vec<(u32, Vec<u16>)>,
+    last_nack_instant: &mut Instant,
+    nack_sent_window: &mut u32,
+    control_cmd_tx: &mpsc::UnboundedSender<ControlMessage>,
+) {
+    if last_nack_instant.elapsed() < Duration::from_millis(5) {
+        return;
+    }
+
+    reassembler.collect_pending_nacks(Duration::from_millis(5), current_frame_id, 32, nack_scratch);
+    if nack_scratch.is_empty() {
+        return;
+    }
+
+    for (fid, missing) in nack_scratch.drain(..) {
+        if !missing.is_empty() {
+            *nack_sent_window = nack_sent_window.saturating_add(missing.len() as u32);
+            let _ = control_cmd_tx.send(ControlMessage::Nack {
+                session_id,
+                frame_id: fid,
+                missing_packet_indices: missing,
+            });
+        }
+    }
+    *last_nack_instant = Instant::now();
+}
+
+pub(super) fn validate_reply(
+    reply: &core_protocol::ServerHello,
+    offered: &[VideoCodec],
+    fps: u32,
+) -> Result<(), String> {
+    if reply.protocol_version != u32::from(core_protocol::PROTOCOL_VERSION) {
+        return Err("Несовместимая версия хоста".into());
+    }
+    if !offered.contains(&reply.selected_codec) {
+        return Err("Хост выбрал недоступный декодер".into());
+    }
+    if reply.session_id == 0
+        || !core_protocol::valid_stream_size(reply.width, reply.height)
+        || reply.target_fps != fps
+        || !(core_protocol::MIN_FPS..=core_protocol::MAX_FPS).contains(&reply.target_fps)
+    {
+        return Err("Хост вернул некорректные параметры видео".into());
+    }
+    Ok(())
+}
+
+pub(super) struct DecoderWorker {
+    queue: Arc<RawFrameQueue>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for DecoderWorker {
+    fn drop(&mut self) {
+        self.queue.close();
+        if let Some(t) = self.handle.take() {
+            join_thread(t);
+        }
+    }
+}
+pub(super) fn join_thread(t: std::thread::JoinHandle<()>) {
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn_blocking(move || {
+            let _ = t.join();
+        });
+    } else {
+        let _ = t.join();
+    }
+}
+
+pub(super) struct DecoderInput {
+    pub(super) frame: core_transport::ReassembledFrame,
+    pub(super) recovery_epoch: u64,
+}
+
+pub(super) struct DecoderChannels {
+    pub(super) worker: DecoderWorker,
+    pub(super) frame_queue: Arc<DecodedFrameQueue>,
+    pub(super) raw_frame_queue: Arc<RawFrameQueue>,
+    pub(super) device_reset_tx: mpsc::UnboundedSender<Arc<DecoderProbe>>,
+    pub(super) monitor_resize_tx: mpsc::UnboundedSender<(u32, u32)>,
+    pub(super) buf_pool_tx_session: crossbeam_channel::Sender<Vec<u8>>,
+}
+
+pub(super) fn start_decoder(
+    reply: &core_protocol::ServerHello,
+    d3d11_device: Option<ID3D11Device>,
+    probe: Arc<DecoderProbe>,
+    is_running_dec: Arc<AtomicBool>,
+    control_cmd_tx_dec: mpsc::UnboundedSender<ControlMessage>,
+) -> Result<(DecoderChannels, tokio::sync::oneshot::Receiver<bool>), String> {
+    let session_id = reply.session_id;
+    let negotiated_codec = reply.selected_codec;
+    let negotiated_fps = reply.target_fps;
+    let (initial_width, initial_height) = (reply.width, reply.height);
+    let (device_reset_tx, mut device_reset_rx) = mpsc::unbounded_channel::<Arc<DecoderProbe>>();
+    let (monitor_resize_tx, mut monitor_resize_rx) = mpsc::unbounded_channel::<(u32, u32)>();
+    // Пул буферов кадров (Zero-Allocation Buffer Pool) с предварительным выделением
+    let (buf_pool_tx, buf_pool_rx) = crossbeam_channel::bounded::<Vec<u8>>(8);
+    let initial_prealloc_size = (initial_width as usize)
+        .saturating_mul(initial_height as usize)
+        .saturating_mul(3)
+        / 2;
+    for _ in 0..4 {
+        let _ = buf_pool_tx.try_send(Vec::with_capacity(initial_prealloc_size));
+    }
+    let buf_pool_tx_session = buf_pool_tx.clone();
+    let frame_queue = Arc::new(DecodedFrameQueue::new(2, buf_pool_tx.clone()));
+    let frame_queue_dec = Arc::clone(&frame_queue);
+    let raw_frame_queue = Arc::new(RawFrameQueue::new(4));
+    let raw_frame_queue_dec = Arc::clone(&raw_frame_queue);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+
+    let handle=std::thread::Builder::new()
+        .name("video-decoder".into())
+        .spawn(move || {
+            let mut active_width = initial_width;
+            let mut active_height = initial_height;
+            let mut prealloc_size = initial_prealloc_size;
+            let mut active_d3d11_device = d3d11_device;
+            let mut decoder_opt = create_mft_decoder(
+                active_width,
+                active_height,
+                negotiated_codec,
+                negotiated_fps,
+                active_d3d11_device.as_ref(),
+            );
+
+            if decoder_opt.is_none(){
+                probe.invalidate();
+            }
+            drop(probe);
+            if ready_tx.send(decoder_opt.is_some()).is_err() || decoder_opt.is_none() {
+                return;
+            }
+            let mut last_decode_warn = Instant::now() - Duration::from_secs(5);
+            let mut suppressed_decode_warns = 0u32;
+            const DECODER_RESET_COOLDOWN: Duration = Duration::from_millis(400);
+            let mut last_decoder_idr_request = Instant::now() - DECODER_RESET_COOLDOWN;
+
+            let mut active_epoch = 0;
+            while is_running_dec.load(Ordering::Acquire) {
+                match raw_frame_queue_dec.pop_blocking() {
+                    Some(DecoderInput { frame: assembled_frame, recovery_epoch }) => {
+                        if assembled_frame.session_id != session_id {
+                            continue;
+                        }
+                        if let Ok(mut probe) = device_reset_rx.try_recv() {
+                            while let Ok(next) = device_reset_rx.try_recv() {
+                                probe = next;
+                            }
+                            decoder_opt = None;
+                            active_d3d11_device = probe.routes().into_iter()
+                                .find(|r| r.codec == negotiated_codec)
+                                .and_then(|route|probe.device_for(route));
+                        }
+
+                        if active_epoch != recovery_epoch {
+                            active_epoch = recovery_epoch;
+                            if let Some(ref mut decoder) = decoder_opt {
+                                decoder.flush();
+                            }
+                        }
+                        let mut monitor_switched = false;
+                        while let Ok((new_w, new_h)) = monitor_resize_rx.try_recv() {
+                            if new_w > 0 && new_h > 0 {
+                                active_width = new_w;
+                                active_height = new_h;
+                                prealloc_size = (active_width as usize)
+                                    .saturating_mul(active_height as usize)
+                                    .saturating_mul(3)
+                                    / 2;
+                                monitor_switched = true;
+                            }
+                        }
+                        if monitor_switched {
+                            if let Some(ref mut decoder) = decoder_opt {
+                                decoder.flush();
+                            }
+                            tracing::info!(
+                                "Переключение монитора подтверждено: ожидаемый размер кадра декодера {}x{}",
+                                active_width,
+                                active_height
+                            );
+                        }
+
+                        let mut buffer = buf_pool_rx
+                            .try_recv()
+                            .unwrap_or_else(|_| Vec::with_capacity(prealloc_size));
+
+                        if let Some(ref mut decoder) = decoder_opt {
+                            match decoder.decode_into_output(&assembled_frame.data, &mut buffer) {
+                                Ok(Some(output)) => {
+                                    dispatch_decoded_output(
+                                        output,
+                                        buffer,
+                                        &frame_queue_dec,
+                                        &buf_pool_tx,
+                                        recovery_epoch,
+                                    );
+                                }
+                                Ok(None) => {
+                                    let _ = buf_pool_tx.try_send(buffer);
+                                }
+                                Err(e) => {
+                                    if last_decode_warn.elapsed() >= Duration::from_secs(1) {
+                                        if suppressed_decode_warns > 0 {
+                                            tracing::warn!(
+                                                "Ошибка декодера (пропущено ещё {} похожих): {:?}",
+                                                suppressed_decode_warns,
+                                                e
+                                            );
+                                            suppressed_decode_warns = 0;
+                                        } else {
+                                            tracing::warn!("Ошибка декодера: {:?}", e);
+                                        }
+                                        last_decode_warn = Instant::now();
+                                    } else {
+                                        suppressed_decode_warns =
+                                            suppressed_decode_warns.saturating_add(1);
+                                    }
+                                    if assembled_frame.is_keyframe {
+                                        decoder_opt = None;
+                                        if let Some(mut new_dec) = create_mft_decoder(
+                                            active_width,
+                                            active_height,
+                                            negotiated_codec,
+                                            negotiated_fps,
+                                            active_d3d11_device.as_ref(),
+                                        ) {
+                                            if let Ok(Some(output)) = new_dec.decode_into_output(
+                                                &assembled_frame.data,
+                                                &mut buffer,
+                                            ) {
+                                                dispatch_decoded_output(
+                                                    output,
+                                                    buffer,
+                                                    &frame_queue_dec,
+                                                    &buf_pool_tx,
+                                                    recovery_epoch,
+                                                );
+                                            } else {
+                                                let _ = buf_pool_tx.try_send(buffer);
+                                            }
+                                            decoder_opt = Some(new_dec);
+                                        } else {
+                                            let _ = buf_pool_tx.try_send(buffer);
+                                        }
+                                    } else {
+                                        if last_decoder_idr_request.elapsed()
+                                            >= DECODER_RESET_COOLDOWN
+                                        {
+                                            let _ = control_cmd_tx_dec.send(
+                                                ControlMessage::RequestKeyframe {
+                                                    session_id,
+                                                    reason:
+                                                        core_protocol::KeyframeReason::DecoderReset,
+                                                },
+                                            );
+                                            last_decoder_idr_request = Instant::now();
+                                        }
+                                        let _ = buf_pool_tx.try_send(buffer);
+                                    }
+                                }
+                            }
+                        } else if assembled_frame.is_keyframe {
+                            if let Some(mut new_dec) = create_mft_decoder(
+                                active_width,
+                                active_height,
+                                negotiated_codec,
+                                negotiated_fps,
+                                active_d3d11_device.as_ref(),
+                            ) {
+                                if let Ok(Some(output)) =
+                                    new_dec.decode_into_output(&assembled_frame.data, &mut buffer)
+                                {
+                                    dispatch_decoded_output(
+                                        output,
+                                        buffer,
+                                        &frame_queue_dec,
+                                        &buf_pool_tx,
+                                        recovery_epoch,
+                                    );
+                                } else {
+                                    let _ = buf_pool_tx.try_send(buffer);
+                                }
+                                decoder_opt = Some(new_dec);
+                            } else {
+                                let _ = buf_pool_tx.try_send(buffer);
+                            }
+                        } else {
+                            if last_decoder_idr_request.elapsed() >= DECODER_RESET_COOLDOWN {
+                                let _ = control_cmd_tx_dec.send(ControlMessage::RequestKeyframe {
+                                    session_id,
+                                    reason: core_protocol::KeyframeReason::DecoderReset,
+                                });
+                                last_decoder_idr_request = Instant::now();
+                            }
+                            let _ = buf_pool_tx.try_send(buffer);
+                        }
+                    }
+                    None => break,
+                }
+            }
+        })
+        .map_err(|e| format!("Не удалось запустить поток декодера: {e}"))?;
+    Ok((
+        DecoderChannels {
+            worker: DecoderWorker {
+                queue: raw_frame_queue.clone(),
+                handle: Some(handle),
+            },
+            frame_queue,
+            raw_frame_queue,
+            device_reset_tx,
+            monitor_resize_tx,
+            buf_pool_tx_session,
+        },
+        ready_rx,
+    ))
+}
+
+pub(super) async fn spawn_streaming_pipeline(
+    host_endpoint: String,
+    config: &AppConfig,
+    display: (u32, u32, u32, f32),
+    probe: Arc<DecoderProbe>,
+    is_running: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    proxy: Option<EventLoopProxy<tray::Event>>,
+) -> Result<StreamingSession, String> {
+    let mut tasks = Vec::new();
+    let host_video_port = 48000u16;
+    let metrics = Arc::new(VideoMetrics::default());
+    let rx_metrics = Arc::clone(&metrics);
+    let current_rtt_us = Arc::new(AtomicU32::new(0));
+
+    // 0. Асинхронное разрешение имени хоста или IP-адреса без блокировки UI-потока
+    let resolved_addrs: Vec<SocketAddr> = tokio::select! {
+        _ = cancel_notify.notified() => {
+            is_running.store(false, Ordering::SeqCst);
+            return Err("Подключение отменено".to_string());
+        }
+        res = tokio::net::lookup_host(&host_endpoint) => {
+            res.map_err(|e| format!("Не удалось разрешить адрес '{}': {}", host_endpoint, e))?
+                .collect()
+        }
+    };
+    let host_ctrl_addr = resolved_addrs
+        .iter()
+        .copied()
+        .find(SocketAddr::is_ipv4)
+        .or_else(|| resolved_addrs.into_iter().next())
+        .ok_or_else(|| format!("Адрес '{}' не разрешился ни в один IP", host_endpoint))?;
+
+    let bind_addr = if host_ctrl_addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+
+    // 1. Создаем сокет управления на динамическом свободном порту (с учётом IPv4/IPv6 семейства)
+    let control_socket = UdpSocket::bind(bind_addr)
+        .await
+        .map_err(|e| format!("Не удалось создать сокет управления: {:?}", e))?;
+    let control_socket = Arc::new(control_socket);
+    core_transport::optimize_udp_socket(&control_socket);
+
+    // 2. Создаем видеосокет на динамическом свободном порту с буфером 8 МБ
+    let video_socket_std = std::net::UdpSocket::bind(bind_addr)
+        .map_err(|e| format!("Не удалось открыть локальный видеосокет: {:?}", e))?;
+    let local_video_port = video_socket_std
+        .local_addr()
+        .map_err(|e| format!("Ошибка определения локального видеопорта: {:?}", e))?
+        .port();
+
+    core_transport::optimize_std_udp_socket(&video_socket_std);
+    {
+        let sock_ref = socket2::SockRef::from(&video_socket_std);
+        let _ = sock_ref.set_recv_buffer_size(8 * 1024 * 1024);
+    }
+    // 5 мс read_timeout позволяет вовремя опрашивать collect_pending_nacks даже при потере хвоста кадра
+    let _ = video_socket_std.set_read_timeout(Some(Duration::from_millis(5)));
+    let token = config
+        .client_tokens
+        .get(&host_endpoint)
+        .copied()
+        .ok_or("Укажите токен этого хоста")?;
+    let control_socket = Arc::new(tokio::select! {
+        _=cancel_notify.notified()=>return Err("Отменено".into()),
+        r=core_transport::secure::Control::connect(control_socket,host_ctrl_addr,token)=>r.map_err(|e|format!("Не удалось установить защищённое соединение. Проверьте адрес, токен и версию хоста ({e})"))?,
+    });
+    let video_socket = control_socket.media(video_socket_std);
+
+    // 3. Отправляем ClientHello с динамическим портом local_video_port и ожидаем ServerHello
+    let target_bitrate = core_protocol::video_kbps(config.bitrate_mbps);
+    let target_fps = config.target_fps;
+
+    let probe_task = probe.clone();
+    let mut routes = tokio::select! {
+        _ = cancel_notify.notified() => return Err("Подключение отменено".into()),
+        result = tokio::task::spawn_blocking(move || probe_task.routes()) => result.map_err(|e|e.to_string())?,
+    };
+    let preference = (!config.auto_codec).then_some(config.preferred_codec);
+    rank_routes(&mut routes, preference, target_fps);
+    tracing::debug!(?routes, ?preference, target_fps, "ranked decoder paths");
+    let offered: Vec<_> = routes.iter().map(|route| route.codec).collect();
+    let offer = ClientHello {
+        client_name: "remote-ward-client".into(),
+        client_version: env!("CARGO_PKG_VERSION").into(),
+        protocol_version: core_protocol::PROTOCOL_VERSION as u32,
+        client_token: token,
+        supported_codecs: offered,
+        preferred_codec: None,
+        screen_width: display.0,
+        screen_height: display.1,
+        target_fps,
+        display_refresh_rate: display.2,
+        supports_tearing: config.fastsync_tearing,
+        dpi_scale: display.3,
+        video_port: local_video_port,
+        supports_nack: true,
+    };
+    let (control_cmd_tx, mut control_cmd_rx) = mpsc::unbounded_channel::<ControlMessage>();
+    let handshake = handshake::Handshake {
+        socket: control_socket.as_ref(),
+        host: host_ctrl_addr,
+        running: &is_running,
+        cancel: &cancel_notify,
+        rate: target_bitrate,
+        size: config.stream_size,
+    };
+    let (server_hello, channels) = handshake
+        .negotiate(offer, |reply| {
+            let route = routes
+                .iter()
+                .copied()
+                .find(|r| r.codec == reply.selected_codec)
+                .ok_or("Нет проверенного декодера")?;
+            tracing::info!(?route, "preparing client decoder");
+            start_decoder(
+                reply,
+                probe.device_for(route),
+                probe.clone(),
+                is_running.clone(),
+                control_cmd_tx.clone(),
+            )
+        })
+        .await?;
+    let DecoderChannels {
+        worker,
+        frame_queue,
+        raw_frame_queue,
+        device_reset_tx,
+        monitor_resize_tx,
+        buf_pool_tx_session,
+    } = channels;
+    let _ = frame_queue.proxy.set(proxy);
+    let session_id = server_hello.session_id;
+    tracing::info!(session_id,codec=?server_hello.selected_codec,width=server_hello.width,height=server_hello.height,fps=server_hello.target_fps,"decoder ready");
+    let host_video_addr = SocketAddr::new(host_ctrl_addr.ip(), host_video_port);
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
+    let current_monitor_shared = Arc::new(AtomicU32::new(0));
+    let current_monitor_shared_ctrl = Arc::clone(&current_monitor_shared);
+    let privacy_display_state = Arc::new(parking_lot::Mutex::new((
+        PrivacyDisplayState::Off,
+        None::<Instant>,
+    )));
+    let privacy_display_ctrl = Arc::clone(&privacy_display_state);
+    let mic_state = Arc::new(parking_lot::Mutex::new((MicState::Off, None::<Instant>)));
+    let mic_state_ctrl = Arc::clone(&mic_state);
+    let mic_capture: Arc<parking_lot::Mutex<Option<host_server::WasapiAudioCapture>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let mic_capture_ctrl = Arc::clone(&mic_capture);
+    let mic_video_socket = Arc::clone(&video_socket);
+    let now = Instant::now();
+    let heartbeat = Arc::new(parking_lot::Mutex::new(Heartbeat::new(now)));
+    let heartbeat_rx = Arc::clone(&heartbeat);
+    let recovery_epoch = Arc::new(AtomicU64::new(0));
+    let input_suspended = Arc::new(AtomicBool::new(true));
+    let input_suspended_ctrl = Arc::clone(&input_suspended);
+    let disconnect_reason = Arc::new(parking_lot::Mutex::new(None::<String>));
+    let disconnect_reason_ctrl = Arc::clone(&disconnect_reason);
+
+    // 6. Фоновый прием Pong, SwitchMonitorAck (с проверкой src и session_id)
+    let is_running_ctrl_rx = Arc::clone(&is_running);
+    let cancel_ctrl_rx = Arc::clone(&cancel_notify);
+    let ctrl_socket_rx = Arc::clone(&control_socket);
+    let size_limit = config.stream_size;
+    let share = config.clipboard;
+    let current_rtt_rx = Arc::clone(&current_rtt_us);
+    tasks.push(tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let clip = share.then(host_server::clipboard::SharedExchange::default);
+        let mut poll = tokio::time::interval(Duration::from_millis(120));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let stopped = cancel_ctrl_rx.notified();
+            if !is_running_ctrl_rx.load(Ordering::Acquire) {
+                break;
+            }
+            let recv_res = tokio::select! {
+                _ = stopped => break,
+                _ = poll.tick(), if share => {
+                    if input_suspended_ctrl.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if let Some(exchange) = clip.as_ref() {
+                        if let Ok(bytes) = exchange.packet(session_id).await.to_packet() {
+                            let _ = ctrl_socket_rx.send_to(&bytes, host_ctrl_addr).await;
+                        }
+                    }
+                    continue;
+                }
+                res = ctrl_socket_rx.recv_from(&mut buf) => res,
+            };
+            match recv_res {
+                Ok((len, src)) => {
+                    if src != host_ctrl_addr {
+                        continue;
+                    }
+                    if let Ok(msg) = ControlMessage::from_packet(&buf[..len]) {
+                        if msg.session_id() != Some(session_id) {
+                            continue;
+                        }
+                        match msg {
+                            ControlMessage::Clipboard {
+                                serial, ack, text, ..
+                            } if !input_suspended_ctrl.load(Ordering::Acquire) => {
+                                if let Some(exchange) = clip.as_ref() {
+                                    exchange.receive(serial, ack, text).await;
+                                }
+                            }
+                            ControlMessage::SwitchMonitorAck {
+                                monitor_index,
+                                width,
+                                height,
+                                ..
+                            } => {
+                                current_monitor_shared_ctrl.store(monitor_index, Ordering::Relaxed);
+                                if core_protocol::valid_stream_size(width, height)
+                                    && size_limit.fit((width, height)) == (width, height)
+                                {
+                                    let _ = monitor_resize_tx.send((width, height));
+                                }
+                            }
+                            ControlMessage::PrivacyDisplayAck {
+                                enabled,
+                                width,
+                                height,
+                                error,
+                                ..
+                            } => {
+                                {
+                                    let mut guard = privacy_display_ctrl.lock();
+                                    guard.1 = None;
+                                    guard.0 = if let Some(err) = error.clone() {
+                                        PrivacyDisplayState::Error(err)
+                                    } else if enabled {
+                                        PrivacyDisplayState::On
+                                    } else {
+                                        PrivacyDisplayState::Off
+                                    };
+                                }
+                                if error.is_none() {
+                                    if enabled {
+                                        current_monitor_shared_ctrl.store(0, Ordering::Relaxed);
+                                    }
+                                    if core_protocol::valid_stream_size(width, height)
+                                        && size_limit.fit((width, height)) == (width, height)
+                                    {
+                                        let _ = monitor_resize_tx.send((width, height));
+                                    }
+                                }
+                            }
+                            ControlMessage::MicStatusAck { enabled, error, .. } => {
+                                if enabled && error.is_none() {
+                                    let sock = Arc::clone(&mic_video_socket);
+                                    let is_run = Arc::clone(&is_running_ctrl_rx);
+                                    let mut audio_tx = host_server::audio::AudioTx::default();
+                                    match host_server::WasapiAudioCapture::start_microphone(
+                                        move || is_run.load(Ordering::Acquire),
+                                        move |pcm, ts_us| {
+                                            audio_tx.send(
+                                                session_id,
+                                                core_protocol::ChannelId::AudioClientToHost,
+                                                ts_us,
+                                                pcm,
+                                                |packet| {
+                                                    let _ = sock.send_to(packet, host_video_addr);
+                                                },
+                                            );
+                                        },
+                                    ) {
+                                        Ok(cap) => {
+                                            *mic_capture_ctrl.lock() = Some(cap);
+                                            let mut guard = mic_state_ctrl.lock();
+                                            guard.0 = MicState::On;
+                                            guard.1 = None;
+                                        }
+                                        Err(e) => {
+                                            *mic_capture_ctrl.lock() = None;
+                                            let mut guard = mic_state_ctrl.lock();
+                                            guard.0 = MicState::Error(format!(
+                                                "Не удалось открыть микрофон на клиенте: {e}"
+                                            ));
+                                            guard.1 = None;
+                                        }
+                                    }
+                                } else {
+                                    *mic_capture_ctrl.lock() = None;
+                                    let mut guard = mic_state_ctrl.lock();
+                                    guard.1 = None;
+                                    guard.0 = if let Some(err) = error {
+                                        MicState::Error(err)
+                                    } else {
+                                        MicState::Off
+                                    };
+                                }
+                            }
+                            ControlMessage::Pong {
+                                sequence,
+                                send_timestamp_us,
+                                ..
+                            } => {
+                                if let Some(rtt) = heartbeat_rx.lock().pong(
+                                    sequence,
+                                    send_timestamp_us,
+                                    Instant::now(),
+                                ) {
+                                    current_rtt_rx.store(rtt, Ordering::Relaxed);
+                                }
+                            }
+                            ControlMessage::Disconnect { reason, .. } => {
+                                tracing::warn!("Сервер завершил сеанс: {}", reason);
+                                *disconnect_reason_ctrl.lock() = Some(reason);
+                                is_running_ctrl_rx.store(false, Ordering::SeqCst);
+                                cancel_ctrl_rx.notify_waiters();
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(_) => {
+                    tokio::select! {
+                        _ = cancel_ctrl_rx.notified() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                }
+            }
+        }
+    }));
+
+    // 7. Фоновый Ping каждую 1 секунду с мгновенной отменой через Notify
+    let is_running_ping = Arc::clone(&is_running);
+    let cancel_ping = Arc::clone(&cancel_notify);
+    let ctrl_socket_ping = Arc::clone(&control_socket);
+    let heartbeat_tx = Arc::clone(&heartbeat);
+    tasks.push(tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(health::PING_INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while is_running_ping.load(Ordering::Acquire) {
+            tokio::select! {
+                _ = cancel_ping.notified() => break,
+                _ = ticks.tick() => {}
+            }
+            if !is_running_ping.load(Ordering::Acquire) {
+                break;
+            }
+            let (sequence, send_timestamp_us) = heartbeat_tx.lock().ping(Instant::now());
+            let ping = ControlMessage::Ping {
+                session_id,
+                sequence,
+                send_timestamp_us,
+            };
+            if let Ok(b) = ping.to_packet() {
+                let _ = ctrl_socket_ping.send_to(&b, host_ctrl_addr).await;
+            }
+        }
+    }));
+
+    // 8. Передача пользовательского ввода с session_id и sequence (Zero-Allocation 1000 Hz)
+    let is_running_input = Arc::clone(&is_running);
+    let cancel_input = Arc::clone(&cancel_notify);
+    let ctrl_socket_input = Arc::clone(&control_socket);
+    let input_suspended_task = Arc::clone(&input_suspended);
+    tasks.push(tokio::spawn(async move {
+        let mut input_buf = [0u8; 96];
+        let mut input_seq = 0u32;
+        loop {
+            let event = if !is_running_input.load(Ordering::Acquire) {
+                // Releases were queued before cancellation. Drain them without
+                // replaying pending key presses after the session ends.
+                match input_rx.try_recv() {
+                    Ok(ev @ InputEvent::Keyboard { is_down: false, .. }) => ev,
+                    Ok(
+                        ev @ InputEvent::MouseButton {
+                            state: ButtonState::Released,
+                            ..
+                        },
+                    ) => ev,
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            } else {
+                tokio::select! {
+                    _ = cancel_input.notified() => continue,
+                    opt = input_rx.recv() => match opt {
+                        Some(ev) => ev,
+                        None => break,
+                    },
+                }
+            };
+            if (input_suspended_task.load(Ordering::Acquire)
+                || !is_running_input.load(Ordering::Acquire))
+                && !matches!(
+                    &event,
+                    InputEvent::Keyboard { is_down: false, .. }
+                        | InputEvent::MouseButton {
+                            state: ButtonState::Released,
+                            ..
+                        }
+                )
+            {
+                continue;
+            }
+            input_seq = input_seq.wrapping_add(1);
+            let pkt = InputPacket::new(session_id, input_seq, event);
+            if let Ok(len) = pkt.write_to_slice(&mut input_buf) {
+                let _ = ctrl_socket_input
+                    .send_to(&input_buf[..len], host_ctrl_addr)
+                    .await;
+            }
+        }
+    }));
+
+    // 10. Задача отправки команд управления (NACK/IDR/ClientStats)
+    let ctrl_socket_cmds = Arc::clone(&control_socket);
+    let is_running_commands = Arc::clone(&is_running);
+    tasks.push(tokio::spawn(async move {
+        while let Some(msg) = control_cmd_rx.recv().await {
+            if !is_running_commands.load(Ordering::Acquire)
+                && !matches!(&msg, ControlMessage::Disconnect { .. })
+            {
+                continue;
+            }
+            if let Ok(bytes) = msg.to_packet() {
+                let _ = ctrl_socket_cmds.send_to(&bytes, host_ctrl_addr).await;
+            }
+        }
+    }));
+
+    // 11. Поток сборки видеопакетов (FrameReassembler + NACK) без вложенного Tokio runtime
+    let is_running_rx = Arc::clone(&is_running);
+    let video_socket_task = Arc::clone(&video_socket);
+    let control_cmd_tx_rx = control_cmd_tx.clone();
+    let current_rtt_stats = Arc::clone(&current_rtt_us);
+    let audio_player = Arc::new(if config.audio_enabled {
+        crate::audio_player::WasapiAudioPlayer::new().ok()
+    } else {
+        None
+    });
+    let audio_player_task = Arc::clone(&audio_player);
+    let recovery_epoch_rx = Arc::clone(&recovery_epoch);
+
+    let raw_frame_queue_rx = raw_frame_queue.clone();
+    let receiver = std::thread::Builder::new()
+        .name("video-receiver".into())
+        .spawn(move || {
+            let mut audio_rx = host_server::audio::AudioRx::default();
+            let mut reassembler = FrameReassembler::new(Duration::from_millis(50));
+            reassembler.set_expected_session_id(Some(session_id));
+
+            let mut buf = [0u8; 2048];
+            let mut nack_scratch: Vec<(u32, Vec<u16>)> = Vec::with_capacity(8);
+
+            let punch_header = core_protocol::DatagramHeader::new_hole_punch(session_id);
+            let punch_bytes = punch_header.as_bytes();
+            let _ = video_socket_task.send_to(punch_bytes, host_video_addr);
+            let mut last_punch_sent = Instant::now();
+
+            let mut latest_rx_frame_id: Option<u32> = None;
+            let mut order = DecodeOrder::default();
+            let mut need_idr = false;
+            let mut active_epoch = 0;
+            let mut window = ReceiveWindow::default();
+            let mut previous_complete = None;
+            let mut sequence_gaps = 0u64;
+            let mut nack_sent_window = 0u32;
+            let mut last_stats_sent = Instant::now();
+            let mut last_nack_instant = Instant::now() - Duration::from_millis(50);
+            let mut last_idr_request = Instant::now() - Duration::from_secs(1);
+
+            while is_running_rx.load(Ordering::Acquire) {
+                let epoch = recovery_epoch_rx.load(Ordering::Acquire);
+                if epoch != active_epoch {
+                    active_epoch = epoch;
+                    reassembler.set_expected_session_id(Some(session_id));
+                    order = DecodeOrder::default();
+                    need_idr = true;
+                }
+                need_idr |= order.expire(Instant::now());
+                if need_idr && last_idr_request.elapsed() >= Duration::from_millis(200) {
+                    let _ = control_cmd_tx_rx.send(ControlMessage::RequestKeyframe {
+                        session_id,
+                        reason: core_protocol::KeyframeReason::PacketLoss,
+                    });
+                    last_idr_request = Instant::now();
+                }
+                if last_punch_sent.elapsed() >= Duration::from_millis(500) {
+                    let _ = video_socket_task.send_to(punch_bytes, host_video_addr);
+                    last_punch_sent = Instant::now();
+                }
+
+                if last_stats_sent.elapsed() >= Duration::from_millis(1000) {
+                    let (packets_lost_window, repaired_pkts, total_pkts) =
+                        reassembler.take_loss_counts();
+                    let kbps = window.take_kbps(last_stats_sent.elapsed());
+                    rx_metrics.kbps.store(kbps, Ordering::Relaxed);
+                    let gaps = std::mem::take(&mut sequence_gaps);
+                    tracing::debug!(
+                        kbps,
+                        gaps,
+                        missing = packets_lost_window,
+                        repaired = repaired_pkts,
+                        expected = total_pkts,
+                        jitter_us = window.jitter_us,
+                        "video receive"
+                    );
+                    let effective_lost = packets_lost_window
+                        .saturating_add(repaired_pkts)
+                        .min(total_pkts);
+                    let loss_rate = if total_pkts >= 20 {
+                        effective_lost as f32 / total_pkts as f32
+                    } else {
+                        0.0
+                    };
+                    let nack_count =
+                        nack_sent_window.max(repaired_pkts.min(u32::MAX as u64) as u32);
+                    let _ = control_cmd_tx_rx.send(ControlMessage::ClientStats {
+                        session_id,
+                        rtt_us: current_rtt_stats.load(Ordering::Relaxed),
+                        jitter_us: window.jitter_us.round() as u32,
+                        decode_latency_us: rx_metrics.decode_us.swap(0, Ordering::Relaxed),
+                        render_latency_us: rx_metrics.render_us.swap(0, Ordering::Relaxed),
+                        packet_loss_rate: loss_rate,
+                        nack_sent_count: nack_count,
+                    });
+                    nack_sent_window = 0;
+                    last_stats_sent = Instant::now();
+                }
+
+                match video_socket_task.recv_from(&mut buf) {
+                    Ok((len, src)) => {
+                        if src.ip() != host_ctrl_addr.ip() {
+                            continue;
+                        }
+
+                        if len < core_protocol::DatagramHeader::SIZE
+                            || buf[0] == core_protocol::MSG_TYPE_CONTROL
+                        {
+                            continue;
+                        }
+
+                        let (hdr, payload) = match core_protocol::DatagramHeader::parse(&buf[..len])
+                        {
+                            Ok(res) => res,
+                            Err(_) => continue,
+                        };
+
+                        if hdr.get_session_id() != session_id {
+                            continue;
+                        }
+
+                        if hdr.is_hole_punch() {
+                            continue;
+                        }
+
+                        if matches!(
+                            hdr.get_channel(),
+                            Ok(core_protocol::ChannelId::AudioHostToClient)
+                        ) {
+                            if let Some(ref player) = *audio_player_task {
+                                audio_rx.receive(hdr, payload, |pcm| player.queue_pcm(pcm));
+                            }
+                            continue;
+                        }
+
+                        let pkt_fid = hdr.get_frame_id();
+                        let pkt_idx = hdr.get_packet_index();
+                        let total_pkts = hdr.get_total_packets();
+                        if total_pkts == 0
+                            || pkt_idx >= total_pkts
+                            || pkt_idx.checked_add(1).is_none()
+                        {
+                            continue;
+                        }
+
+                        latest_rx_frame_id = Some(match latest_rx_frame_id {
+                            Some(prev) if !core_transport::is_newer_frame(pkt_fid, prev) => prev,
+                            _ => pkt_fid,
+                        });
+
+                        let datagram = &buf[..len];
+                        match reassembler.process_packet(datagram) {
+                            Ok(Some(assembled_frame)) => {
+                                let fid = assembled_frame.frame_id;
+                                if previous_complete
+                                    .is_none_or(|old| core_transport::is_newer_frame(fid, old))
+                                {
+                                    if let Some(old) = previous_complete {
+                                        sequence_gaps += u64::from(fid.wrapping_sub(old) - 1);
+                                    }
+                                    previous_complete = Some(fid);
+                                }
+                                window.complete(
+                                    assembled_frame.timestamp_us,
+                                    Instant::now(),
+                                    assembled_frame.data.len(),
+                                );
+                                tracing::trace!(
+                                    frame_id = fid,
+                                    pts_us = assembled_frame.timestamp_us,
+                                    "reassembled"
+                                );
+                                if assembled_frame.is_keyframe {
+                                    need_idr = false;
+                                }
+                                need_idr |=
+                                    order.receive(assembled_frame, Instant::now(), |frame| {
+                                        raw_frame_queue_rx.push(DecoderInput {
+                                            frame,
+                                            recovery_epoch: active_epoch,
+                                        })
+                                    });
+                            }
+
+                            Ok(None) => {
+                                send_pending_nacks(
+                                    &reassembler,
+                                    session_id,
+                                    Some(pkt_fid),
+                                    &mut nack_scratch,
+                                    &mut last_nack_instant,
+                                    &mut nack_sent_window,
+                                    &control_cmd_tx_rx,
+                                );
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        send_pending_nacks(
+                            &reassembler,
+                            session_id,
+                            latest_rx_frame_id,
+                            &mut nack_scratch,
+                            &mut last_nack_instant,
+                            &mut nack_sent_window,
+                            &control_cmd_tx_rx,
+                        );
+                        continue;
+                    }
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+        });
+    if let Err(error) = receiver {
+        is_running.store(false, Ordering::Release);
+        cancel_notify.notify_waiters();
+        raw_frame_queue.close();
+        handshake.release(session_id, "receiver_start_failed").await;
+        return Err(format!("Не удалось запустить видеоприемник: {error}"));
+    }
+
+    let refresh_1to1 = if display.2 > 0 {
+        display.2
+    } else {
+        target_fps.max(60)
+    };
+
+    let session = StreamingSession {
+        tasks,
+        _decoder: worker,
+        receiver: receiver.ok(),
+        _timer: core_transport::ScopedTimerPeriod::set(1),
+        heartbeat,
+        recovery_epoch,
+        input_suspended,
+        recovery: Recovery::new(now),
+        next_refresh_request: now,
+        session_id,
+        input_tx,
+        control_tx: control_cmd_tx,
+        frame_queue,
+        raw_frame_queue,
+        buf_pool_tx: buf_pool_tx_session,
+        device_reset_tx,
+        initial_probe: Arc::downgrade(&probe),
+        is_running,
+        cancel_notify,
+        current_rtt_us,
+        metrics,
+        current_monitor_shared,
+        display_mode_1to1: (display.0, display.1, refresh_1to1),
+        privacy_display_state,
+        mic_state,
+        mic_capture,
+        disconnect_reason,
+    };
+
+    if !config.audio_enabled {
+        let _ = session
+            .control_tx
+            .send(ControlMessage::SetHostAudioEnabled {
+                session_id,
+                enabled: false,
+            });
+    }
+    if config.mic_auto_enable {
+        session.toggle_mic();
+    }
+
+    Ok(session)
+}

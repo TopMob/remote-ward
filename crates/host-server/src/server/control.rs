@@ -1,0 +1,669 @@
+use super::supervisor::sync_injector_region_blocking;
+use super::*;
+pub(super) struct NackRequest {
+    pub(super) frame_id: u32,
+    pub(super) missing_indices: Vec<u16>,
+    pub(super) target_addr: SocketAddr,
+}
+impl RemoteWardHost {
+    pub(super) fn start_control(
+        &self,
+        control_socket: &Arc<core_transport::secure::Control>,
+        video: &Arc<Mutex<Pipeline>>,
+        paced_sender: &Arc<PacedSender<core_transport::secure::Media>>,
+        nack_tx: tokio::sync::mpsc::Sender<NackRequest>,
+        stun_tx_id: [u8; 12],
+    ) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
+        let use_stun = self.config.stun;
+        let control_video = Arc::clone(video);
+
+        // Фоновая задача обработки управляющих сообщений и ввода
+        let control_task = {
+            let socket = Arc::clone(control_socket);
+            let state = Arc::clone(&self.state);
+            let injector = Arc::clone(&self.input_injector);
+            let paced_sender_ctrl = Arc::clone(paced_sender);
+            let nack_tx_ctrl = nack_tx;
+            let config_fps = self.config.fps;
+            let share = self.config.clipboard;
+            let mut clip = None;
+            let mut clip_sid = 0;
+            const ABR_KEYFRAME_COOLDOWN: Duration = Duration::from_millis(500);
+            let mut last_abr_keyframe = Instant::now() - ABR_KEYFRAME_COOLDOWN;
+            let expected_token = self.config.auth_token;
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4120];
+                let mut plain = [0; 4096];
+                let mut probe = tokio::task::JoinSet::new();
+                let mut next_probe = Instant::now();
+                let mut input_sequence = None;
+                while state.is_running.load(Ordering::Relaxed) {
+                    let recv_res = tokio::select! {
+                        res = socket.raw.recv_from(&mut buf) => res,
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
+                    };
+                    match recv_res {
+                        Ok((len, src)) => {
+                            if !state.is_running.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let data = &buf[..len];
+                            if data.is_empty() {
+                                continue;
+                            }
+
+                            // 0. Если STUN-ответ ещё не получен, проверяем STUN Binding Response
+                            if use_stun && state.public_endpoint.read().is_none() {
+                                if let Ok(public_addr) =
+                                    core_transport::parse_binding_response(data, &stun_tx_id)
+                                {
+                                    *state.public_endpoint.write() = Some(public_addr);
+                                    tracing::info!(
+                                        "============================================================"
+                                    );
+                                    tracing::info!(
+                                        "   ПУБЛИЧНЫЙ АДРЕС ХОСТА ДЛЯ ПОДКЛЮЧЕНИЯ ИЗ ИНТЕРНЕТА (WAN):  "
+                                    );
+                                    tracing::info!(
+                                        "   -> {}                                          ",
+                                        public_addr
+                                    );
+                                    tracing::info!(
+                                        "============================================================"
+                                    );
+                                    continue;
+                                }
+                            }
+
+                            let Some(n) =
+                                socket.incoming(src, expected_token, data, &mut plain).await
+                            else {
+                                continue;
+                            };
+                            let data = &plain[..n];
+                            // 1. Проверяем пакеты ввода (MSG_TYPE_INPUT)
+                            // Пакеты ввода поступают по управляющему сокету клиента: проверяем точный SocketAddr,
+                            // активный session_id != 0 и совпадение session_id пакета ДО обновления last_client_activity.
+                            if data[0] == core_protocol::MSG_TYPE_INPUT {
+                                let is_authorized_endpoint = {
+                                    let ctrl = state.client_control_endpoint.read();
+                                    is_exact_endpoint(*ctrl, src)
+                                };
+
+                                if is_authorized_endpoint {
+                                    let active_sid = state.session_id.load(Ordering::SeqCst);
+                                    if active_sid != 0 {
+                                        if let Ok(mut input_pkt) = InputPacket::from_packet(data) {
+                                            if input_pkt.session_id == active_sid {
+                                                if input_sequence.is_some_and(|(sid, seq)| {
+                                                    sid == active_sid
+                                                        && !core_transport::is_newer_frame(
+                                                            input_pkt.sequence,
+                                                            seq,
+                                                        )
+                                                }) {
+                                                    continue;
+                                                }
+                                                input_sequence =
+                                                    Some((active_sid, input_pkt.sequence));
+                                                *state.last_client_activity.lock() = Instant::now();
+                                                if let core_protocol::InputEvent::MouseMoveAbsolute { x, y } = &mut input_pkt.event {
+                                                    let size = *state.stream_size.read();
+                                                    if size != StreamSize::Native {
+                                                        let (_,_,w,h) = injector.region_snapshot();
+                                                        let (cw,ch) = size.fit((w,h));
+                                                        *x = source_pixel(*x,cw,w);
+                                                        *y = source_pixel(*y,ch,h);
+                                                    }
+                                                }
+                                                if let Err(e) = injector.inject(&input_pkt.event) {
+                                                    tracing::trace!(
+                                                        "Ошибка инжекции ввода: {:?}",
+                                                        e
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+
+                            // 2. Проверяем управляющие сообщения (MSG_TYPE_CONTROL)
+                            if let Ok(ctrl_msg) = ControlMessage::from_packet(data) {
+                                let active_sid = state.session_id.load(Ordering::SeqCst);
+                                let is_known_client = {
+                                    let ctrl = state.client_control_endpoint.read();
+                                    is_exact_endpoint(*ctrl, src)
+                                };
+                                let is_authorized_session = is_known_client
+                                    && active_sid != 0
+                                    && ctrl_msg.session_id() == Some(active_sid);
+
+                                // Обновляем last_client_activity СТРОГО после парсинга и проверки session_id == active_sid
+                                if is_authorized_session {
+                                    *state.last_client_activity.lock() = Instant::now();
+                                }
+
+                                let initial_limits = match &ctrl_msg {
+                                    ControlMessage::ClientHelloWithSize {
+                                        video_kbps,
+                                        size,
+                                        ..
+                                    } => (Some(*video_kbps), *size),
+                                    ControlMessage::ClientHelloWithRate { video_kbps, .. } => {
+                                        (Some(*video_kbps), StreamSize::Native)
+                                    }
+                                    _ => (None, StreamSize::Native),
+                                };
+                                match ctrl_msg {
+                                    ControlMessage::BandwidthTest { step } => {
+                                        while probe.try_join_next().is_some() {}
+                                        if active_sid == 0
+                                            && probe.is_empty()
+                                            && Instant::now() >= next_probe
+                                        {
+                                            next_probe =
+                                                Instant::now() + Duration::from_millis(320);
+                                            probe.spawn(core_transport::bandwidth::send_step(
+                                                socket.clone(),
+                                                src,
+                                                step,
+                                            ));
+                                        }
+                                    }
+                                    ControlMessage::ClientHello(hello)
+                                    | ControlMessage::ClientHelloWithSize { hello, .. }
+                                    | ControlMessage::ClientHelloWithRate { hello, .. } => {
+                                        if expected_token == 0
+                                            || !constant_time_eq_u64(
+                                                hello.client_token,
+                                                expected_token,
+                                            )
+                                        {
+                                            continue;
+                                        }
+                                        let session_state = Arc::clone(&state);
+                                        let slot = Arc::clone(&control_video);
+                                        let request = hello.clone();
+                                        let association = socket.clone();
+                                        let negotiated_fps =
+                                            negotiate_client_fps(hello.target_fps, config_fps);
+                                        let prepared = tokio::task::spawn_blocking(move || {
+                                            prepare_session(
+                                                &session_state,
+                                                &slot,
+                                                &request,
+                                                src,
+                                                (expected_token, |sid| {
+                                                    association.activate(src, sid)
+                                                }),
+                                                negotiated_fps,
+                                                initial_limits,
+                                            )
+                                        })
+                                        .await;
+                                        let (new_sid, selected, real_w, real_h) = match prepared {
+                                            Ok(Ok(plan)) => plan,
+                                            Ok(Err(reason)) => {
+                                                tracing::warn!(stage = "host_handshake", reason,
+                                                    offered = ?hello.supported_codecs, preferred = ?hello.preferred_codec,
+                                                    width = hello.screen_width, height = hello.screen_height,
+                                                    fps = negotiated_fps, "ClientHello rejected");
+                                                if reason == "no common encoder" {
+                                                    let rejection = ControlMessage::Disconnect {
+                                                        session_id: 0,
+                                                        reason: "no_common_codec".into(),
+                                                    };
+                                                    if let Ok(bytes) = rejection.to_packet() {
+                                                        let _ = socket.send_to(&bytes, src).await;
+                                                    }
+                                                }
+                                                continue;
+                                            }
+                                            Err(err) => {
+                                                tracing::error!(%err, "encoder setup failed");
+                                                continue;
+                                            }
+                                        };
+
+                                        tracing::info!(
+                                            "Клиент подключился: {} (v{}) с адреса {} [session_id={}]",
+                                            hello.client_name,
+                                            hello.client_version,
+                                            src,
+                                            new_sid
+                                        );
+
+                                        // Синхронизируем инжектор ввода с координатами и разрешением активного монитора хоста
+                                        if real_w > 0 && real_h > 0 {
+                                            let mon_idx =
+                                                state.target_monitor_index.load(Ordering::Relaxed);
+                                            sync_injector_region_blocking(
+                                                &injector,
+                                                mon_idx,
+                                                state.display_width.load(Ordering::Relaxed),
+                                                state.display_height.load(Ordering::Relaxed),
+                                            )
+                                            .await;
+                                        }
+
+                                        // Авто-согласование стратегии трансляции (UltraLAN, StandardWiFi, WanRemote)
+                                        let is_local_lan = src.ip().is_loopback()
+                                            || match src.ip() {
+                                                std::net::IpAddr::V4(ipv4) => ipv4.is_private(),
+                                                std::net::IpAddr::V6(_) => false,
+                                            };
+
+                                        let client_refresh_rate = hello.display_refresh_rate;
+
+                                        let strategy = if is_local_lan {
+                                            if negotiated_fps >= 90 || client_refresh_rate >= 90 {
+                                                core_protocol::StreamingStrategy::UltraLan
+                                            } else {
+                                                core_protocol::StreamingStrategy::StandardWifi
+                                            }
+                                        } else {
+                                            core_protocol::StreamingStrategy::WanRemote
+                                        };
+
+                                        tracing::info!(
+                                            "[АВТО-СТРАТЕГИЯ] Согласована стратегия: {:?} [FPS: {}, FastSync: {}, Кодек: {:?}]",
+                                            strategy, negotiated_fps, hello.supports_tearing, selected
+                                        );
+
+                                        state.target_fps.store(negotiated_fps, Ordering::Relaxed);
+                                        paced_sender_ctrl.set_target_fps(negotiated_fps);
+
+                                        let response = ControlMessage::ServerHello(ServerHello {
+                                            server_name: "remote-ward-host".into(),
+                                            server_version: "0.1.0".into(),
+                                            protocol_version: PROTOCOL_VERSION as u32,
+                                            session_id: new_sid,
+                                            selected_codec: selected,
+                                            strategy,
+                                            width: real_w,
+                                            height: real_h,
+                                            target_fps: negotiated_fps,
+                                            nack_enabled: hello.supports_nack,
+                                        });
+
+                                        if let Ok(resp_bytes) = response.to_packet() {
+                                            let _ = socket.send_to(&resp_bytes, src).await;
+                                            tracing::info!(
+                                                "Сессия установлена. Кодек: {:?}, адрес клиента: {}",
+                                                selected, src
+                                            );
+                                        }
+                                    }
+
+                                    ControlMessage::RequestKeyframe { reason, .. }
+                                        if is_authorized_session =>
+                                    {
+                                        tracing::debug!(
+                                            "Клиент запросил ключевой кадр: {}",
+                                            reason
+                                        );
+                                        state.force_keyframe.store(true, Ordering::SeqCst);
+                                        state.keyframe_notify.notify_one();
+                                    }
+
+                                    ControlMessage::Nack {
+                                        frame_id,
+                                        missing_packet_indices,
+                                        ..
+                                    } if is_authorized_session => {
+                                        if let Some(target) = *state.client_endpoint.read() {
+                                            let mut sanitized = missing_packet_indices;
+                                            sanitized.sort_unstable();
+                                            sanitized.dedup();
+                                            if sanitized.len() > 32 {
+                                                sanitized.truncate(32);
+                                            }
+                                            if !sanitized.is_empty() {
+                                                if let Err(
+                                                    tokio::sync::mpsc::error::TrySendError::Full(_),
+                                                ) = nack_tx_ctrl.try_send(NackRequest {
+                                                    frame_id,
+                                                    missing_indices: sanitized,
+                                                    target_addr: target,
+                                                }) {
+                                                    tracing::trace!(
+                                                        "[NACK] Очередь ретрансмитов заполнена, пропуск NACK для кадра #{}",
+                                                        frame_id
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    ControlMessage::Clipboard {
+                                        serial, ack, text, ..
+                                    } if share && is_authorized_session => {
+                                        if clip_sid != active_sid {
+                                            clip_sid = active_sid;
+                                            clip =
+                                                Some(crate::clipboard::SharedExchange::default());
+                                        }
+                                        if let Some(exchange) = clip.as_mut() {
+                                            exchange.receive(serial, ack, text).await;
+                                            if let Ok(bytes) =
+                                                exchange.packet(active_sid).await.to_packet()
+                                            {
+                                                let _ = socket.send_to(&bytes, src).await;
+                                            }
+                                        }
+                                    }
+                                    ControlMessage::Ping {
+                                        session_id: ping_sid,
+                                        sequence,
+                                        send_timestamp_us,
+                                    } => {
+                                        if let Some(pong) = active_pong(
+                                            &state,
+                                            src,
+                                            ping_sid,
+                                            sequence,
+                                            send_timestamp_us,
+                                        ) {
+                                            if let Ok(pong_bytes) = pong.to_packet() {
+                                                let _ = socket.send_to(&pong_bytes, src).await;
+                                            }
+                                        }
+                                    }
+
+                                    ControlMessage::ChangeStreamSettings {
+                                        target_bitrate_kbps,
+                                        target_fps,
+                                        ..
+                                    } if is_authorized_session => {
+                                        let clamped = target_bitrate_kbps.clamp(
+                                            core_protocol::MIN_VIDEO_KBPS,
+                                            core_protocol::MAX_VIDEO_KBPS,
+                                        );
+                                        let clamped_fps = clamp_target_fps(target_fps);
+                                        let old = state
+                                            .target_bitrate_kbps
+                                            .swap(clamped, Ordering::SeqCst);
+                                        let old_fps =
+                                            state.target_fps.swap(clamped_fps, Ordering::SeqCst);
+                                        paced_sender_ctrl.set_target_fps(clamped_fps);
+                                        {
+                                            let mut cc = state.congestion.write();
+                                            cc.set_bitrate_ceiling(clamped);
+                                            cc.set_target_bitrate(clamped);
+                                        }
+                                        tracing::info!(
+                                            "[СЕТЬ] Клиент запросил изменение параметров: битрейт {} -> {} кбит/с, FPS {} -> {}",
+                                            old, clamped, old_fps, clamped_fps
+                                        );
+                                    }
+
+                                    ControlMessage::ClientStats {
+                                        rtt_us,
+                                        packet_loss_rate,
+                                        nack_sent_count,
+                                        ..
+                                    } if is_authorized_session => {
+                                        if !packet_loss_rate.is_finite() {
+                                            continue;
+                                        }
+                                        // Полноценная динамическая ABR-адаптация через CongestionController (EWMA RTT + AIMD + NACK)
+                                        let (new_bitrate, want_keyframe) = {
+                                            let mut cc = state.congestion.write();
+                                            let rate = cc.update_feedback_with_repairs(
+                                                rtt_us,
+                                                packet_loss_rate,
+                                                nack_sent_count,
+                                            );
+                                            (rate, cc.take_keyframe_request())
+                                        };
+                                        state
+                                            .target_bitrate_kbps
+                                            .store(new_bitrate, Ordering::SeqCst);
+
+                                        if want_keyframe
+                                            && last_abr_keyframe.elapsed() >= ABR_KEYFRAME_COOLDOWN
+                                        {
+                                            state.force_keyframe.store(true, Ordering::SeqCst);
+                                            state.keyframe_notify.notify_one();
+                                            last_abr_keyframe = Instant::now();
+                                        }
+                                    }
+
+                                    ControlMessage::SwitchMonitor { monitor_index, .. }
+                                        if is_authorized_session =>
+                                    {
+                                        if state.privacy_display_enabled.load(Ordering::Acquire) {
+                                            tracing::debug!(
+                                                "Пропуск SwitchMonitor: активен приватный виртуальный дисплей"
+                                            );
+                                            continue;
+                                        }
+                                        let monitors = tokio::task::spawn_blocking(
+                                            ScreenCaptureSession::enumerate_monitors,
+                                        )
+                                        .await
+                                        .ok()
+                                        .and_then(|res| res.ok())
+                                        .unwrap_or_default();
+                                        let count = if monitors.is_empty() {
+                                            1
+                                        } else {
+                                            monitors.len() as u32
+                                        };
+                                        let actual_index = monitor_index % count;
+                                        tracing::info!(
+                                            "Клиент запросил переключение монитора: индекс {} (всего мониторов: {}) -> выбор: #{}",
+                                            monitor_index, count, actual_index
+                                        );
+                                        state
+                                            .target_monitor_index
+                                            .store(actual_index, Ordering::SeqCst);
+                                        state.force_keyframe.store(true, Ordering::SeqCst);
+                                        state.keyframe_notify.notify_one();
+                                    }
+
+                                    ControlMessage::SetPrivacyDisplay {
+                                        enabled,
+                                        width,
+                                        height,
+                                        refresh_rate,
+                                        ..
+                                    } if is_authorized_session => {
+                                        tracing::info!(
+                                            "Клиент запросил приватный виртуальный дисплей: enabled={}, {}x{}@{}Hz",
+                                            enabled, width, height, refresh_rate
+                                        );
+                                        *state.privacy_request.lock() =
+                                            Some(PrivacyDisplayRequest {
+                                                session_id: active_sid,
+                                                enabled,
+                                                width,
+                                                height,
+                                                refresh_rate,
+                                            });
+                                        state.privacy_notify.notify_one();
+                                    }
+
+                                    ControlMessage::SetLocalCursor { enabled, .. }
+                                        if is_authorized_session =>
+                                    {
+                                        tracing::info!("Клиент установил локальный аппаратный курсор (0 мс задержки): {}", enabled);
+                                        state.local_cursor_enabled.store(enabled, Ordering::SeqCst);
+                                    }
+
+                                    ControlMessage::SetHostAudioEnabled { enabled, .. }
+                                        if is_authorized_session =>
+                                    {
+                                        tracing::info!(
+                                            "Клиент установил отправку системного звука хоста: {}",
+                                            enabled
+                                        );
+                                        state.host_audio_enabled.store(enabled, Ordering::SeqCst);
+                                    }
+
+                                    ControlMessage::SetMicEnabled { enabled, .. }
+                                        if is_authorized_session =>
+                                    {
+                                        let (ack_enabled, ack_err) = if enabled {
+                                            let already_active = state.virtual_mic.lock().is_some();
+                                            if already_active {
+                                                (true, None)
+                                            } else {
+                                                match tokio::task::spawn_blocking(
+                                                    crate::mic_output::VirtualMicPlayer::start,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(Ok(player)) => {
+                                                        tracing::info!(
+                                                            "Виртуальный микрофон хоста активирован ({})",
+                                                            player.device_name()
+                                                        );
+                                                        *state.virtual_mic.lock() = Some(player);
+                                                        (true, None)
+                                                    }
+                                                    Ok(Err(err)) => {
+                                                        tracing::warn!(
+                                                            "Не удалось включить виртуальный микрофон хоста: {}",
+                                                            err
+                                                        );
+                                                        (false, Some(err))
+                                                    }
+                                                    Err(e) => (
+                                                        false,
+                                                        Some(format!("spawn_blocking failed: {e}")),
+                                                    ),
+                                                }
+                                            }
+                                        } else {
+                                            let prev = state.virtual_mic.lock().take();
+                                            if prev.is_some() {
+                                                let _ = tokio::task::spawn_blocking(move || {
+                                                    drop(prev);
+                                                })
+                                                .await;
+                                                tracing::info!(
+                                                    "Виртуальный микрофон хоста отключён"
+                                                );
+                                            }
+                                            (false, None)
+                                        };
+
+                                        let ack = ControlMessage::MicStatusAck {
+                                            session_id: active_sid,
+                                            enabled: ack_enabled,
+                                            error: ack_err,
+                                        };
+                                        if let Ok(pkt) = ack.to_packet() {
+                                            let _ = socket.send_to(&pkt, src).await;
+                                        }
+                                    }
+
+                                    ControlMessage::Disconnect { reason, .. }
+                                        if is_authorized_session =>
+                                    {
+                                        tracing::info!("Клиент отключился: {}", reason);
+                                        let disconnected = {
+                                            let _session_guard =
+                                                state.session_lifecycle_lock.lock();
+                                            if state
+                                                .session_id
+                                                .compare_exchange(
+                                                    active_sid,
+                                                    0,
+                                                    Ordering::SeqCst,
+                                                    Ordering::Acquire,
+                                                )
+                                                .is_ok()
+                                            {
+                                                *state.client_endpoint.write() = None;
+                                                *state.client_control_endpoint.write() = None;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        };
+                                        if disconnected {
+                                            reset_session_congestion(&state);
+                                            injector.release_all();
+                                            *state.virtual_mic.lock() = None;
+                                            state.privacy_notify.notify_one();
+                                        }
+                                    }
+
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!("Ошибка чтения control сокета: {:?}", e);
+                        }
+                    }
+                }
+            })
+        };
+
+        // Фоновый Watchdog активности клиента (Stuck Keys @ 2s, Session Expire @ HOST_SESSION_EXPIRE_MS)
+        let watchdog_task = {
+            let state_wd = Arc::clone(&self.state);
+            let injector_wd = Arc::clone(&self.input_injector);
+            let socket_wd = Arc::clone(control_socket);
+            tokio::spawn(async move {
+                const STUCK_KEYS_TIMEOUT: Duration = Duration::from_millis(2000);
+                const SESSION_EXPIRE_TIMEOUT: Duration =
+                    Duration::from_millis(core_protocol::HOST_SESSION_EXPIRE_MS);
+                let mut interval = tokio::time::interval(Duration::from_millis(250));
+                let mut keys_released_for_idle = false;
+                while state_wd.is_running.load(Ordering::Relaxed) {
+                    interval.tick().await;
+                    let ctrl_addr = *state_wd.client_control_endpoint.read();
+                    let has_client =
+                        ctrl_addr.is_some() || state_wd.client_endpoint.read().is_some();
+                    if has_client {
+                        let idle = state_wd.last_client_activity.lock().elapsed();
+                        if idle > STUCK_KEYS_TIMEOUT {
+                            if !keys_released_for_idle {
+                                injector_wd.release_all();
+                                keys_released_for_idle = true;
+                            }
+                        } else {
+                            keys_released_for_idle = false;
+                        }
+                        if idle > SESSION_EXPIRE_TIMEOUT {
+                            let timed_out_sid = state_wd.session_id.load(Ordering::Acquire);
+                            if try_expire_session_atomic(
+                                &state_wd,
+                                timed_out_sid,
+                                SESSION_EXPIRE_TIMEOUT,
+                            ) {
+                                tracing::warn!(
+                                    "Таймаут сессии клиента (>{} мс без активности, sid={}). Сброс состояния клавиш и сессии.",
+                                    SESSION_EXPIRE_TIMEOUT.as_millis(),
+                                    timed_out_sid
+                                );
+                                injector_wd.release_all();
+                                if let Some(addr) = ctrl_addr {
+                                    let disc = ControlMessage::Disconnect {
+                                        session_id: timed_out_sid,
+                                        reason: "session_timeout".into(),
+                                    };
+                                    if let Ok(pkt) = disc.to_packet() {
+                                        let _ = socket_wd.send_to(&pkt, addr).await;
+                                    }
+                                }
+                                state_wd.privacy_notify.notify_one();
+                                keys_released_for_idle = false;
+                            }
+                        }
+                    } else {
+                        keys_released_for_idle = false;
+                    }
+                }
+            })
+        };
+
+        (control_task, watchdog_task)
+    }
+}

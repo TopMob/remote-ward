@@ -1103,6 +1103,7 @@ name = "host-encode"
 version = "0.1.0"
 dependencies = [
  "core-protocol",
+ "crossbeam-channel",
  "libloading 0.9.0",
  "moq-nvenc",
  "thiserror 2.0.21",

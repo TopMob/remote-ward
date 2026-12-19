@@ -54,11 +54,10 @@ pub(crate) fn probe_frame(
     device: &ID3D11Device,
     src: (u32, u32),
 ) -> Result<ID3D11Texture2D, EncodeError> {
-    // SAFETY: Protect the shared immediate context before either backend runs.
+    // SAFETY: Verify the capture device was protected at initialization.
     unsafe {
         let immediate = device.GetImmediateContext()?;
         let protection = immediate.cast::<ID3D11Multithread>()?;
-        let _ = protection.SetMultithreadProtected(true);
         if !protection.GetMultithreadProtected().as_bool() {
             return Err(EncodeError::Unsupported("unprotected video context"));
         }
@@ -390,6 +389,10 @@ mod tests {
             .unwrap();
             let device = device.unwrap();
             let immediate = device.GetImmediateContext().unwrap();
+            let _ = immediate
+                .cast::<ID3D11Multithread>()
+                .unwrap()
+                .SetMultithreadProtected(true);
             let colors = [
                 [0u8, 0, 0, 255],
                 [255; 4],

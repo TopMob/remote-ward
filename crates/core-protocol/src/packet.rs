@@ -295,8 +295,8 @@ mod tests {
         const IPV6_UDP_OVERHEAD: usize = 48;
         const {
             assert!(
-                DEFAULT_MAX_PAYLOAD_SIZE + DatagramHeader::SIZE + IPV6_UDP_OVERHEAD + 16 <= 1280,
-                "DEFAULT_MAX_PAYLOAD_SIZE must fit inside 1280-byte WireGuard/IPv6 MTU"
+                DEFAULT_MAX_PAYLOAD_SIZE + DatagramHeader::SIZE + IPV6_UDP_OVERHEAD + 24 <= 1280,
+                "DEFAULT_MAX_PAYLOAD_SIZE must fit inside 1280-byte IPv6 MTU"
             );
         }
     }

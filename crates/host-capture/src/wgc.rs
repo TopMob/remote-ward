@@ -48,11 +48,13 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
         let raw_ctx = ctx.device_context.as_raw();
         // SAFETY: `ctx.device_context` is alive for the duration of `new`; we borrow it
         // solely to enable D3D11 immediate-context multithread protection before capture starts.
-        if let Some(d3d_ctx) = unsafe { ID3D11DeviceContext::from_raw_borrowed(&raw_ctx) } {
-            if let Ok(multithread) = d3d_ctx.cast::<ID3D11Multithread>() {
-                unsafe {
-                    let _ = multithread.SetMultithreadProtected(true);
-                }
+        let d3d_ctx = unsafe { ID3D11DeviceContext::from_raw_borrowed(&raw_ctx) }
+            .ok_or("missing WGC context")?;
+        let multithread = d3d_ctx.cast::<ID3D11Multithread>()?;
+        unsafe {
+            let _ = multithread.SetMultithreadProtected(true);
+            if !multithread.GetMultithreadProtected().as_bool() {
+                return Err("unprotected WGC context".into());
             }
         }
         Ok(Self {

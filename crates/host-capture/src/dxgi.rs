@@ -92,11 +92,14 @@ impl DxgiCapturer {
             )
         })?;
 
-        if let Ok(multithread) = context.cast::<ID3D11Multithread>() {
-            // SAFETY: Enabling multithread protection right after device creation ensures
-            // all subsequent GPU capture and encoder worker access is serialized.
-            unsafe {
-                let _ = multithread.SetMultithreadProtected(true);
+        let multithread = context.cast::<ID3D11Multithread>()?;
+        // SAFETY: The newly created context has not yet been shared.
+        unsafe {
+            let _ = multithread.SetMultithreadProtected(true);
+            if !multithread.GetMultithreadProtected().as_bool() {
+                return Err(CaptureError::InitializationFailed(
+                    "unprotected DXGI context".into(),
+                ));
             }
         }
 

@@ -9,6 +9,7 @@ rust-version.workspace = true
 description = "Low-latency D3D11 video encoder pipeline for Remote-Ward"
 
 [dependencies]
+crossbeam-channel.workspace = true
 core-protocol = { path = "../core-protocol" }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -19,6 +20,8 @@ moq-nvenc = "0.1.2"
 workspace = true
 features = [
     "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D11",

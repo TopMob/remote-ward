@@ -295,6 +295,9 @@ pub enum ControlMessage {
         session_id: u64,
         enabled: bool,
     },
+    BandwidthTest {
+        step: u8,
+    },
 }
 
 impl ControlMessage {
@@ -355,7 +358,8 @@ impl ControlMessage {
     /// Извлечь session_id из любого варианта ControlMessage (кроме Hello)
     pub fn session_id(&self) -> Option<u64> {
         match self {
-            Self::ClientHello(_)
+            Self::BandwidthTest { .. }
+            | Self::ClientHello(_)
             | Self::ClientHelloWithRate { .. }
             | Self::ClientHelloWithSize { .. } => None,
             Self::ServerHello(h) => Some(h.session_id),

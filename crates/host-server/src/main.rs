@@ -13,7 +13,7 @@ async fn main() -> anyhow::Result<()> {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    let config = HostConfig::default();
+    let config = HostConfig::standalone()?;
     if std::io::stderr().is_terminal() {
         eprintln!(
             "Токен доступа (не включайте в отчёты): {:016x}",

@@ -148,6 +148,13 @@ pub struct ServerHello {
     pub target_fps: u32,
     /// Сервер включил NACK
     pub nack_enabled: bool,
+    /// Optional trailer on the wire, so default v1 packets stay byte-identical.
+    #[serde(skip, default = "default_video_port")]
+    pub video_port: u16,
+}
+
+pub const fn default_video_port() -> u16 {
+    48000
 }
 
 impl Default for ServerHello {
@@ -163,6 +170,7 @@ impl Default for ServerHello {
             height: 1080,
             target_fps: 60,
             nack_enabled: true,
+            video_port: default_video_port(),
         }
     }
 }
@@ -319,34 +327,50 @@ impl ControlMessage {
 
     /// Быстрая бинарная сериализация сообщения управления
     pub fn to_bytes(&self) -> Result<Vec<u8>, bincode::Error> {
-        bincode::serialize(self)
+        let mut bytes = Vec::with_capacity(128);
+        self.write_body(&mut bytes)?;
+        Ok(bytes)
     }
 
-    /// Десериализация сообщения управления с жестким лимитом памяти
+    fn write_body(&self, bytes: &mut Vec<u8>) -> Result<(), bincode::Error> {
+        bincode::serialize_into(&mut *bytes, self)?;
+        if let Self::ServerHello(h) = self {
+            if h.video_port != default_video_port() {
+                bytes.extend_from_slice(b"VP");
+                bytes.extend_from_slice(&h.video_port.to_be_bytes());
+            }
+        }
+        Ok(())
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, bincode::Error> {
-        bincode::DefaultOptions::new()
+        let mut tail = bytes;
+        let mut message: Self = bincode::DefaultOptions::new()
             .with_fixint_encoding()
             .allow_trailing_bytes()
             .with_limit(MAX_CONTROL_PACKET_SIZE)
-            .deserialize(bytes)
+            .deserialize_from(&mut tail)?;
+        if let Self::ServerHello(hello) = &mut message {
+            if let Some(port) = tail.strip_prefix(b"VP") {
+                let [hi, lo, ..] = port else {
+                    return Err(bincode::ErrorKind::Custom("incomplete video port".into()).into());
+                };
+                hello.video_port = u16::from_be_bytes([*hi, *lo]);
+            }
+        }
+        Ok(message)
     }
 
-    /// Сериализация в сетевую датаграмму с префиксом MSG_TYPE_CONTROL
     pub fn to_packet(&self) -> Result<Vec<u8>, bincode::Error> {
         let mut buf = Vec::with_capacity(128);
         buf.push(crate::packet::MSG_TYPE_CONTROL);
-        bincode::serialize_into(&mut buf, self)?;
+        self.write_body(&mut buf)?;
         Ok(buf)
     }
 
-    /// Строгая десериализация из сетевой датаграммы с префиксом MSG_TYPE_CONTROL и лимитом памяти
     pub fn from_packet(packet: &[u8]) -> Result<Self, bincode::Error> {
         if packet.first() == Some(&crate::packet::MSG_TYPE_CONTROL) {
-            bincode::DefaultOptions::new()
-                .with_fixint_encoding()
-                .allow_trailing_bytes()
-                .with_limit(MAX_CONTROL_PACKET_SIZE)
-                .deserialize(&packet[1..])
+            Self::from_bytes(&packet[1..])
         } else {
             Err(bincode::ErrorKind::Custom(
                 "Пакет не содержит префикс MSG_TYPE_CONTROL".to_string(),
@@ -551,6 +575,26 @@ mod tests {
                     ..
                 } if *decoded_err == error
             ));
+        }
+    }
+}
+
+#[test]
+fn video_port_trailer_keeps_legacy_hello_compatible() {
+    for video_port in [48000, 55555] {
+        let msg = ControlMessage::ServerHello(ServerHello {
+            video_port,
+            ..Default::default()
+        });
+        let packet = msg.to_packet().unwrap();
+        assert_eq!(&packet[1..], msg.to_bytes().unwrap());
+        let ControlMessage::ServerHello(reply) = ControlMessage::from_packet(&packet).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(reply.video_port, video_port);
+        if video_port != default_video_port() {
+            assert!(ControlMessage::from_packet(&packet[..packet.len() - 1]).is_err());
         }
     }
 }

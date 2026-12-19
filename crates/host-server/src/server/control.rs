@@ -13,6 +13,7 @@ impl RemoteWardHost {
         paced_sender: &Arc<PacedSender<core_transport::secure::Media>>,
         nack_tx: tokio::sync::mpsc::Sender<NackRequest>,
         stun_tx_id: [u8; 12],
+        video_port: u16,
     ) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
         let use_stun = self.config.stun;
         let control_video = Arc::clone(video);
@@ -286,6 +287,7 @@ impl RemoteWardHost {
                                             height: real_h,
                                             target_fps: negotiated_fps,
                                             nack_enabled: hello.supports_nack,
+                                            video_port,
                                         });
 
                                         if let Ok(resp_bytes) = response.to_packet() {

@@ -149,6 +149,16 @@ impl LauncherUI {
                     ui.add_space(8.0);
                     ui.add_enabled_ui(!is_running, |ui| {
                         ui.horizontal_wrapped(|ui| {
+                            ui.label("Видео UDP");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut config.host_video_port)
+                                        .range(1..=65535),
+                                )
+                                .changed()
+                            {
+                                config.save();
+                            }
                             ui.label("Привязка IP");
                             let before = config.lan_discovery;
                             let changed = ui
@@ -172,7 +182,7 @@ impl LauncherUI {
                         .host_server_info
                         .as_ref()
                         .filter(|i| i.is_running && i.auth_token != 0)
-                        .map_or(config.host_auth_token, |i| i.auth_token);
+                        .map_or_else(|| config.active_host_token(), |i| i.auth_token);
                     let token_hex = format!("{:016x}", active_token);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(

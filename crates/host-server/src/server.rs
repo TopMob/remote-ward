@@ -77,10 +77,8 @@ impl HostConfig {
     /// 2) host_auth_token из настроек пользователя
     /// 3) случайное ненулевое значение
     pub fn resolve_auth_token() -> u64 {
-        if let Ok(env_val) = std::env::var("REMOTE_WARD_TOKEN") {
-            if let Some(token) = Self::parse_auth_token_str(&env_val) {
-                return token;
-            }
+        if let Some(token) = Self::env_auth_token() {
+            return token;
         }
 
         if let Ok(content) = std::fs::read_to_string(Self::config_path()) {
@@ -89,6 +87,16 @@ impl HostConfig {
             }
         }
 
+        Self::new_auth_token()
+    }
+
+    pub fn env_auth_token() -> Option<u64> {
+        std::env::var("REMOTE_WARD_TOKEN")
+            .ok()
+            .and_then(|value| Self::parse_auth_token_str(&value))
+    }
+
+    pub fn new_auth_token() -> u64 {
         generate_nonzero_random_u64()
             .expect("Критическая ошибка CSPRNG: не удалось сгенерировать auth_token хоста")
     }
@@ -98,7 +106,10 @@ impl HostConfig {
     pub fn standalone() -> anyhow::Result<Self> {
         let mut config = Self::default();
         match std::fs::read_to_string(Self::config_path()) {
-            Ok(text) => config.read_network_settings(&text)?,
+            Ok(text) => {
+                config.read_network_settings(&text)?;
+                crate::credentials::migrate(&Self::config_path(), &text)?;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
@@ -107,6 +118,9 @@ impl HostConfig {
 
     fn read_network_settings(&mut self, text: &str) -> anyhow::Result<()> {
         let mut fields: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text)?;
+        if let Some(port) = fields.remove("host_video_port") {
+            self.video_port = serde_json::from_value(port)?;
+        }
         if let Some(ip) = fields.remove("bind_address") {
             self.bind_ip = serde_json::from_value(ip)?;
         }
@@ -126,7 +140,7 @@ impl Default for HostConfig {
             bind_ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
             stun: false,
             lan_discovery: true,
-            video_port: 48000,
+            video_port: core_protocol::default_video_port(),
             control_port: 48001,
             bitrate_kbps: 45_000, // 45 Мбит/с для кристальной четкости в динамике без "мыла"
             fps: 60,
@@ -283,11 +297,15 @@ impl RemoteWardHost {
             );
         }
 
+        if self.config.video_port != 0 && self.config.video_port == self.config.control_port {
+            return Err("Для видео и управления нужны разные UDP-порты".into());
+        }
         // 1. Создаем сокет для управления и ввода с оптимизацией буферов и QoS DSCP
         let control_socket =
             Arc::new(UdpSocket::bind((self.config.bind_ip, self.config.control_port)).await?);
         let video_socket_raw =
             std::net::UdpSocket::bind((self.config.bind_ip, self.config.video_port))?;
+        let video_port = video_socket_raw.local_addr()?.port();
         let _console = crate::virtual_display::ConsoleGuard::install()
             .map_err(|e| tracing::debug!(%e,"console handler unavailable"))
             .ok();
@@ -298,7 +316,8 @@ impl RemoteWardHost {
             self.config.control_port
         );
 
-        let (stun_tx_id, stun_task, discovery_task) = self.discovery(&control_socket, gpu_name);
+        let (stun_tx_id, stun_task, discovery_task) =
+            self.discovery(&control_socket, gpu_name, video_port);
         // 2. Создаем сокет для видеопотока с отключенным SIO_UDP_CONNRESET, буферами 4 МБ и QoS DSCP 34 (AF41)
         let _ = video_socket_raw.set_read_timeout(Some(Duration::from_millis(200)));
         core_transport::optimize_std_udp_socket(&video_socket_raw);
@@ -306,7 +325,7 @@ impl RemoteWardHost {
         let video_socket = control_socket.media(video_socket_raw);
         tracing::info!(
             "Видеосокет (UDP Stream) открыт на порту {} с SIO_UDP_CONNRESET=off, буфером 4 МБ и QoS DSCP 34 (AF41)",
-            self.config.video_port
+            video_port
         );
 
         // Фоновый поток сопряжения видеоканала (Hole Punch / NAT traversal)
@@ -418,8 +437,14 @@ impl RemoteWardHost {
         };
 
         let video = Arc::new(Mutex::new(Pipeline::default()));
-        let (control_task, watchdog_task) =
-            self.start_control(&control_socket, &video, &paced_sender, nack_tx, stun_tx_id);
+        let (control_task, watchdog_task) = self.start_control(
+            &control_socket,
+            &video,
+            &paced_sender,
+            nack_tx,
+            stun_tx_id,
+            video_port,
+        );
         self.supervise(supervisor::Runtime {
             control_socket,
             video_socket,

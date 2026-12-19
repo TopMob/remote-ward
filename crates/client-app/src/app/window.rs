@@ -953,7 +953,9 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                                 );
                             }
                             let was_live = session.accepts_input();
-                            session.recovery.present(frame.recovery_epoch);
+                            session
+                                .recovery
+                                .present(frame.recovery_epoch, Instant::now());
                             let live = session.accepts_input();
                             if live {
                                 self.auto_reconnect = None;

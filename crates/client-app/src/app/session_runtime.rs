@@ -120,6 +120,7 @@ pub(super) fn validate_reply(
         return Err("Хост выбрал недоступный декодер".into());
     }
     if reply.session_id == 0
+        || reply.video_port == 0
         || !core_protocol::valid_stream_size(reply.width, reply.height)
         || reply.target_fps != fps
         || !(core_protocol::MIN_FPS..=core_protocol::MAX_FPS).contains(&reply.target_fps)
@@ -413,7 +414,7 @@ pub(super) async fn spawn_streaming_pipeline(
     proxy: Option<EventLoopProxy<tray::Event>>,
 ) -> Result<StreamingSession, String> {
     let mut tasks = Vec::new();
-    let host_video_port = 48000u16;
+
     let metrics = Arc::new(VideoMetrics::default());
     let rx_metrics = Arc::clone(&metrics);
     let current_rtt_us = Arc::new(AtomicU32::new(0));
@@ -541,7 +542,7 @@ pub(super) async fn spawn_streaming_pipeline(
     let _ = frame_queue.proxy.set(proxy);
     let session_id = server_hello.session_id;
     tracing::info!(session_id,codec=?server_hello.selected_codec,width=server_hello.width,height=server_hello.height,fps=server_hello.target_fps,"decoder ready");
-    let host_video_addr = SocketAddr::new(host_ctrl_addr.ip(), host_video_port);
+    let host_video_addr = SocketAddr::new(host_ctrl_addr.ip(), server_hello.video_port);
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
     let current_monitor_shared = Arc::new(AtomicU32::new(0));
     let current_monitor_shared_ctrl = Arc::clone(&current_monitor_shared);
@@ -881,6 +882,11 @@ pub(super) async fn spawn_streaming_pipeline(
                     active_epoch = epoch;
                     reassembler.set_expected_session_id(Some(session_id));
                     order = DecodeOrder::default();
+                    window = ReceiveWindow::default();
+                    latest_rx_frame_id = None;
+                    previous_complete = None;
+                    sequence_gaps = 0;
+                    nack_sent_window = 0;
                     need_idr = true;
                 }
                 need_idr |= order.expire(Instant::now());
@@ -901,6 +907,12 @@ pub(super) async fn spawn_streaming_pipeline(
                         reassembler.take_loss_counts();
                     let kbps = window.take_kbps(last_stats_sent.elapsed());
                     rx_metrics.kbps.store(kbps, Ordering::Relaxed);
+                    *rx_metrics.network.lock() = crate::launcher::NetworkSample {
+                        expected: total_pkts,
+                        missing: packets_lost_window,
+                        repaired: repaired_pkts,
+                        jitter_ms: window.jitter_us / 1000.,
+                    };
                     let gaps = std::mem::take(&mut sequence_gaps);
                     tracing::debug!(
                         kbps,

@@ -4,6 +4,7 @@ impl RemoteWardHost {
         &self,
         control_socket: &Arc<UdpSocket>,
         gpu_name: String,
+        video_port: u16,
     ) -> (
         [u8; 12],
         tokio::task::JoinHandle<()>,
@@ -51,7 +52,7 @@ impl RemoteWardHost {
         let discovery_task = {
             let is_running_discovery = Arc::clone(&self.state.is_running);
             let control_port = self.config.control_port;
-            let video_port = self.config.video_port;
+
             let fps = self.config.fps;
             let display_w_atomic = Arc::clone(&self.state.display_width);
             let display_h_atomic = Arc::clone(&self.state.display_height);

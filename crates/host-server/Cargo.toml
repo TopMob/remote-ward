@@ -11,6 +11,7 @@ description = "Host streaming server combining zero-copy screen capture, NVENC, 
 [dependencies]
 bytemuck.workspace = true
 serde_json.workspace = true
+serde.workspace = true
 opus = "0.4"
 windows-core = "0.58"
 clipboard-win = "5.4"
@@ -42,6 +43,7 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Com",

@@ -63,7 +63,12 @@ pub(super) enum Status {
     Expired,
 }
 
+// An idle desktop is normal. Ask for a snapshot before showing a warning.
+const PROBE_AFTER: Duration = Duration::from_secs(5);
+const VIDEO_STALLED: Duration = Duration::from_secs(8);
+
 pub(super) struct Recovery {
+    last_present: Instant,
     state: Status,
     deadline: Option<Instant>,
     epoch: u64,
@@ -73,6 +78,7 @@ pub(super) struct Recovery {
 impl Recovery {
     pub fn new(now: Instant) -> Self {
         Self {
+            last_present: now,
             state: Status::Starting,
             deadline: Some(now + EXPIRE_AFTER),
             epoch: 0,
@@ -95,6 +101,12 @@ impl Recovery {
         if now.duration_since(last_pong) >= SUSPECT_AFTER {
             self.deadline.get_or_insert(last_pong + EXPIRE_AFTER);
             self.state = Status::Unreachable;
+        } else if self.state == Status::Live
+            && now.duration_since(self.last_present) >= VIDEO_STALLED
+        {
+            self.deadline = Some(self.last_present + EXPIRE_AFTER);
+            self.epoch = self.epoch.wrapping_add(1);
+            self.state = Status::Refreshing;
         } else if self.state == Status::Unreachable {
             self.epoch = self.epoch.wrapping_add(1);
             self.state = Status::Refreshing;
@@ -105,7 +117,15 @@ impl Recovery {
         self.state
     }
 
-    pub fn present(&mut self, epoch: u64) {
+    pub fn wants_snapshot(&self, now: Instant) -> bool {
+        matches!(self.state, Status::Starting | Status::Refreshing)
+            || (self.state == Status::Live && now.duration_since(self.last_present) >= PROBE_AFTER)
+    }
+
+    pub fn present(&mut self, epoch: u64, now: Instant) {
+        if epoch == self.epoch && self.state != Status::Expired {
+            self.last_present = now;
+        }
         if epoch == self.epoch && matches!(self.state, Status::Starting | Status::Refreshing) {
             self.state = Status::Live;
             self.deadline = None;
@@ -199,24 +219,53 @@ mod tests {
     fn static_screen_with_pongs_stays_live() {
         let t = Instant::now();
         let mut r = Recovery::new(t);
-        r.present(0);
+        r.present(0, t);
         for seconds in 1..120 {
             let now = t + Duration::from_secs(seconds);
             assert_eq!(r.tick(now, now), Status::Live);
+            if r.wants_snapshot(now) {
+                r.present(r.epoch(), now);
+            }
         }
+    }
+
+    #[test]
+    fn live_control_cannot_hide_a_frozen_decoder() {
+        let t = Instant::now();
+        let mut r = Recovery::new(t);
+        r.present(0, t);
+        assert!(r.wants_snapshot(t + PROBE_AFTER));
+        assert_eq!(
+            r.tick(t + VIDEO_STALLED, t + VIDEO_STALLED),
+            Status::Refreshing
+        );
+        r.present(0, t + VIDEO_STALLED);
+        assert_eq!(r.tick(t + EXPIRE_AFTER, t + EXPIRE_AFTER), Status::Expired);
+    }
+
+    #[test]
+    fn lost_video_recovers_without_reconnecting_on_new_frame() {
+        let t = Instant::now();
+        let mut r = Recovery::new(t);
+        r.present(0, t);
+        let now = t + VIDEO_STALLED;
+        assert_eq!(r.tick(now, now), Status::Refreshing);
+        r.present(r.epoch(), now);
+        assert_eq!(r.tick(t + EXPIRE_AFTER, t + EXPIRE_AFTER), Status::Live);
+        assert!(!r.wants_snapshot(t + EXPIRE_AFTER));
     }
 
     #[test]
     fn outage_only_recovers_after_a_presentation_in_the_new_epoch() {
         let t = Instant::now();
         let mut r = Recovery::new(t);
-        r.present(0);
+        r.present(0, t);
         assert_eq!(r.tick(t + SUSPECT_AFTER, t), Status::Unreachable);
         let recovered = t + Duration::from_secs(5);
         assert_eq!(r.tick(recovered, recovered), Status::Refreshing);
-        r.present(0);
+        r.present(0, t);
         assert_eq!(r.status(), Status::Refreshing);
-        r.present(r.epoch());
+        r.present(r.epoch(), recovered);
         assert_eq!(r.status(), Status::Live);
     }
 
@@ -229,12 +278,12 @@ mod tests {
             Status::Expired
         );
         let mut r = Recovery::new(t);
-        r.present(0);
+        r.present(0, t);
         assert_eq!(r.tick(t + SUSPECT_AFTER, t), Status::Unreachable);
         let just_before = t + EXPIRE_AFTER - Duration::from_millis(1);
         assert_eq!(r.tick(just_before, just_before), Status::Refreshing);
         assert_eq!(r.tick(t + EXPIRE_AFTER, just_before), Status::Expired);
-        r.present(r.epoch());
+        r.present(r.epoch(), t + EXPIRE_AFTER);
         assert_eq!(r.status(), Status::Expired);
     }
 

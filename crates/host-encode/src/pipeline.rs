@@ -696,5 +696,32 @@ mod cadence_tests {
         let (keyframe, bytes) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(keyframe);
         assert_eq!(bytes, vec![0xA5, 0xA5, 0xA5, 0xA5]);
+
+        // Last change arrives between FPS deadlines. The capture source may
+        // be recycled immediately, so the deferred encode must use our copy.
+        assert!(pipeline.admit(7, 15, 0));
+        assert!(!pipeline.admit(7, 15, 16_666));
+        let ctx = ctx.unwrap();
+        let change = vec![0x3Cu8; pixels.len()];
+        unsafe {
+            ctx.UpdateSubresource(&tex, 0, None, change.as_ptr().cast(), w * 4, 0);
+        }
+        pipeline.retain(&frame);
+        unsafe {
+            ctx.UpdateSubresource(&tex, 0, None, pixels.as_ptr().cast(), w * 4, 0);
+        }
+        pipeline
+            .resubmit_last(
+                FrameInfo {
+                    timestamp_us: 100_000,
+                    refresh: false,
+                    ..info
+                },
+                &output,
+            )
+            .unwrap();
+        let (keyframe, bytes) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!keyframe);
+        assert_eq!(bytes, vec![0x3C; 4]);
     }
 }

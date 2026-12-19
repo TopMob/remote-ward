@@ -10,6 +10,41 @@ mod connect;
 mod diagnostics;
 mod host;
 mod hud;
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct NetworkSample {
+    pub expected: u64,
+    pub missing: u64,
+    pub repaired: u64,
+    pub jitter_ms: f64,
+}
+impl NetworkSample {
+    fn summary(self) -> String {
+        if self.expected == 0 {
+            return "За последнюю секунду нет видеоданных".into();
+        }
+        let loss = self
+            .missing
+            .saturating_add(self.repaired)
+            .min(self.expected) as f64
+            * 100.
+            / self.expected as f64;
+        format!("Потери до повтора {loss:.2}%  ·  Восстановлено {}  ·  Не получено {}  ·  Джиттер {:.1} мс",
+            self.repaired, self.missing, self.jitter_ms)
+    }
+}
+#[test]
+fn empty_video_window_does_not_report_zero_loss() {
+    assert!(!NetworkSample::default().summary().contains('%'));
+    let sample = NetworkSample {
+        expected: 100,
+        missing: 1,
+        repaired: 2,
+        jitter_ms: 0.,
+    };
+    assert!(sample.summary().contains("3.00%"));
+}
+
 mod settings;
 use crate::config::AppConfig;
 use crate::decoder::DecoderProbe;

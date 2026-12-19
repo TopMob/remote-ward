@@ -29,6 +29,24 @@ fn sender_keeps_four_latest_in_order() {
     assert_eq!(q, [1, 2, 3, 4]);
 }
 
+fn take_snapshot_request(keyframe: &AtomicBool, deferred: &AtomicBool) -> Option<bool> {
+    let refresh = keyframe.swap(false, Ordering::AcqRel);
+    let pending = deferred.swap(false, Ordering::AcqRel);
+    (refresh || pending).then_some(refresh)
+}
+
+#[test]
+fn fps_limited_final_frame_is_flushed_once_and_idr_wins() {
+    let refresh = AtomicBool::new(false);
+    let pending = AtomicBool::new(true);
+    assert_eq!(take_snapshot_request(&refresh, &pending), Some(false));
+    assert_eq!(take_snapshot_request(&refresh, &pending), None);
+    pending.store(true, Ordering::Release);
+    refresh.store(true, Ordering::Release);
+    assert_eq!(take_snapshot_request(&refresh, &pending), Some(true));
+    assert_eq!(take_snapshot_request(&refresh, &pending), None);
+}
+
 impl RemoteWardHost {
     pub(super) async fn supervise(
         &self,
@@ -114,6 +132,8 @@ impl RemoteWardHost {
         let encoder_clone = Arc::clone(&video);
         let capture_paused_clone = Arc::clone(&capture_paused);
         let last_capture_frame_at = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+        let deferred = Arc::new(AtomicBool::new(false));
+        let capture_deferred = deferred.clone();
         let last_capture_frame_at_cb = Arc::clone(&last_capture_frame_at);
         let stream_start_instant = Instant::now();
 
@@ -261,6 +281,7 @@ impl RemoteWardHost {
             }
             let session_id = state_capture.session_id.load(Ordering::Acquire);
             if session_id == 0 {
+                capture_deferred.store(false, Ordering::Release);
                 slot.retain(&frame);
                 return Ok(());
             }
@@ -271,8 +292,10 @@ impl RemoteWardHost {
             };
             if frame.reusable && !slot.admit(session_id, settings.fps, timestamp_us) {
                 slot.retain(&frame);
+                capture_deferred.store(true, Ordering::Release);
                 return Ok(());
             }
+            capture_deferred.store(false, Ordering::Release);
             let refresh = state_capture.force_keyframe.swap(false, Ordering::AcqRel);
             let info = FrameInfo {
                 session_id,
@@ -285,6 +308,7 @@ impl RemoteWardHost {
                     *last_capture_frame_at_cb.lock() = Instant::now();
                 }
                 Err(error) => {
+                    capture_deferred.store(true, Ordering::Release);
                     if refresh || !matches!(error, EncodeError::Busy) {
                         state_capture.force_keyframe.store(true, Ordering::Release);
                     }
@@ -375,7 +399,8 @@ impl RemoteWardHost {
             let active_sid_now = supervisor_state.session_id.load(Ordering::Acquire);
             if active_sid_now != 0
                 && !capture_paused.load(Ordering::Acquire)
-                && supervisor_state.force_keyframe.load(Ordering::Acquire)
+                && (supervisor_state.force_keyframe.load(Ordering::Acquire)
+                    || deferred.load(Ordering::Acquire))
                 && last_capture_frame_at.lock().elapsed() >= Duration::from_millis(80)
             {
                 let settings = Settings {
@@ -392,6 +417,7 @@ impl RemoteWardHost {
                 let video_for_refresh = Arc::clone(&video);
                 let output_for_refresh = Arc::clone(&output_supervisor);
                 let state_for_refresh = Arc::clone(&supervisor_state);
+                let pending = deferred.clone();
                 let last_frame_at_for_refresh = Arc::clone(&last_capture_frame_at);
                 let _ = tokio::task::spawn_blocking(move || {
                     let Some(mut slot) = video_for_refresh.try_lock() else {
@@ -402,12 +428,21 @@ impl RemoteWardHost {
                     {
                         return;
                     }
-                    if !state_for_refresh
-                        .force_keyframe
-                        .swap(false, Ordering::AcqRel)
-                    {
+                    // Recheck under the capture lock. A newer admitted frame
+                    // supersedes the deferred one and must not be sent twice.
+                    if last_frame_at_for_refresh.lock().elapsed() < Duration::from_millis(80) {
                         return;
                     }
+                    let Some(refresh) =
+                        take_snapshot_request(&state_for_refresh.force_keyframe, &pending)
+                    else {
+                        return;
+                    };
+                    let info = FrameInfo {
+                        refresh,
+                        timestamp_us: stream_start_instant.elapsed().as_micros() as u64,
+                        ..info
+                    };
                     match slot.resubmit_last(info, &output_for_refresh) {
                         Ok(()) => {
                             *last_frame_at_for_refresh.lock() = Instant::now();

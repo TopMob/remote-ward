@@ -23,6 +23,7 @@ pub(crate) struct Factory {
 type Result<T> = std::result::Result<T, EncodeError>;
 type Answer = Result<(Vec<u8>, bool)>;
 struct Request {
+    scratch: Vec<u8>,
     input: ID3D11Texture2D,
     settings: Settings,
     refresh: bool,
@@ -83,7 +84,6 @@ impl EncoderFactory for Factory {
                     let staging = staging.ok_or(EncodeError::DeviceLost)?;
                     let ctx = unsafe { device.GetImmediateContext()? };
                     let mut current = settings;
-                    let mut packed = vec![0u8; (size.0 * size.1 * 3 / 2) as usize];
                     for job in requests {
                         let mut refresh = job.refresh;
                         if job.settings.fps != current.fps
@@ -94,7 +94,9 @@ impl EncoderFactory for Factory {
                             refresh = true;
                         }
                         current = job.settings;
-                        unsafe {
+                        // Copy the mapped NV12 planes straight into the MFT sample,
+                        // respecting pitch. Unmap before ProcessInput or any event wait.
+                        let out = codec.frame(refresh, job.scratch, |dst, len| unsafe {
                             let mut input_desc = D3D11_TEXTURE2D_DESC::default();
                             job.input.GetDesc(&mut input_desc);
                             if input_desc.Format != DXGI_FORMAT_NV12
@@ -110,16 +112,23 @@ impl EncoderFactory for Factory {
                                 ctx.Unmap(&staging, 0);
                                 return Err(EncodeError::DeviceLost);
                             }
-                            for (row, dst) in packed.chunks_exact_mut(size.0 as usize).enumerate() {
-                                std::ptr::copy_nonoverlapping(
-                                    map.pData.cast::<u8>().add(row * map.RowPitch as usize),
-                                    dst.as_mut_ptr(),
-                                    dst.len(),
-                                );
+                            let pitch = map.RowPitch as usize;
+                            let width = size.0 as usize;
+                            let src = map.pData.cast::<u8>();
+                            if pitch == width {
+                                std::ptr::copy_nonoverlapping(src, dst, len);
+                            } else {
+                                for row in 0..len / width {
+                                    std::ptr::copy_nonoverlapping(
+                                        src.add(row * pitch),
+                                        dst.add(row * width),
+                                        width,
+                                    );
+                                }
                             }
                             ctx.Unmap(&staging, 0);
-                        }
-                        let out = codec.frame(&packed, refresh)?;
+                            Ok(())
+                        })?;
                         if answers.send(Ok(out)).is_err() {
                             break;
                         }
@@ -153,6 +162,7 @@ impl Encoder<ID3D11Texture2D> for Handle {
     ) -> Result<(bool, u64)> {
         let now = Instant::now();
         let _ = self.tx.as_ref().unwrap().send(Request {
+            scratch: std::mem::take(bytes),
             input: input.clone(),
             settings: self.settings,
             refresh,
@@ -225,6 +235,9 @@ struct Transform {
     pts: i64,
     duration: i64,
     headers: Vec<u8>,
+    input_size: u32,
+    input_info: MFT_INPUT_STREAM_INFO,
+    reusable: Option<(IMFSample, IMFMediaBuffer)>,
 }
 impl Transform {
     fn open(hardware: bool, size: (u32, u32), settings: Settings) -> Result<Self> {
@@ -295,7 +308,12 @@ impl Transform {
             if !headers.is_empty() {
                 output_type.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut headers, None)?;
             }
+            let mut input_info = MFT_INPUT_STREAM_INFO::default();
+            t.GetInputStreamInfo(input[0], &mut input_info)?;
             Ok(Self {
+                input_size: size.0 * size.1 * 3 / 2,
+                input_info,
+                reusable: None,
                 transform: t,
                 api,
                 events,
@@ -347,31 +365,51 @@ impl Transform {
         }
         Err(EncodeError::Unsupported("MFT event timeout"))
     }
-    fn frame(&mut self, nv12: &[u8], refresh: bool) -> Answer {
+    fn frame(
+        &mut self,
+        refresh: bool,
+        mut bytes: Vec<u8>,
+        fill: impl FnOnce(*mut u8, usize) -> Result<()>,
+    ) -> Answer {
         self.wait(true)?;
         unsafe {
             if refresh && self.pts > 0 {
                 self.api
                     .SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32))?;
             }
-            let sample = MFCreateSample()?;
-            let buffer = MFCreateMemoryBuffer(nv12.len() as u32)?;
+            let (sample, buffer) = match self.reusable.take() {
+                Some(pair) => pair,
+                None => {
+                    let sample = MFCreateSample()?;
+                    let buffer = MFCreateAlignedMemoryBuffer(
+                        self.input_size.max(self.input_info.cbSize),
+                        self.input_info.cbAlignment,
+                    )?;
+                    sample.AddBuffer(&buffer)?;
+                    (sample, buffer)
+                }
+            };
             let mut ptr = std::ptr::null_mut();
             buffer.Lock(&mut ptr, None, None)?;
-            std::ptr::copy_nonoverlapping(nv12.as_ptr(), ptr, nv12.len());
+            let result = fill(ptr, self.input_size as usize);
             buffer.Unlock()?;
-            buffer.SetCurrentLength(nv12.len() as u32)?;
-            sample.AddBuffer(&buffer)?;
+            result?;
+            buffer.SetCurrentLength(self.input_size)?;
             sample.SetSampleTime(self.pts)?;
             sample.SetSampleDuration(self.duration)?;
             self.pts += self.duration;
             self.transform.ProcessInput(self.input, &sample, 0)?;
+            // Some asynchronous transforms keep the sample. Only reuse a slot
+            // when the transform explicitly guarantees synchronous consumption.
+            if self.input_info.dwFlags & MFT_INPUT_STREAM_DOES_NOT_ADDREF.0 as u32 != 0 {
+                self.reusable = Some((sample, buffer));
+            }
             self.wait(false)?;
             let info = self.transform.GetOutputStreamInfo(self.output)?;
             let out = if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {
                 let s = MFCreateSample()?;
                 let b = MFCreateAlignedMemoryBuffer(
-                    info.cbSize.max(nv12.len() as u32),
+                    info.cbSize.max(self.input_size),
                     info.cbAlignment,
                 )?;
                 s.AddBuffer(&b)?;
@@ -394,11 +432,10 @@ impl Transform {
             let b = out.ConvertToContiguousBuffer()?;
             let mut len = 0;
             b.Lock(&mut ptr, None, Some(&mut len))?;
-            let mut bytes = if len == 0 {
-                Vec::new()
-            } else {
-                std::slice::from_raw_parts(ptr, len as usize).to_vec()
-            };
+            bytes.clear();
+            if len > 0 {
+                bytes.extend_from_slice(std::slice::from_raw_parts(ptr, len as usize));
+            }
             b.Unlock()?;
             if refresh && !crate::nvenc::has_refresh_headers(VideoCodec::H264, &bytes) {
                 let mut unit = self.headers.clone();
@@ -448,7 +485,11 @@ mod tests {
             let mut codec = Transform::open(hardware, (1280, 720), s).unwrap();
             for refresh in [true, false, true] {
                 let (data, key) = codec
-                    .frame(&vec![128; 1280 * 720 * 3 / 2], refresh)
+                    .frame(refresh, Vec::new(), |ptr, len| {
+                        assert_eq!(len, 1280 * 720 * 3 / 2);
+                        unsafe { ptr.write_bytes(128, len) };
+                        Ok(())
+                    })
                     .unwrap();
                 assert!(!data.is_empty());
                 assert!(!refresh || key);

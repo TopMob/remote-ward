@@ -25,6 +25,7 @@ async fn real_host_handshake_video_refresh_and_shutdown() {
     let addr = c.local_addr().unwrap();
     let video_addr = v.local_addr().unwrap();
     let config = HostConfig {
+        auth_token: HostConfig::new_auth_token(),
         control_port: addr.port(),
         video_port: video_addr.port(),
         bind_ip: ip.into(),
@@ -39,7 +40,7 @@ async fn real_host_handshake_video_refresh_and_shutdown() {
     drop((c, v));
     let server = host.clone();
     let task = tokio::spawn(async move { server.run().await.map_err(|e| e.to_string()) });
-    let result = timeout(Duration::from_secs(20), async {
+    let result = timeout(Duration::from_secs(35), async {
         while !state.capture_primed.load(Ordering::Acquire) {
             if task.is_finished() {
                 return Err("host stopped before capture".to_owned());
@@ -54,103 +55,124 @@ async fn real_host_handshake_video_refresh_and_shutdown() {
         if measured.mbps <= 0. || state.session_id.load(Ordering::Acquire) != 0 {
             return Err("probe created a session".into());
         }
-        let raw = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
-        let ctrl = Control::connect(Arc::new(raw), addr, token)
-            .await
-            .map_err(|e| e.to_string())?;
-        let media = UdpSocket::bind((ip, 0)).unwrap();
-        let port = media.local_addr().unwrap().port();
-        media
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
-        let media = ctrl.media(media);
-        let handshake = Handshake {
-            socket: &ctrl,
-            host: addr,
-            running: &AtomicBool::new(true),
-            cancel: &Notify::new(),
-            rate: 2500,
-            size: StreamSize::P540,
-        };
-        let offer = ClientHello {
-            client_token: token,
-            video_port: port,
-            target_fps: 30,
-            ..Default::default()
-        };
-        let (reply, mut decoder) = handshake
-            .negotiate(offer, |reply| {
-                let mut decoder = client_app::MftVideoDecoder::new(
-                    reply.width,
-                    reply.height,
-                    reply.selected_codec,
-                )
-                .map_err(|e| e.to_string())?;
-                decoder.set_fps(reply.target_fps);
-                let (tx, rx) = oneshot::channel();
-                tx.send(true).unwrap();
-                Ok((decoder, rx))
-            })
-            .await?;
-        let sid = reply.session_id;
-        if state.session_id.load(Ordering::Acquire) != sid || reply.target_fps != 30 {
-            return Err("session mismatch".into());
-        }
-        ctrl.send_to(
-            &ControlMessage::SetHostAudioEnabled {
-                session_id: sid,
-                enabled: false,
+        let mut previous_session = None;
+        for attempt in 0..2 {
+            if attempt == 1 {
+                // Close both sockets without Disconnect, as on a network change.
+                // Reconnect on a fresh endpoint before the 15 s host watchdog.
+                sleep(Duration::from_millis(2500)).await;
             }
-            .to_packet()
-            .unwrap(),
-            addr,
-        )
-        .await
-        .unwrap();
-        let mut r = FrameReassembler::new(Duration::from_millis(100));
-        r.set_expected_session_id(Some(sid));
-        let mut buf = [0; 2048];
-        let mut ids = Vec::new();
-        let mut decoded = false;
-        for _ in 0..2 {
-            let req = ControlMessage::RequestKeyframe {
-                session_id: sid,
-                reason: core_protocol::KeyframeReason::UserRequest,
+            let raw = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+            let ctrl = Control::connect(Arc::new(raw), addr, token)
+                .await
+                .map_err(|e| e.to_string())?;
+            let media = UdpSocket::bind((ip, 0)).unwrap();
+            let port = media.local_addr().unwrap().port();
+            media
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let media = ctrl.media(media);
+            let handshake = Handshake {
+                socket: &ctrl,
+                host: addr,
+                running: &AtomicBool::new(true),
+                cancel: &Notify::new(),
+                rate: 2500,
+                size: StreamSize::P540,
             };
-            ctrl.send_to(&req.to_packet().unwrap(), addr).await.unwrap();
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(3) {
-                if let Ok((n, src)) = media.recv_from(&mut buf) {
-                    if src != video_addr {
-                        continue;
-                    }
-                    if let Ok(Some(frame)) = r.process_packet(&buf[..n]) {
-                        if frame.is_keyframe
-                            && frame
-                                .data
-                                .windows(4)
-                                .any(|p| p[..3] == [0, 0, 1] && p[3] & 31 == 5)
-                        {
-                            if let Some(image) =
-                                decoder.decode(&frame.data).map_err(|e| e.to_string())?
+            let offer = ClientHello {
+                client_token: token,
+                video_port: port,
+                target_fps: 30,
+                ..Default::default()
+            };
+            let (reply, mut decoder) = handshake
+                .negotiate(offer, |reply| {
+                    let mut decoder = client_app::MftVideoDecoder::new(
+                        reply.width,
+                        reply.height,
+                        reply.selected_codec,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    decoder.set_fps(reply.target_fps);
+                    let (tx, rx) = oneshot::channel();
+                    tx.send(true).unwrap();
+                    Ok((decoder, rx))
+                })
+                .await?;
+            let sid = reply.session_id;
+            if reply.video_port != video_addr.port() || previous_session == Some(sid) {
+                return Err("wrong media port or stale session after reconnect".into());
+            }
+            previous_session = Some(sid);
+            let negotiated = std::net::SocketAddr::new(addr.ip(), reply.video_port);
+            media
+                .send_to(
+                    core_protocol::DatagramHeader::new_hole_punch(sid).as_bytes(),
+                    negotiated,
+                )
+                .unwrap();
+            if state.session_id.load(Ordering::Acquire) != sid || reply.target_fps != 30 {
+                return Err("session mismatch".into());
+            }
+            ctrl.send_to(
+                &ControlMessage::SetHostAudioEnabled {
+                    session_id: sid,
+                    enabled: false,
+                }
+                .to_packet()
+                .unwrap(),
+                addr,
+            )
+            .await
+            .unwrap();
+            let mut r = FrameReassembler::new(Duration::from_millis(100));
+            r.set_expected_session_id(Some(sid));
+            let mut buf = [0; 2048];
+            let mut ids = Vec::new();
+            let mut decoded = false;
+            for _ in 0..2 {
+                let req = ControlMessage::RequestKeyframe {
+                    session_id: sid,
+                    reason: core_protocol::KeyframeReason::UserRequest,
+                };
+                ctrl.send_to(&req.to_packet().unwrap(), addr).await.unwrap();
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(3) {
+                    if let Ok((n, src)) = media.recv_from(&mut buf) {
+                        if src != video_addr {
+                            continue;
+                        }
+                        if let Ok(Some(frame)) = r.process_packet(&buf[..n]) {
+                            if frame.is_keyframe
+                                && frame
+                                    .data
+                                    .windows(4)
+                                    .any(|p| p[..3] == [0, 0, 1] && p[3] & 31 == 5)
                             {
-                                decoded |= (image.width, image.height)
-                                    == (reply.width, reply.height)
-                                    && !image.data.is_empty();
+                                if let Some(image) =
+                                    decoder.decode(&frame.data).map_err(|e| e.to_string())?
+                                {
+                                    decoded |= (image.width, image.height)
+                                        == (reply.width, reply.height)
+                                        && !image.data.is_empty();
+                                }
+                                ids.push(frame.frame_id);
+                                break;
                             }
-                            ids.push(frame.frame_id);
-                            break;
                         }
                     }
                 }
             }
-        }
-        handshake.release(sid, "loopback_complete").await;
-        if ids.len() != 2 || ids[0] == ids[1] {
-            return Err(format!("expected two IDRs, got {ids:?}"));
-        }
-        if !decoded {
-            return Err("no decoded H.264 image".into());
+            if attempt == 1 {
+                handshake.release(sid, "loopback_complete").await;
+            }
+            if ids.len() != 2 || ids[0] == ids[1] {
+                return Err(format!("expected two IDRs, got {ids:?}"));
+            }
+            if !decoded {
+                return Err("no decoded H.264 image".into());
+            }
         }
         Ok(())
     })

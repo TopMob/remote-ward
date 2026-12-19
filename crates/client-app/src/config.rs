@@ -113,12 +113,15 @@ pub struct AppConfig {
     #[serde(default)]
     pub mic_auto_enable: bool,
     #[serde(default)]
-    #[serde(alias = "auth_token")]
+    #[serde(alias = "auth_token", with = "host_server::credentials")]
     pub host_auth_token: u64,
     #[serde(default)]
+    #[serde(with = "host_server::credentials")]
     pub client_tokens: std::collections::BTreeMap<String, u64>,
     #[serde(default = "default_bind")]
     pub bind_address: String,
+    #[serde(default = "core_protocol::default_video_port")]
+    pub host_video_port: u16,
     #[serde(default)]
     pub stun: bool,
     #[serde(default = "default_true")]
@@ -151,6 +154,7 @@ impl Default for AppConfig {
             host_auth_token: 0,
             client_tokens: Default::default(),
             bind_address: default_bind(),
+            host_video_port: core_protocol::default_video_port(),
             stun: false,
             lan_discovery: true,
         }
@@ -237,48 +241,36 @@ impl AppConfig {
         };
     }
 
-    pub fn load() -> Self {
+    pub fn load() -> anyhow::Result<Self> {
         let path = Self::config_path();
-        let mut config = if !path.exists()
-            && std::path::Path::new("remote_ward_config.json").is_file()
-        {
-            let mut legacy = Self::load_from_path(std::path::Path::new("remote_ward_config.json"));
-            // A legacy token might belong to a remote peer. Generate a fresh host identity.
-            legacy.host_auth_token = 0;
-            legacy
-        } else {
-            Self::load_from_path(&path)
-        };
-
-        if let Ok(env_raw) = std::env::var("REMOTE_WARD_TOKEN") {
-            if let Some(env_token) = host_server::HostConfig::parse_auth_token_str(&env_raw) {
-                config.host_auth_token = env_token;
-                return config;
-            }
-            tracing::warn!("Игнорируется некорректное или нулевое значение REMOTE_WARD_TOKEN");
-        }
-
-        if config.host_auth_token == 0 {
-            config.host_auth_token = host_server::HostConfig::resolve_auth_token();
-            if config.host_auth_token != 0 {
-                config.save();
-            }
-        }
-
-        config
-    }
-
-    fn load_from_path(path: &std::path::Path) -> Self {
-        let mut config = if path.exists() {
-            fs::read_to_string(path)
-                .ok()
-                .and_then(|content| serde_json::from_str::<Self>(&content).ok())
-                .unwrap_or_default()
+        let legacy = std::path::Path::new("remote_ward_config.json");
+        let mut config = if path.try_exists()? {
+            let text = fs::read_to_string(&path)?;
+            host_server::credentials::migrate(&path, &text)?;
+            Self::load_from_path(&path)?
+        } else if legacy.try_exists()? {
+            let mut config = Self::load_from_path(legacy)?;
+            config.host_auth_token = 0;
+            config
         } else {
             Self::default()
         };
+        if config.host_auth_token == 0 {
+            config.host_auth_token = host_server::HostConfig::new_auth_token();
+            config.save_to_path(&path)?;
+        }
+        Ok(config)
+    }
+
+    // An override belongs to the running process, never to the saved settings.
+    pub(crate) fn active_host_token(&self) -> u64 {
+        host_server::HostConfig::env_auth_token().unwrap_or(self.host_auth_token)
+    }
+
+    fn load_from_path(path: &std::path::Path) -> anyhow::Result<Self> {
+        let mut config: Self = serde_json::from_str(&fs::read_to_string(path)?)?;
         config.sanitize();
-        config
+        Ok(config)
     }
 
     pub(crate) fn set_autostart_host(&mut self, enabled: bool) -> Result<(), &'static str> {
@@ -298,58 +290,14 @@ impl AppConfig {
     }
 
     pub fn save(&self) {
-        let path = Self::config_path();
-        if let Some(dir) = path.parent() {
-            if let Err(e) = fs::create_dir_all(dir) {
-                tracing::error!(%e,"config directory");
-                return;
-            }
+        if let Err(error) = self.save_to_path(&Self::config_path()) {
+            tracing::error!(%error, "Не удалось сохранить настройки");
         }
-        self.save_to_path(&path);
     }
 
-    fn save_to_path(&self, path: &std::path::Path) {
-        let Ok(json) = serde_json::to_string_pretty(self) else {
-            return;
-        };
-        let tmp_name = format!(
-            "{}.tmp",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("remote_ward_config.json")
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        if let Err(err) = fs::write(&tmp_path, json.as_bytes()) {
-            tracing::warn!(
-                "Не удалось записать временный файл конфига {:?}: {:?}",
-                tmp_path,
-                err
-            );
-            let _ = fs::remove_file(&tmp_path);
-            return;
-        }
-        if let Err(err) = fs::rename(&tmp_path, path) {
-            if path.exists() {
-                let _ = fs::remove_file(path);
-                if let Err(retry_err) = fs::rename(&tmp_path, path) {
-                    tracing::warn!(
-                        "Не удалось атомарно сохранить конфиг {:?}: {:?} (исходная ошибка: {:?})",
-                        path,
-                        retry_err,
-                        err
-                    );
-                    let _ = fs::remove_file(&tmp_path);
-                }
-            } else {
-                tracing::warn!(
-                    "Не удалось переименовать временный конфиг {:?} в {:?}: {:?}",
-                    tmp_path,
-                    path,
-                    err
-                );
-                let _ = fs::remove_file(&tmp_path);
-            }
-        }
+    fn save_to_path(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec_pretty(self)?;
+        host_server::credentials::write_config(path, &bytes)
     }
 
     pub fn record_ip(&mut self, ip: &str) {
@@ -448,6 +396,10 @@ mod tests {
         };
         cfg.client_tokens.insert("host:48001".into(), 123);
         let text = serde_json::to_string(&cfg).unwrap();
+        assert!(!text.contains("host:48001"));
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(saved["host_auth_token"]["dpapi_v1"].is_array());
+        assert!(saved["client_tokens"]["dpapi_v1"].is_array());
         let loaded: AppConfig = serde_json::from_str(&text).unwrap();
         assert_eq!(loaded.host_auth_token, 42);
         assert_eq!(loaded.client_tokens["host:48001"], 123);
@@ -489,7 +441,7 @@ mod tests {
         }"#;
         fs::write(&cfg_path, raw_json).unwrap();
 
-        let mut loaded = AppConfig::load_from_path(&cfg_path);
+        let mut loaded = AppConfig::load_from_path(&cfg_path).unwrap();
         assert!(AppConfig::default().auto_codec);
         assert!(!loaded.auto_codec);
         assert_eq!(loaded.preferred_codec, VideoCodec::H264);
@@ -500,11 +452,11 @@ mod tests {
         assert_eq!(loaded.target_fps, 144);
         assert_eq!(loaded.cas_sharpening, 1.0);
 
-        loaded.save_to_path(&cfg_path);
+        loaded.save_to_path(&cfg_path).unwrap();
         assert!(cfg_path.exists());
         assert!(!tmp_path.exists());
 
-        let reloaded = AppConfig::load_from_path(&cfg_path);
+        let reloaded = AppConfig::load_from_path(&cfg_path).unwrap();
         assert!(reloaded.auto_codec);
         assert_eq!(reloaded.stream_size, core_protocol::StreamSize::P540);
         assert_eq!(reloaded.bitrate_mbps, 100);

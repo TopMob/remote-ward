@@ -136,6 +136,7 @@ mod tests {
             height: 1080,
             target_fps: 120,
             nack_enabled: true,
+            video_port: 48000,
         });
 
         let pkt = server_hello.to_packet().expect("serialize");

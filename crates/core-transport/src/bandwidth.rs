@@ -43,6 +43,11 @@ pub struct Measurement {
     pub recommended_mbps: u32,
     pub loss_percent: f64,
 }
+impl Measurement {
+    fn sustainable(&self, target: u32) -> bool {
+        self.loss_percent <= 2. && self.mbps >= f64::from(target) * 0.9
+    }
+}
 fn evaluate(count: usize, received: usize, elapsed: Duration) -> Measurement {
     let mbps = (received * LEN * 8) as f64 / elapsed.as_secs_f64().max(MS as f64 / 1000.) / 1e6;
     Measurement {
@@ -111,9 +116,9 @@ pub async fn measure(endpoint: &str, token: u64) -> Result<Measurement, String> 
             break;
         };
         let m = evaluate(count, got, last - start);
-        if m.loss_percent > 2. || m.mbps < f64::from(RATES[step as usize]) * 0.9 {
+        if !m.sustainable(RATES[step as usize]) {
             if best.is_none() {
-                best = Some(m);
+                return Err(format!("Даже 1 Мбит/с нестабильно. Получено {:.2} Мбит/с, потери {:.1}%. Проверьте сеть и повторите тест.", m.mbps, m.loss_percent));
             }
             break;
         }
@@ -135,5 +140,9 @@ mod tests {
         assert_eq!(fast.recommended_mbps, 79);
         assert!(slow.mbps < 26. && slow.loss_percent >= 50.);
         assert!(packets(9).is_none());
+        let first = packets(0).unwrap();
+        assert!(!evaluate(first, first - 1, Duration::from_millis(MS)).sustainable(1));
+        assert!(!evaluate(first, first, Duration::from_millis(500)).sustainable(1));
+        assert!(evaluate(first, first, Duration::from_millis(MS)).sustainable(1));
     }
 }

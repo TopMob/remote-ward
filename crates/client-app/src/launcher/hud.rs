@@ -35,6 +35,7 @@ impl LauncherUI {
         fps: u32,
         decode_ms: f64,
         bitrate_mbps: f32,
+        network: NetworkSample,
     ) -> LauncherAction {
         let mut action = LauncherAction::None;
 
@@ -186,6 +187,7 @@ impl LauncherUI {
                             }
                         });
                         ui.separator();
+                        ui.label(RichText::new(network.summary()).size(12.).color(theme::TEXT_DIM));
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut self.relative_mouse, "Игровая мышь (Raw Input)")
                                 .on_hover_text("Для рабочего стола отключите режим. Изменение вступит в силу после закрытия HUD.");

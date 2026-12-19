@@ -1136,6 +1136,7 @@ dependencies = [
  "host-input",
  "opus",
  "parking_lot",
+ "serde",
  "serde_json",
  "socket2 0.5.10",
  "tokio",

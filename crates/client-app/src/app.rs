@@ -66,6 +66,7 @@ pub struct StreamFrame {
 
 #[derive(Default)]
 struct VideoMetrics {
+    network: parking_lot::Mutex<crate::launcher::NetworkSample>,
     kbps: AtomicU32,
     decode_us: AtomicU32,
     render_us: AtomicU32,
@@ -569,7 +570,7 @@ impl RemoteWardClientApp {
         match self.session.as_ref()?.recovery.status() {
             Status::Starting => Some("Ожидаем первый кадр…".into()),
             Status::Unreachable => Some("Хост не отвечает. Ожидаем восстановления связи…".into()),
-            Status::Refreshing => Some("Связь восстановлена. Ожидаем свежий кадр…".into()),
+            Status::Refreshing => Some("Хост отвечает. Восстанавливаем видео…".into()),
             Status::Live | Status::Expired => None,
         }
     }
@@ -594,7 +595,8 @@ impl RemoteWardClientApp {
                 "stream health changed"
             );
         }
-        let release = status == Status::Unreachable && previous != status;
+        let release =
+            matches!(status, Status::Unreachable | Status::Refreshing) && previous == Status::Live;
         if release {
             session.input_suspended.store(true, Ordering::Release);
         }
@@ -604,9 +606,7 @@ impl RemoteWardClientApp {
                 .store(session.recovery.epoch(), Ordering::Release);
             session.next_refresh_request = now;
         }
-        if matches!(status, Status::Starting | Status::Refreshing)
-            && now >= session.next_refresh_request
-        {
+        if session.recovery.wants_snapshot(now) && now >= session.next_refresh_request {
             session.request_refresh();
             session.next_refresh_request = now + health::PING_INTERVAL;
         }
@@ -638,6 +638,11 @@ impl RemoteWardClientApp {
         let rtt = self.session.as_ref().map_or(0.0, |s| {
             s.current_rtt_us.load(Ordering::Relaxed) as f32 / 1000.0
         });
+        let network = self
+            .session
+            .as_ref()
+            .map(|s| *s.metrics.network.lock())
+            .unwrap_or_default();
         let fps = self.last_fps;
         let decode_ms = self.last_decode_ms;
         let bitrate = self.session.as_ref().map_or(0.0, |s| {
@@ -652,7 +657,7 @@ impl RemoteWardClientApp {
                     self.launcher_ui.draw_stream_notice(ctx, notice)
                 } else {
                     self.launcher_ui
-                        .draw_in_stream_hud(ctx, rtt, fps, decode_ms, bitrate)
+                        .draw_in_stream_hud(ctx, rtt, fps, decode_ms, bitrate, network)
                 };
             });
             state.handle_platform_output(window, full_output.platform_output);
@@ -840,7 +845,8 @@ impl RemoteWardClientApp {
                 preferred_codec: self.app_config.preferred_codec,
                 monitor_index: self.app_config.selected_monitor,
                 clipboard: self.app_config.clipboard,
-                auth_token: self.app_config.host_auth_token,
+                auth_token: self.app_config.active_host_token(),
+                video_port: self.app_config.host_video_port,
                 bind_ip: match self.app_config.bind_address.parse() {
                     Ok(ip) => ip,
                     Err(_) => {
@@ -1034,7 +1040,13 @@ pub async fn launch_from_args() -> Result<(), Box<dyn std::error::Error + Send +
     };
     match launch {
         Launch::Manual(host) => {
-            let mut config = AppConfig::load();
+            let mut config = AppConfig::load().inspect_err(|_| {
+                use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+                // Manual launches of the release build have no console.
+                unsafe {
+                    let _ = MessageBoxW(None, windows::core::w!("Не удалось открыть настройки Remote-Ward. Проверьте доступ к файлу в %APPDATA%\\Remote-Ward и войдите в ту учётную запись Windows, в которой сохраняли токены. Существующие данные не будут сброшены."), windows::core::w!("Remote-Ward"), MB_OK | MB_ICONERROR);
+                }
+            })?;
             if let Some(host) = host {
                 let host = host.to_string_lossy();
                 let host = host.trim();
@@ -1057,7 +1069,7 @@ pub async fn launch_from_args() -> Result<(), Box<dyn std::error::Error + Send +
                     )),
                 );
             }
-            let config = AppConfig::load();
+            let config = AppConfig::load()?;
             if matches!(windows_startup::status(), Ok(Registration::Current)) {
                 run_client_inner(config, true, None)
             } else {
@@ -1245,6 +1257,10 @@ mod receive_tests {
             );
         }
         for invalid in [
+            core_protocol::ServerHello {
+                video_port: 0,
+                ..reply.clone()
+            },
             core_protocol::ServerHello {
                 protocol_version: 2,
                 ..reply.clone()

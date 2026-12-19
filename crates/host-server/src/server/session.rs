@@ -164,6 +164,11 @@ pub(super) fn parse_auth_token_from_json(content: &str) -> Option<u64> {
     let token = obj
         .get("host_auth_token")
         .or_else(|| obj.get("auth_token"))?;
+    if token.is_object() {
+        return crate::credentials::decode::<u64>(token.clone())
+            .ok()
+            .filter(|v| *v != 0);
+    }
     token
         .as_u64()
         .filter(|n| *n != 0)

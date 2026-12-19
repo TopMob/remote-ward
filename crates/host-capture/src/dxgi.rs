@@ -4,7 +4,7 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::Dxgi::{
@@ -91,6 +91,14 @@ impl DxgiCapturer {
                 "D3D11 immediate context creation returned null".into(),
             )
         })?;
+
+        if let Ok(multithread) = context.cast::<ID3D11Multithread>() {
+            // SAFETY: Enabling multithread protection right after device creation ensures
+            // all subsequent GPU capture and encoder worker access is serialized.
+            unsafe {
+                let _ = multithread.SetMultithreadProtected(true);
+            }
+        }
 
         Ok((device, context))
     }

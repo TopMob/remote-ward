@@ -193,6 +193,7 @@ fn push_pcm_to_queue(queue: &mut VecDeque<u8>, pcm_bytes: &[u8]) {
 }
 
 /// Копирует до `max_bytes` (выровненных по 4 байтам) из `queue` в переиспользуемый `scratch` без аллокаций.
+#[cfg(test)]
 fn drain_queue_into_scratch(queue: &mut VecDeque<u8>, scratch: &mut Vec<u8>, max_bytes: usize) {
     scratch.clear();
     let aligned_max = max_bytes & !3;
@@ -396,8 +397,11 @@ impl WasapiAudioPlayer {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 }
 
-                if let Err(e) = Self::run_playback_loop(&is_running_clone, &audio_queue_clone) {
-                    tracing::warn!("Цикл воспроизведения аудио WASAPI завершен: {:?}", e);
+                while is_running_clone.load(Ordering::Acquire) {
+                    if let Err(e) = Self::run_playback_loop(&is_running_clone, &audio_queue_clone) {
+                        tracing::warn!(%e,"Retrying WASAPI playback");
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
                 }
 
                 unsafe {
@@ -447,11 +451,7 @@ impl WasapiAudioPlayer {
             };
 
             let mut last_check = Instant::now();
-            let initial_scratch_cap = (active.buffer_frame_count as usize)
-                .saturating_mul(CANONICAL_BLOCK_ALIGN)
-                .max(32768);
-            let mut pcm_scratch: Vec<u8> = Vec::with_capacity(initial_scratch_cap);
-
+            let mut playback = host_server::audio::Playback::default();
             while is_running.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(5));
 
@@ -480,44 +480,28 @@ impl WasapiAudioPlayer {
                     let pad_res = active.audio_client.GetCurrentPadding();
                     match pad_res {
                         Ok(padding) => {
-                            let frames_needed = active.buffer_frame_count.saturating_sub(padding);
-                            if frames_needed > 0 {
-                                if let Ok(p_data) = active.render_client.GetBuffer(frames_needed) {
-                                    if !p_data.is_null() {
-                                        if let Some(total_bytes) = (frames_needed as usize)
-                                            .checked_mul(active.format.block_align)
-                                        {
-                                            if total_bytes > 0 {
-                                                let needed_input_bytes = (frames_needed as usize)
-                                                    .saturating_mul(CANONICAL_BLOCK_ALIGN);
-                                                if needed_input_bytes > pcm_scratch.capacity() {
-                                                    pcm_scratch.reserve(
-                                                        needed_input_bytes - pcm_scratch.len(),
-                                                    );
-                                                }
-                                                {
-                                                    let mut queue = audio_queue.lock();
-                                                    drain_queue_into_scratch(
-                                                        &mut queue,
-                                                        &mut pcm_scratch,
-                                                        needed_input_bytes,
-                                                    );
-                                                }
-                                                // SAFETY: GetBuffer гарантирует буфер размером ровно frames_needed * nBlockAlign байт до ReleaseBuffer.
-                                                let dst_bytes = std::slice::from_raw_parts_mut(
-                                                    p_data,
-                                                    total_bytes,
-                                                );
-                                                write_pcm_frames_from_slice(
-                                                    &pcm_scratch,
-                                                    dst_bytes,
-                                                    active.format,
-                                                );
-                                            }
-                                        }
+                            let n = playback.render(
+                                &mut audio_queue.lock(),
+                                active.buffer_frame_count.saturating_sub(padding),
+                                active.format.sample_rate,
+                                Instant::now(),
+                            );
+                            if n > 0 {
+                                match active.render_client.GetBuffer(n) {
+                                    Ok(ptr) if !ptr.is_null() => {
+                                        let dst = std::slice::from_raw_parts_mut(
+                                            ptr,
+                                            n as usize * active.format.block_align,
+                                        );
+                                        write_pcm_frames_from_slice(
+                                            playback.samples.make_contiguous(),
+                                            dst,
+                                            active.format,
+                                        );
+                                        need_reinit =
+                                            active.render_client.ReleaseBuffer(n, 0).is_err();
                                     }
-
-                                    let _ = active.render_client.ReleaseBuffer(frames_needed, 0);
+                                    _ => need_reinit = true,
                                 }
                             }
                         }
@@ -539,8 +523,9 @@ impl WasapiAudioPlayer {
                             new_ep.device_id
                         );
                         active = new_ep;
+                        playback = Default::default();
                     } else {
-                        std::thread::sleep(Duration::from_millis(100));
+                        return Err(std::io::Error::other("endpoint unavailable").into());
                     }
                 }
             }

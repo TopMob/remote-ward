@@ -7,8 +7,8 @@ pub const PROTOCOL_MAGIC: u16 = 0x5257;
 /// Текущая версия бинарного протокола Remote-Ward
 pub const PROTOCOL_VERSION: u8 = 1;
 
-/// Максимальный рекомендуемый размер полезной нагрузки датаграммы (MTU safe ~1400 байт)
-pub const DEFAULT_MAX_PAYLOAD_SIZE: usize = 1380;
+/// MTU-1280 safe default video payload size (leaves room for IPv4/IPv6 + UDP + DatagramHeader + AEAD overhead)
+pub const DEFAULT_MAX_PAYLOAD_SIZE: usize = 1160;
 
 /// Префикс типа сообщения на канале управления и ввода
 pub const MSG_TYPE_CONTROL: u8 = 0x01;
@@ -288,5 +288,16 @@ mod tests {
         buffer[0] = 0xFF;
         let result = DatagramHeader::parse(&buffer);
         assert!(matches!(result, Err(PacketError::InvalidMagic { .. })));
+    }
+
+    #[test]
+    fn default_payload_fits_mtu_1280_with_ipv6_and_header() {
+        const IPV6_UDP_OVERHEAD: usize = 48;
+        const {
+            assert!(
+                DEFAULT_MAX_PAYLOAD_SIZE + DatagramHeader::SIZE + IPV6_UDP_OVERHEAD + 16 <= 1280,
+                "DEFAULT_MAX_PAYLOAD_SIZE must fit inside 1280-byte WireGuard/IPv6 MTU"
+            );
+        }
     }
 }

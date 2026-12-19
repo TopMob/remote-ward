@@ -866,7 +866,10 @@ mod tests {
         capture.window_key(KeyCode::ArrowRight, false, false);
         assert!(!capture.take_monitor());
         for down in [true, false] {
-            assert_eq!(rx.try_recv().unwrap(), InputEvent::keyboard(0x4d, down, true));
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                InputEvent::keyboard(0x4d, down, true)
+            );
         }
         capture.window_key(KeyCode::ControlLeft, true, false);
         capture.window_key(KeyCode::ArrowRight, true, false);

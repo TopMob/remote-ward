@@ -38,7 +38,10 @@ pub struct CongestionController {
 }
 
 impl CongestionController {
-    pub fn new(config: CongestionConfig) -> Self {
+    pub fn new(mut config: CongestionConfig) -> Self {
+        if config.max_bitrate_kbps < config.min_bitrate_kbps {
+            config.max_bitrate_kbps = config.min_bitrate_kbps;
+        }
         let initial = config
             .initial_bitrate_kbps
             .clamp(config.min_bitrate_kbps, config.max_bitrate_kbps);
@@ -94,11 +97,37 @@ impl CongestionController {
 
     /// Обновление состояния контроллера при получении телеметрии от клиента
     pub fn update_feedback(&mut self, rtt_us: u32, packet_loss_rate: f32) -> u32 {
-        self.update_feedback_at(rtt_us, packet_loss_rate, Instant::now())
+        self.update_feedback_with_repairs_at(rtt_us, packet_loss_rate, 0, Instant::now())
+    }
+
+    /// Обновление состояния контроллера с учетом пакетов, восстановленных через NACK
+    pub fn update_feedback_with_repairs(
+        &mut self,
+        rtt_us: u32,
+        packet_loss_rate: f32,
+        nack_repaired_packets: u32,
+    ) -> u32 {
+        self.update_feedback_with_repairs_at(
+            rtt_us,
+            packet_loss_rate,
+            nack_repaired_packets,
+            Instant::now(),
+        )
     }
 
     /// Обновление состояния контроллера с явной монотонной отметкой времени
     pub fn update_feedback_at(&mut self, rtt_us: u32, packet_loss_rate: f32, now: Instant) -> u32 {
+        self.update_feedback_with_repairs_at(rtt_us, packet_loss_rate, 0, now)
+    }
+
+    /// Обновление состояния контроллера с учетом NACK-восстановлений и монотонной отметкой времени
+    pub fn update_feedback_with_repairs_at(
+        &mut self,
+        rtt_us: u32,
+        packet_loss_rate: f32,
+        nack_repaired_packets: u32,
+        now: Instant,
+    ) -> u32 {
         if !packet_loss_rate.is_finite() {
             tracing::warn!(
                 "[ABR] Игнорируем sample с нечисловым packet_loss_rate: {}",
@@ -106,29 +135,38 @@ impl CongestionController {
             );
             return self.current_bitrate_kbps;
         }
-        let packet_loss_rate = packet_loss_rate.clamp(0.0, 1.0);
+        let raw_loss_rate = packet_loss_rate.clamp(0.0, 1.0);
+        // Treat NACK-repaired packets as real network loss pressure even when
+        // selective retransmission prevented unrecovered frame loss.
+        let nack_loss_pressure = if nack_repaired_packets >= 8 {
+            (nack_repaired_packets as f32 / 200.0).min(0.25)
+        } else {
+            0.0
+        };
+        let packet_loss_rate = raw_loss_rate.max(nack_loss_pressure);
 
         if rtt_us > 0 {
-            let half_window = self.min_rtt_window / 2;
-            if now.saturating_duration_since(self.candidate_window_started_at) >= half_window {
-                self.candidate_min_rtt_us = rtt_us;
-                self.candidate_window_started_at = now;
-            } else if rtt_us < self.candidate_min_rtt_us {
-                self.candidate_min_rtt_us = rtt_us;
-            }
-
             if self.min_rtt_us == u32::MAX || rtt_us < self.min_rtt_us {
                 self.min_rtt_us = rtt_us;
                 self.min_rtt_set_at = now;
+                self.candidate_min_rtt_us = rtt_us;
+                self.candidate_window_started_at = now;
             } else if now.saturating_duration_since(self.min_rtt_set_at) >= self.min_rtt_window {
-                self.min_rtt_us = if self.candidate_min_rtt_us != u32::MAX {
-                    self.candidate_min_rtt_us
-                } else {
-                    rtt_us
-                };
+                // Promote the accumulated candidate BEFORE starting a new candidate window,
+                // so a transient spike exactly on the window boundary cannot wipe it.
+                let promoted = self.candidate_min_rtt_us.min(rtt_us);
+                self.min_rtt_us = promoted;
                 self.min_rtt_set_at = now;
                 self.candidate_min_rtt_us = rtt_us;
                 self.candidate_window_started_at = now;
+            } else {
+                let half_window = self.min_rtt_window / 2;
+                if now.saturating_duration_since(self.candidate_window_started_at) >= half_window {
+                    self.candidate_min_rtt_us = rtt_us;
+                    self.candidate_window_started_at = now;
+                } else if rtt_us < self.candidate_min_rtt_us {
+                    self.candidate_min_rtt_us = rtt_us;
+                }
             }
 
             // Экспоненциальное скользящее среднее (EWMA, alpha = 0.2)
@@ -149,20 +187,21 @@ impl CongestionController {
 
         let old_bitrate = self.current_bitrate_kbps;
 
-        // 1. Критическая перегрузка / потеря пакетов
+        // 1. Критическая перегрузка / потеря пакетов (включая NACK-давление)
         if packet_loss_rate > 0.02 {
             // Мультипликативное снижение битрейта пропорционально потерям
             let backoff_factor = (1.0 - (packet_loss_rate * 2.0).min(0.35)).max(0.65);
             let target = (self.current_bitrate_kbps as f32 * backoff_factor) as u32;
             self.current_bitrate_kbps = target.max(self.config.min_bitrate_kbps);
 
-            if packet_loss_rate >= 0.05 {
+            if raw_loss_rate >= 0.05 {
                 self.needs_keyframe = true;
             }
 
             tracing::debug!(
-                "[ABR] Потери {:.1}%, снижаем битрейт: {} -> {} кбит/с",
+                "[ABR] Потери {:.1}% (nack={}), снижаем битрейт: {} -> {} кбит/с",
                 packet_loss_rate * 100.0,
+                nack_repaired_packets,
                 old_bitrate,
                 self.current_bitrate_kbps
             );
@@ -183,8 +222,9 @@ impl CongestionController {
                 );
             }
         }
-        // 3. Сеть стабильна и свободна (!is_bufferbloat) — аддитивное повышение битрейта (AIMD)
+        // 3. Сеть стабильна и свободна (!is_bufferbloat и нет NACK-потерь) — AIMD рост
         else if packet_loss_rate < 0.005
+            && nack_repaired_packets < 2
             && self.current_bitrate_kbps < self.config.max_bitrate_kbps
         {
             let increment = (self.config.max_bitrate_kbps / 20).clamp(1, 1_000);
@@ -361,5 +401,42 @@ mod tests {
             cc.update_feedback(5_000, 0.0);
         }
         assert_eq!(cc.current_bitrate_kbps(), 2_000);
+    }
+
+    #[test]
+    fn candidate_min_rtt_is_promoted_before_window_rotation_on_boundary_spike() {
+        let mut cc = CongestionController::new(CongestionConfig {
+            min_bitrate_kbps: 5_000,
+            max_bitrate_kbps: 40_000,
+            initial_bitrate_kbps: 20_000,
+            bufferbloat_threshold_us: 10_000,
+        });
+        let t0 = Instant::now();
+        cc.update_feedback_at(5_000, 0.0, t0);
+        // Second half of the 15s window observes a stable 10 ms candidate RTT.
+        cc.update_feedback_at(10_000, 0.0, t0 + Duration::from_millis(7_500));
+        cc.update_feedback_at(12_000, 0.0, t0 + Duration::from_secs(12));
+        // Exactly at t = 15.0s, a transient 45 ms spike arrives; must promote 10 ms, NOT 45 ms!
+        cc.update_feedback_at(45_000, 0.0, t0 + DEFAULT_MIN_RTT_WINDOW);
+        assert_eq!(cc.min_rtt_us(), Some(10_000));
+    }
+
+    #[test]
+    fn nack_repaired_losses_apply_abr_pressure_even_at_zero_unrecovered_loss() {
+        let mut cc = CongestionController::new(CongestionConfig {
+            min_bitrate_kbps: 5_000,
+            max_bitrate_kbps: 40_000,
+            initial_bitrate_kbps: 20_000,
+            bufferbloat_threshold_us: 15_000,
+        });
+        let t0 = Instant::now();
+        // Light NACK activity suppresses AIMD growth even when unrecovered loss is 0.
+        let held = cc.update_feedback_with_repairs_at(5_000, 0.0, 3, t0);
+        assert_eq!(held, 20_000);
+        // Heavy NACK repair volume backs off bitrate without falsely triggering keyframe.
+        let reduced =
+            cc.update_feedback_with_repairs_at(5_000, 0.0, 20, t0 + Duration::from_secs(1));
+        assert!(reduced < 20_000);
+        assert!(!cc.take_keyframe_request());
     }
 }

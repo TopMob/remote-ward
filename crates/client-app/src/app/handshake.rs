@@ -375,7 +375,7 @@ mod tests {
         });
         let (result, ()) = tokio::join!(connect, server);
         let (h, worker) = result.unwrap();
-        let mut worker = worker.unwrap();
+        let worker = worker.unwrap();
         let bytes = include_bytes!("../fixtures/levels.h264");
         let mut start = 0;
         for (i, end) in bytes
@@ -392,24 +392,31 @@ mod tests {
                 is_keyframe: i % 4 == 0,
                 data: bytes[start..end].to_vec(),
             };
-            timeout(Duration::from_secs(2), worker.raw_frame_tx.send(super::super::DecoderInput { frame, recovery_epoch: 0 }))
-                .await
-                .unwrap()
-                .unwrap();
+            assert!(!worker.raw_frame_queue.push(super::super::DecoderInput {
+                frame,
+                recovery_epoch: 0
+            }));
             start = end;
         }
         let mut levels = Vec::new();
         for _ in 0..2 {
-            let frame = timeout(Duration::from_secs(2), worker.frame_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let frame = timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(frame) = worker.frame_queue.inner.lock().pop_front() {
+                        break frame;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
             assert_eq!((frame.width, frame.height), (320, 240));
             let StreamFrameData::Cpu { data } = frame.payload else {
                 panic!("expected CPU delivery")
             };
             levels.push(data[0]);
         }
+        worker.raw_frame_queue.close();
         assert!(levels[0].abs_diff(levels[1]) > 170);
     }
 

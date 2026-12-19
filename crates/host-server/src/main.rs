@@ -15,7 +15,10 @@ async fn main() -> anyhow::Result<()> {
 
     let config = HostConfig::default();
     if std::io::stderr().is_terminal() {
-        eprintln!("Токен доступа (не включайте в отчёты): {:016x}", config.auth_token);
+        eprintln!(
+            "Токен доступа (не включайте в отчёты): {:016x}",
+            config.auth_token
+        );
     }
     let host = RemoteWardHost::new(config);
 

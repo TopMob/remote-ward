@@ -9,6 +9,9 @@ rust-version.workspace = true
 description = "Host streaming server combining zero-copy screen capture, NVENC, WASAPI audio, and transport"
 
 [dependencies]
+bytemuck.workspace = true
+opus = "0.4"
+windows-core = "0.58"
 clipboard-win = "5.4"
 core-protocol = { path = "../core-protocol" }
 core-transport = { path = "../core-transport" }
@@ -27,6 +30,7 @@ getrandom = "0.2"
 [dependencies.windows]
 workspace = true
 features = [
+    "implement",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
     "Win32_Foundation",

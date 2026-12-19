@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use windows::core::Interface as WinInterface;
+use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext, ID3D11Multithread};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows_capture::{
     capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
@@ -42,6 +44,17 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        use capture_core::Interface as CaptureInterface;
+        let raw_ctx = ctx.device_context.as_raw();
+        // SAFETY: `ctx.device_context` is alive for the duration of `new`; we borrow it
+        // solely to enable D3D11 immediate-context multithread protection before capture starts.
+        if let Some(d3d_ctx) = unsafe { ID3D11DeviceContext::from_raw_borrowed(&raw_ctx) } {
+            if let Ok(multithread) = d3d_ctx.cast::<ID3D11Multithread>() {
+                unsafe {
+                    let _ = multithread.SetMultithreadProtected(true);
+                }
+            }
+        }
         Ok(Self {
             callback: ctx.flags.callback,
             closed: ctx.flags.closed,
@@ -246,9 +259,13 @@ impl WgcCaptureSession {
         })
     }
 
-    /// Проверяет, был ли вызван `on_closed` для этой WGC-сессии.
+    /// Проверяет, был ли вызван `on_closed` или завершился поток WGC-сессии.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+            || self
+                .capture_control
+                .as_ref()
+                .is_some_and(CaptureControl::is_finished)
     }
 
     /// Остановка сессии захвата

@@ -152,10 +152,18 @@ impl Processor {
             Backend::Compute(c) => c.convert_into(input, output),
         }
     }
+
+    pub fn flush(&self) {
+        match &self.0 {
+            Backend::Video(v) => v.flush(),
+            Backend::Compute(c) => c.flush(),
+        }
+    }
 }
 
 struct Video {
     device: ID3D11VideoDevice,
+    immediate: ID3D11DeviceContext,
     context: ID3D11VideoContext1,
     formats: ID3D11VideoProcessorEnumerator1,
     processor: ID3D11VideoProcessor,
@@ -237,6 +245,7 @@ impl Video {
             )?;
             let converter = Self {
                 device: video,
+                immediate,
                 context,
                 formats,
                 processor,
@@ -316,6 +325,13 @@ impl Video {
             ManuallyDrop::drop(&mut stream.pInputSurface);
             result?;
             Ok(())
+        }
+    }
+
+    pub fn flush(&self) {
+        // SAFETY: `self.immediate` is the protected D3D11 immediate context for this device.
+        unsafe {
+            self.immediate.Flush();
         }
     }
 }

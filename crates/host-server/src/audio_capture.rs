@@ -31,7 +31,8 @@ const MAX_AUDIO_CHUNK_I16: usize = MAX_AUDIO_CHUNK_BYTES / std::mem::size_of::<i
 const WAVE_FORMAT_PCM_TAG: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
 const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
-const AUDCLNT_BUFFERFLAGS_SILENT_FLAG: u32 = 1;
+const AUDCLNT_BUFFERFLAGS_SILENT_FLAG: u32 =
+    windows::Win32::Media::Audio::AUDCLNT_BUFFERFLAGS_SILENT.0 as u32;
 
 const KSDATAFORMAT_SUBTYPE_PCM_GUID: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_GUID: GUID =
@@ -39,7 +40,7 @@ const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_GUID: GUID =
 
 const INITIAL_REINIT_BACKOFF_MS: u64 = 100;
 const MAX_REINIT_BACKOFF_MS: u64 = 2000;
-const MAX_CONSECUTIVE_REINIT_FAILURES: u32 = 20;
+
 const HRESULT_ERROR_NOT_FOUND: HRESULT = HRESULT(0x8007_0490_u32 as i32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,12 +381,67 @@ impl CaptureSource {
     }
 }
 
+use windows::core::PCWSTR;
+use windows::Win32::Media::Audio::{
+    EDataFlow, ERole, IMMNotificationClient, IMMNotificationClient_Impl, DEVICE_STATE,
+};
+#[windows::core::implement(IMMNotificationClient)]
+struct DeviceChanged {
+    source: CaptureSource,
+    changed: Arc<AtomicBool>,
+}
+impl IMMNotificationClient_Impl for DeviceChanged_Impl {
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        _: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        if match self.source {
+            CaptureSource::SystemLoopback => flow == eRender && role == eConsole,
+            CaptureSource::Microphone => {
+                flow == eCapture && (role == eCommunications || role == eConsole)
+            }
+        } {
+            self.changed.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnPropertyValueChanged(
+        &self,
+        _: &PCWSTR,
+        _: &windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+struct Registration(IMMDeviceEnumerator, IMMNotificationClient);
+impl Drop for Registration {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.UnregisterEndpointNotificationCallback(&self.1);
+        }
+    }
+}
 pub struct WasapiAudioCapture {
+    ready: Arc<AtomicBool>,
     is_running: Arc<AtomicBool>,
     thread_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl WasapiAudioCapture {
+    pub fn ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
     /// Запуск фонового потока захвата системного звука Windows
     pub fn start<F>(callback: F) -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
     where
@@ -432,6 +488,8 @@ impl WasapiAudioCapture {
     {
         let is_running = Arc::new(AtomicBool::new(true));
         let is_running_clone = Arc::clone(&is_running);
+        let ready = Arc::new(AtomicBool::new(false));
+        let thread_ready = ready.clone();
 
         let thread_handle = std::thread::Builder::new()
             .name(source.thread_name().into())
@@ -441,14 +499,20 @@ impl WasapiAudioCapture {
                 if let Err(e) = Self::run_capture_loop(
                     source,
                     &is_running_clone,
+                    &thread_ready,
                     &mut is_active,
                     &mut callback,
                 ) {
-                    tracing::warn!("Цикл захвата {} завершен с ошибкой: {:?}", source.label(), e);
+                    tracing::warn!(
+                        "Цикл захвата {} завершен с ошибкой: {:?}",
+                        source.label(),
+                        e
+                    );
                 }
             })?;
 
         Ok(Self {
+            ready,
             is_running,
             thread_handle: Some(thread_handle),
         })
@@ -457,6 +521,7 @@ impl WasapiAudioCapture {
     fn run_capture_loop<A, F>(
         source: CaptureSource,
         is_running: &AtomicBool,
+        ready: &AtomicBool,
         is_active: &mut A,
         callback: &mut F,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
@@ -468,36 +533,25 @@ impl WasapiAudioCapture {
         let mut resampled_i16_buf: Vec<i16> = Vec::with_capacity(8192);
         let start_instant = Instant::now();
         let mut backoff_ms = INITIAL_REINIT_BACKOFF_MS;
-        let mut consecutive_failures: u32 = 0;
 
         while is_running.load(Ordering::Relaxed) {
-            match Self::capture_wasapi_session(
+            let outcome = Self::capture_wasapi_session(
                 source,
                 is_running,
+                ready,
                 start_instant,
                 &mut stereo_i16_buf,
                 &mut resampled_i16_buf,
                 is_active,
                 callback,
-            ) {
+            );
+            ready.store(false, Ordering::Release);
+            match outcome {
                 SessionOutcome::Stopped => break,
                 SessionOutcome::Reinitialize { reason, had_audio } => {
                     if had_audio {
                         backoff_ms = INITIAL_REINIT_BACKOFF_MS;
-                        consecutive_failures = 0;
-                    } else {
-                        consecutive_failures += 1;
-                        if consecutive_failures >= MAX_CONSECUTIVE_REINIT_FAILURES {
-                            return Err(format!(
-                                "{}: превышен лимит повторных инициализаций ({}): {}",
-                                source.label(),
-                                MAX_CONSECUTIVE_REINIT_FAILURES,
-                                reason
-                            )
-                            .into());
-                        }
                     }
-
                     tracing::warn!(
                         "{} переинициализация через {} мс ({})",
                         source.label(),
@@ -520,9 +574,11 @@ impl WasapiAudioCapture {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn capture_wasapi_session<A, F>(
         source: CaptureSource,
         is_running: &AtomicBool,
+        ready: &AtomicBool,
         start_instant: Instant,
         stereo_i16_buf: &mut Vec<i16>,
         resampled_i16_buf: &mut Vec<i16>,
@@ -544,6 +600,19 @@ impl WasapiAudioCapture {
                     Err(e) => return SessionOutcome::Fatal(Box::new(e)),
                 };
 
+            let changed = Arc::new(AtomicBool::new(false));
+            let sink: IMMNotificationClient = DeviceChanged {
+                source,
+                changed: changed.clone(),
+            }
+            .into();
+            let _registration = match enumerator.RegisterEndpointNotificationCallback(&sink) {
+                Ok(()) => Some(Registration(enumerator.clone(), sink)),
+                Err(e) => {
+                    tracing::warn!(%e,"audio endpoint notification registration failed");
+                    None
+                }
+            };
             let device_res = match source {
                 CaptureSource::SystemLoopback => {
                     enumerator.GetDefaultAudioEndpoint(eRender, eConsole)
@@ -696,11 +765,19 @@ impl WasapiAudioCapture {
                 event_enabled
             );
 
+            ready.store(true, Ordering::Release);
             let mut resampler = LinearStereoResampler::new(fmt.sample_rate);
             let mut had_audio = false;
             let ch_count = fmt.channels;
 
             while is_running.load(Ordering::Relaxed) {
+                if changed.load(Ordering::Acquire) {
+                    let _ = audio_client.Stop();
+                    return SessionOutcome::Reinitialize {
+                        reason: "default device changed".into(),
+                        had_audio: true,
+                    };
+                }
                 if event_enabled {
                     if let Some(ref ev) = event_guard {
                         // Ждём события готовности аудиобуфера WASAPI (таймаут 50 мс для проверки остановки).
@@ -755,11 +832,7 @@ impl WasapiAudioCapture {
                             let frames = frames_available as usize;
                             stereo_i16_buf.clear();
 
-                            if (flags & AUDCLNT_BUFFERFLAGS_SILENT_FLAG) != 0 || data_ptr.is_null()
-                            {
-                                // AUDCLNT_BUFFERFLAGS_SILENT — тишина (стерео)
-                                stereo_i16_buf.resize(frames * 2, 0);
-                            } else {
+                            if flags & AUDCLNT_BUFFERFLAGS_SILENT_FLAG == 0 && !data_ptr.is_null() {
                                 match fmt.sample_format {
                                     SampleFormat::Float32 => {
                                         let float_slice = std::slice::from_raw_parts(

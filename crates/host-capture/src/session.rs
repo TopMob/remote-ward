@@ -16,6 +16,20 @@ pub enum CaptureBackend {
     Dxgi,
 }
 
+/// Callback carrying the exact capture backend for each delivered frame so callers
+/// never race a separate mutable flag against initial capture callbacks.
+pub type OnBackendFrameCallback = Arc<
+    dyn Fn(
+            *mut std::ffi::c_void,
+            *mut std::ffi::c_void,
+            u32,
+            u32,
+            CaptureBackend,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+        + Send
+        + Sync,
+>;
+
 /// Унифицированная сессия захвата экрана с автоматическим отказоустойчивым переключением (Failover)
 /// WGC (основной) -> DXGI Desktop Duplication (резервный)
 pub struct ScreenCaptureSession {
@@ -130,14 +144,28 @@ impl ScreenCaptureSession {
         dxgi_fps: Option<Arc<AtomicU32>>,
         cb_arc: OnFrameCallback,
     ) -> Result<Self, CaptureError> {
+        let wrapped: OnBackendFrameCallback =
+            Arc::new(move |tex, dev, w, h, _backend| cb_arc(tex, dev, w, h));
+        Self::start_with_backend_rate(monitor_index, with_cursor, force_dxgi, dxgi_fps, wrapped)
+    }
+
+    pub fn start_with_backend_rate(
+        monitor_index: usize,
+        with_cursor: bool,
+        force_dxgi: bool,
+        dxgi_fps: Option<Arc<AtomicU32>>,
+        cb_arc: OnBackendFrameCallback,
+    ) -> Result<Self, CaptureError> {
         if force_dxgi {
-            return Self::start_dxgi_monitor_internal(monitor_index, cb_arc, dxgi_fps);
+            let cb_dxgi: OnFrameCallback =
+                Arc::new(move |tex, dev, w, h| cb_arc(tex, dev, w, h, CaptureBackend::Dxgi));
+            return Self::start_dxgi_monitor_internal(monitor_index, cb_dxgi, dxgi_fps);
         }
 
         // 1. Попытка запуска через основной механизм: Windows Graphics Capture (WGC)
         let cb_wgc = Arc::clone(&cb_arc);
         match WgcCaptureSession::start_monitor(monitor_index, with_cursor, move |tex, dev, w, h| {
-            cb_wgc(tex, dev, w, h)
+            cb_wgc(tex, dev, w, h, CaptureBackend::Wgc)
         }) {
             Ok(wgc) => {
                 let width = wgc.width;
@@ -166,7 +194,9 @@ impl ScreenCaptureSession {
         }
 
         // 2. Резервный запуск через DXGI Desktop Duplication (Failover)
-        Self::start_dxgi_monitor_internal(monitor_index, cb_arc, dxgi_fps)
+        let cb_dxgi: OnFrameCallback =
+            Arc::new(move |tex, dev, w, h| cb_arc(tex, dev, w, h, CaptureBackend::Dxgi));
+        Self::start_dxgi_monitor_internal(monitor_index, cb_dxgi, dxgi_fps)
     }
 
     /// Прямой запуск через DXGI Desktop Duplication (для принудительного использования или тестирования резерва)

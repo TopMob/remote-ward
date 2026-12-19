@@ -5,7 +5,7 @@ pub mod wgc;
 
 pub use dxgi::{AcquiredFrame, AdapterInfo, DxgiCapturer};
 pub use error::CaptureError;
-pub use session::{CaptureBackend, ScreenCaptureSession};
+pub use session::{CaptureBackend, OnBackendFrameCallback, ScreenCaptureSession};
 pub use wgc::{OnFrameCallback, WgcCaptureSession};
 
 #[cfg(test)]

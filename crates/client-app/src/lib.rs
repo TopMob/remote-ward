@@ -5,13 +5,13 @@ pub mod decoder;
 pub mod discovery;
 pub mod egui_painter;
 pub mod input_mapper;
-pub mod launcher;
 mod launch_options;
-mod tray;
-mod windows_startup;
+pub mod launcher;
 pub mod log_buffer;
 pub mod renderer;
 pub mod theme;
+mod tray;
+mod windows_startup;
 
 pub use app::{launch_from_args, run_client, RemoteWardClientApp};
 pub use audio_player::WasapiAudioPlayer;

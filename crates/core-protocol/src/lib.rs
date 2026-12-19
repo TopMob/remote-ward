@@ -15,6 +15,12 @@ pub const MAX_FPS: u32 = 144;
 pub const MIN_VIDEO_KBPS: u32 = 1_000;
 pub const MAX_VIDEO_KBPS: u32 = 100_000;
 
+/// Canonical heartbeat and session liveness timeouts shared by host and client.
+pub const HEARTBEAT_INTERVAL_MS: u64 = 1_000;
+pub const SESSION_SUSPECT_MS: u64 = 3_000;
+pub const CLIENT_SESSION_EXPIRE_MS: u64 = 12_000;
+pub const HOST_SESSION_EXPIRE_MS: u64 = 15_000;
+
 pub fn video_kbps(mbps: u32) -> u32 {
     mbps.saturating_mul(1000)
         .clamp(MIN_VIDEO_KBPS, MAX_VIDEO_KBPS)
@@ -24,8 +30,8 @@ pub fn video_kbps(mbps: u32) -> u32 {
 pub fn valid_stream_size(width: u32, height: u32) -> bool {
     (2..=8192).contains(&width)
         && (2..=8192).contains(&height)
-        && width % 2 == 0
-        && height % 2 == 0
+        && width.is_multiple_of(2)
+        && height.is_multiple_of(2)
         && width * height <= 8192 * 4320
 }
 

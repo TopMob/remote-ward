@@ -5,7 +5,10 @@ use std::ffi::c_void;
 use std::ptr;
 use std::time::Instant;
 use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11Multithread, ID3D11Texture2D, D3D11_TEXTURE2D_DESC,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12};
 
 /// GUID для пресета P1 (ultra-low latency / fastest) кодировщика NVIDIA NVENC
 pub const NV_ENC_PRESET_P1_GUID: GUID = GUID {
@@ -230,10 +233,60 @@ impl crate::Encoder<ID3D11Texture2D> for NvencEncoder {
         reusable: bool,
         bytes: &mut Vec<u8>,
     ) -> Result<(bool, u64), EncodeError> {
-        // SAFETY: The texture is borrowed until synchronous completion. Only
-        // reusable surfaces may retain a registration beyond this call.
+        validate_d3d11_texture(
+            self.device_ptr,
+            self.width,
+            self.height,
+            self.input_format,
+            frame,
+        )?;
+        // SAFETY: The texture was validated against this encoder's device, dimensions,
+        // and format, and stays borrowed until synchronous completion.
         unsafe { self.encode_frame_raw_into_ex(frame.as_raw(), refresh, reusable, bytes) }
     }
+}
+
+fn validate_d3d11_texture(
+    expected_device_ptr: *mut c_void,
+    expected_width: u32,
+    expected_height: u32,
+    expected_format: NV_ENC_BUFFER_FORMAT,
+    texture: &ID3D11Texture2D,
+) -> Result<(), EncodeError> {
+    if expected_device_ptr.is_null() {
+        return Err(EncodeError::DeviceLost);
+    }
+    // SAFETY: `texture` is a live COM `ID3D11Texture2D` reference.
+    let tex_device = unsafe { texture.GetDevice()? };
+    if tex_device.as_raw() != expected_device_ptr {
+        return Err(EncodeError::DeviceLost);
+    }
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: `texture` is a valid COM object and `desc` is writable stack memory.
+    unsafe {
+        texture.GetDesc(&mut desc);
+    }
+    let expected_dxgi = match expected_format {
+        NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB => DXGI_FORMAT_B8G8R8A8_UNORM,
+        NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12 => DXGI_FORMAT_NV12,
+        _ => {
+            return Err(EncodeError::Unsupported(
+                "unsupported NVENC D3D11 input format",
+            ))
+        }
+    };
+    if desc.Width != expected_width
+        || desc.Height != expected_height
+        || desc.Format != expected_dxgi
+        || desc.SampleDesc.Count != 1
+        || desc.MipLevels != 1
+        || desc.ArraySize != 1
+    {
+        return Err(EncodeError::Unsupported(
+            "D3D11 texture description does not match encoder configuration",
+        ));
+    }
+    Ok(())
 }
 
 fn check_driver_version(version: u32) -> Result<(), EncodeError> {
@@ -395,6 +448,18 @@ impl NvencEncoder {
         // `from_raw_borrowed` не переносит владение, а `.clone()` вызывает IUnknown::AddRef.
         let device_ref: Option<ID3D11Device> =
             unsafe { ID3D11Device::from_raw_borrowed(&device_ptr).cloned() };
+
+        // Defense-in-depth: ensure the device's immediate context is multithread-protected
+        // before opening an NVENC session that may execute on a dedicated worker thread.
+        if let Some(ref dev) = device_ref {
+            if let Ok(ctx) = unsafe { dev.GetImmediateContext() } {
+                if let Ok(mt) = ctx.cast::<ID3D11Multithread>() {
+                    unsafe {
+                        let _ = mt.SetMultithreadProtected(true);
+                    }
+                }
+            }
+        }
 
         // 1. Загрузка DLL
         let lib = unsafe {
@@ -881,8 +946,14 @@ impl NvencEncoder {
         texture: &ID3D11Texture2D,
         force_keyframe: bool,
     ) -> Result<EncodedFrame, EncodeError> {
-        // SAFETY: `texture` — валидная ссылка на `ID3D11Texture2D`,
-        // поэтому `texture.as_raw()` валиден и не равен null на время вызова.
+        validate_d3d11_texture(
+            self.device_ptr,
+            self.width,
+            self.height,
+            self.input_format,
+            texture,
+        )?;
+        // SAFETY: `texture` passed device, format, and geometry checks against this encoder.
         unsafe { self.encode_frame_raw(texture.as_raw(), force_keyframe) }
     }
 
@@ -1309,5 +1380,109 @@ mod tests {
         assert_eq!(rc.vbvInitialDelay, 500_000);
         assert_eq!(rc.enableMaxQP(), 0);
         assert_eq!(rc.zeroReorderDelay(), 1);
+    }
+
+    #[test]
+    fn validate_d3d11_texture_checks_device_dimensions_and_format() {
+        use windows::Win32::Graphics::{
+            Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0},
+            Direct3D11::{D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION},
+            Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC},
+        };
+
+        let make_warp = || -> ID3D11Device {
+            let mut dev = None;
+            unsafe {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&[D3D_FEATURE_LEVEL_11_0]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    None,
+                    None,
+                )
+                .unwrap();
+            }
+            dev.unwrap()
+        };
+        let make_tex = |dev: &ID3D11Device, w: u32, h: u32, fmt: DXGI_FORMAT, mips: u32| {
+            let mut tex = None;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: mips,
+                ArraySize: 1,
+                Format: fmt,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                ..Default::default()
+            };
+            unsafe {
+                dev.CreateTexture2D(&desc, None, Some(&mut tex)).unwrap();
+            }
+            tex.unwrap()
+        };
+
+        let dev_a = make_warp();
+        let dev_b = make_warp();
+        let ok_bgra = make_tex(&dev_a, 320, 240, DXGI_FORMAT_B8G8R8A8_UNORM, 1);
+        let wrong_dev = make_tex(&dev_b, 320, 240, DXGI_FORMAT_B8G8R8A8_UNORM, 1);
+        let wrong_size = make_tex(&dev_a, 640, 480, DXGI_FORMAT_B8G8R8A8_UNORM, 1);
+        let wrong_fmt = make_tex(&dev_a, 320, 240, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
+        let wrong_mips = make_tex(&dev_a, 320, 240, DXGI_FORMAT_B8G8R8A8_UNORM, 2);
+
+        assert!(validate_d3d11_texture(
+            dev_a.as_raw(),
+            320,
+            240,
+            NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB,
+            &ok_bgra,
+        )
+        .is_ok());
+        assert!(matches!(
+            validate_d3d11_texture(
+                dev_a.as_raw(),
+                320,
+                240,
+                NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB,
+                &wrong_dev,
+            ),
+            Err(EncodeError::DeviceLost)
+        ));
+        assert!(matches!(
+            validate_d3d11_texture(
+                dev_a.as_raw(),
+                320,
+                240,
+                NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB,
+                &wrong_size,
+            ),
+            Err(EncodeError::Unsupported(_))
+        ));
+        assert!(matches!(
+            validate_d3d11_texture(
+                dev_a.as_raw(),
+                320,
+                240,
+                NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB,
+                &wrong_fmt,
+            ),
+            Err(EncodeError::Unsupported(_))
+        ));
+        assert!(matches!(
+            validate_d3d11_texture(
+                dev_a.as_raw(),
+                320,
+                240,
+                NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB,
+                &wrong_mips,
+            ),
+            Err(EncodeError::Unsupported(_))
+        ));
     }
 }

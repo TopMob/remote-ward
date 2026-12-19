@@ -37,10 +37,12 @@ pub struct FrameReassembler {
     // frames have no fragment count in v1 and cannot contribute to this ratio.
     expected_fragments: u64,
     missing_fragments: u64,
+    retransmitted_fragments: u64,
     /// Очередь неполных кадров, строго отсортированная по frame_id
     pending_frames: BTreeMap<u32, PartialFrame>,
     max_frame_age: Duration,
     latest_completed_frame_id: u32,
+    last_completed_at: Option<Instant>,
     has_completed_any: bool,
     last_cleanup: Instant,
     max_pending_frames: usize,
@@ -56,11 +58,13 @@ pub struct FrameReassembler {
 impl FrameReassembler {
     /// Максимальное количество пакетов на кадр, согласованное с `core_protocol::MAX_PACKETS_PER_FRAME`
     pub const MAX_PACKETS_PER_FRAME: u16 = core_protocol::MAX_PACKETS_PER_FRAME as u16;
-    /// Максимально допустимый скачок `frame_id` вперед относительно последнего завершенного кадра
+    /// Максимально допустимый скачок `frame_id` вперед относительно последнего завершенного кадра для P-кадров
     pub const MAX_FRAME_ID_JUMP: u32 = 1024;
+    /// Hard upper bound on a single UDP fragment payload to prevent jumbo-datagram memory amplification.
+    pub const MAX_FRAGMENT_PAYLOAD_SIZE: usize = 2048;
     const MAX_CHUNK_POOL_SIZE: usize = 256;
     /// Верхний порог емкости чанка для возврата в пул (более крупные буферы освобождаются)
-    const MAX_RECYCLED_CHUNK_CAPACITY: usize = 2048;
+    const MAX_RECYCLED_CHUNK_CAPACITY: usize = Self::MAX_FRAGMENT_PAYLOAD_SIZE;
     const MAX_SLOT_VEC_POOL_SIZE: usize = 16;
     const MAX_RECYCLED_SLOT_CAPACITY: usize = core_protocol::MAX_PACKETS_PER_FRAME;
     const MAX_FRAME_DATA_POOL_SIZE: usize = 4;
@@ -72,8 +76,10 @@ impl FrameReassembler {
             pending_frames: BTreeMap::new(),
             expected_fragments: 0,
             missing_fragments: 0,
+            retransmitted_fragments: 0,
             max_frame_age,
             latest_completed_frame_id: 0,
+            last_completed_at: None,
             has_completed_any: false,
             last_cleanup: Instant::now(),
             max_pending_frames,
@@ -166,6 +172,7 @@ impl FrameReassembler {
     pub fn set_expected_session_id(&mut self, session_id: Option<u64>) {
         self.expected_fragments = 0;
         self.missing_fragments = 0;
+        self.retransmitted_fragments = 0;
         self.expected_session_id = session_id;
         let old_frames = std::mem::take(&mut self.pending_frames);
         for (_, frame) in old_frames {
@@ -173,6 +180,7 @@ impl FrameReassembler {
         }
         self.evict_ids.clear();
         self.has_completed_any = false;
+        self.last_completed_at = None;
     }
 
     /// Обработка входящего сырого пакета датаграммы
@@ -212,6 +220,18 @@ impl FrameReassembler {
         )
     }
 
+    /// Number of non-duplicate fragments received via NACK retransmission since the last call.
+    pub fn take_retransmitted_count(&mut self) -> u64 {
+        std::mem::take(&mut self.retransmitted_fragments)
+    }
+
+    /// Combined receiver loss metrics: `(unrecovered_missing, nack_repaired, expected_fragments)`.
+    pub fn take_loss_counts(&mut self) -> (u64, u64, u64) {
+        let (missing, expected) = self.take_fragment_counts();
+        let repaired = self.take_retransmitted_count();
+        (missing, repaired, expected)
+    }
+
     fn evict_for_capacity(&mut self) {
         self.cleanup_stale_frames();
         if self.pending_frames.len() >= self.max_pending_frames {
@@ -238,26 +258,28 @@ impl FrameReassembler {
         }
     }
 
-    fn finalize_completed_frame(&mut self, frame_id: u32, is_keyframe: bool) {
+    fn finalize_completed_frame(&mut self, frame_id: u32, is_keyframe: bool, now: Instant) {
         if !self.has_completed_any || is_newer_frame(frame_id, self.latest_completed_frame_id) {
             self.latest_completed_frame_id = frame_id;
             self.has_completed_any = true;
+            self.last_completed_at = Some(now);
         }
 
-        // После завершения кадра очищаем устаревшие записи без оставления зомби:
-        // - Ключевой кадр сбрасывает ВСЕ более старые неполные кадры (и P, и IDR).
-        // - P-кадр сбрасывает более старые неполные P-кадры (прекращая бесполезные NACK),
-        //   но сохраняет более старые неполные ключевые кадры, чтобы NACK-ретрансмит
-        //   мог завершить IDR и восстановить цепочку декодирования.
-        self.evict_ids.clear();
-        for (&id, frame) in &self.pending_frames {
-            if !is_newer_frame(id, frame_id) && (is_keyframe || !frame.is_keyframe) {
-                self.evict_ids.push(id);
+        // Only a completed keyframe can invalidate older incomplete frames cleanly.
+        // Completing a newer P-frame must NOT evict an older incomplete P-frame,
+        // because the newer P-frame depends on the older reference chain and a
+        // pending NACK/delayed packet may still complete it before `max_frame_age`.
+        if is_keyframe {
+            self.evict_ids.clear();
+            for &id in self.pending_frames.keys() {
+                if !is_newer_frame(id, frame_id) {
+                    self.evict_ids.push(id);
+                }
             }
-        }
-        while let Some(id) = self.evict_ids.pop() {
-            if let Some(evicted) = self.pending_frames.remove(&id) {
-                self.retire_incomplete(evicted);
+            while let Some(id) = self.evict_ids.pop() {
+                if let Some(evicted) = self.pending_frames.remove(&id) {
+                    self.retire_incomplete(evicted);
+                }
             }
         }
     }
@@ -294,11 +316,13 @@ impl FrameReassembler {
         let total_packets = header.get_total_packets();
         let timestamp_us = header.get_timestamp_us();
         let is_keyframe = header.is_keyframe();
+        let is_retransmit = header.is_retransmit();
 
         // Защита от поврежденных или вредоносных пакетов
         if total_packets == 0
             || total_packets > Self::MAX_PACKETS_PER_FRAME
             || packet_idx >= total_packets as usize
+            || payload.len() > Self::MAX_FRAGMENT_PAYLOAD_SIZE
         {
             return Ok(false);
         }
@@ -338,6 +362,9 @@ impl FrameReassembler {
                 partial.chunks[packet_idx] = Some(chunk_buf);
                 partial.received_packets += 1;
                 partial.last_activity_at = now;
+                if is_retransmit {
+                    self.retransmitted_fragments += 1;
+                }
 
                 if partial.received_packets == partial.total_packets {
                     Some(occupied.remove())
@@ -346,17 +373,32 @@ impl FrameReassembler {
                 }
             }
             Entry::Vacant(vacant) => {
-                // Отбрасываем пакеты уже завершенных или устаревших кадров, а также аномальные
-                // скачки `frame_id` за пределы окна переупорядочивания `MAX_FRAME_ID_JUMP`.
+                // Reject stale older frames and excessive P-frame jumps while ensuring:
+                // 1) IDR keyframes always bypass MAX_FRAME_ID_JUMP so large gaps recover immediately;
+                // 2) Prolonged silence (>= 4 * max_frame_age) resets the jump baseline so the
+                //    limit can never permanently deadlock the reassembler.
                 if self.has_completed_any {
-                    if !is_newer_frame(frame_id, self.latest_completed_frame_id) {
-                        return Ok(false);
+                    let silence_expired = self.last_completed_at.is_some_and(|last| {
+                        now.saturating_duration_since(last) >= self.max_frame_age.saturating_mul(4)
+                    });
+                    if silence_expired {
+                        self.has_completed_any = false;
+                        self.last_completed_at = None;
+                    } else {
+                        if !is_newer_frame(frame_id, self.latest_completed_frame_id) {
+                            return Ok(false);
+                        }
+                        if !is_keyframe
+                            && frame_id.wrapping_sub(self.latest_completed_frame_id)
+                                > Self::MAX_FRAME_ID_JUMP
+                        {
+                            return Ok(false);
+                        }
                     }
-                    if frame_id.wrapping_sub(self.latest_completed_frame_id)
-                        > Self::MAX_FRAME_ID_JUMP
-                    {
-                        return Ok(false);
-                    }
+                }
+
+                if is_retransmit {
+                    self.retransmitted_fragments += 1;
                 }
 
                 // Быстрый путь для однопакетного кадра без вставки в BTreeMap и пулы
@@ -377,7 +419,7 @@ impl FrameReassembler {
                     out_frame.data.extend_from_slice(payload);
 
                     self.expected_fragments += u64::from(total_packets);
-                    self.finalize_completed_frame(frame_id, is_keyframe);
+                    self.finalize_completed_frame(frame_id, is_keyframe, now);
                     return Ok(true);
                 }
 
@@ -470,7 +512,7 @@ impl FrameReassembler {
             );
 
             self.expected_fragments += u64::from(total_packets);
-            self.finalize_completed_frame(frame_id, is_keyframe);
+            self.finalize_completed_frame(frame_id, is_keyframe, now);
             return Ok(true);
         }
 
@@ -545,7 +587,7 @@ impl FrameReassembler {
         let now = Instant::now();
         for (&frame_id, partial) in &self.pending_frames {
             let is_older = current_frame_id.is_some_and(|cur| is_newer_frame(cur, frame_id));
-            let is_inactive = now.duration_since(partial.last_activity_at) >= min_age;
+            let is_inactive = now.saturating_duration_since(partial.last_activity_at) >= min_age;
             if !is_older && !is_inactive {
                 continue;
             }
@@ -589,7 +631,7 @@ impl FrameReassembler {
         let now = Instant::now();
         for (&frame_id, partial) in &self.pending_frames {
             let is_older = current_frame_id.is_some_and(|cur| is_newer_frame(cur, frame_id));
-            let is_inactive = now.duration_since(partial.last_activity_at) >= min_age;
+            let is_inactive = now.saturating_duration_since(partial.last_activity_at) >= min_age;
             if !is_older && !is_inactive {
                 continue;
             }
@@ -621,7 +663,7 @@ impl FrameReassembler {
         let max_age = self.max_frame_age;
         self.evict_ids.clear();
         for (&id, frame) in &self.pending_frames {
-            if now.duration_since(frame.created_at) >= max_age {
+            if now.saturating_duration_since(frame.created_at) >= max_age {
                 self.evict_ids.push(id);
             }
         }
@@ -895,17 +937,18 @@ mod tests {
     }
 
     #[test]
-    fn test_newer_pframe_evicts_older_incomplete_pframe_without_zombies() {
+    fn test_newer_pframe_preserves_older_incomplete_pframe_for_nack_recovery() {
         let mut reassembler = FrameReassembler::new(Duration::from_millis(100));
         let session_id = 0x7777;
 
         // Incomplete P-frame 100 (2 of 3 packets received)
-        let p100_pkts = make_datagrams(session_id, 100, 1000, false, &[0x10; 12], 4);
+        let p100_payload = [0x10u8; 12];
+        let p100_pkts = make_datagrams(session_id, 100, 1000, false, &p100_payload, 4);
         assert!(reassembler.process_packet(&p100_pkts[0]).unwrap().is_none());
         assert!(reassembler.process_packet(&p100_pkts[2]).unwrap().is_none());
         assert_eq!(reassembler.get_missing_packets(100), Some(vec![1]));
 
-        // Newer P-frame 101 completes
+        // Newer P-frame 101 completes while P-frame 100 still awaits packet #1
         let p101_pkts = make_datagrams(session_id, 101, 2000, false, &[0x20; 8], 4);
         assert!(reassembler.process_packet(&p101_pkts[0]).unwrap().is_none());
         let f101 = reassembler
@@ -914,14 +957,20 @@ mod tests {
             .expect("P-frame 101 must complete");
         assert_eq!(f101.frame_id, 101);
 
-        // Older incomplete P-frame 100 must be evicted cleanly (no zombie, chunks recycled)
-        assert!(reassembler.pending_frames.is_empty());
-        assert_eq!(reassembler.get_missing_packets(100), None);
-        assert_eq!(reassembler.chunk_pool.len(), 4);
+        // Older incomplete P-frame 100 must remain pending so NACK can preserve the GOP chain
+        assert_eq!(reassembler.get_missing_packets(100), Some(vec![1]));
 
-        // Late packet for evicted P-frame 100 must be dropped
-        assert!(reassembler.process_packet(&p100_pkts[1]).unwrap().is_none());
+        // Retransmitted packet #1 completes P-frame 100 cleanly
+        let mut retransmitted = p100_pkts[1].clone();
+        retransmitted[4] |= core_protocol::flags::RETRANSMIT;
+        let f100 = reassembler
+            .process_packet(&retransmitted)
+            .unwrap()
+            .expect("Older incomplete P-frame 100 must recover when its missing packet arrives");
+        assert_eq!(f100.frame_id, 100);
+        assert_eq!(f100.data, p100_payload);
         assert!(reassembler.pending_frames.is_empty());
+        assert_eq!(reassembler.take_retransmitted_count(), 1);
     }
 
     #[test]
@@ -1046,7 +1095,7 @@ mod tests {
             50_000
         );
 
-        // Jump of MAX_FRAME_ID_JUMP + 1 must be rejected without touching pending_frames
+        // Jump of MAX_FRAME_ID_JUMP + 1 for a P-frame must be rejected while stream is active
         let too_far = make_datagrams(
             session_id,
             50_000 + FrameReassembler::MAX_FRAME_ID_JUMP + 1,
@@ -1058,12 +1107,7 @@ mod tests {
         assert!(reassembler.process_packet(&too_far[0]).unwrap().is_none());
         assert!(reassembler.pending_frames.is_empty());
 
-        // Huge jump must also be rejected
-        let huge_jump = make_datagrams(session_id, 50_000 + 500_000, 2500, true, &[9, 9], 4);
-        assert!(reassembler.process_packet(&huge_jump[0]).unwrap().is_none());
-        assert!(reassembler.pending_frames.is_empty());
-
-        // Jump right at MAX_FRAME_ID_JUMP is accepted
+        // Jump right at MAX_FRAME_ID_JUMP is accepted for P-frames
         let boundary = make_datagrams(
             session_id,
             50_000 + FrameReassembler::MAX_FRAME_ID_JUMP,
@@ -1077,6 +1121,58 @@ mod tests {
             .unwrap()
             .expect("Jump at MAX_FRAME_ID_JUMP must be accepted");
         assert_eq!(done.frame_id, 50_000 + FrameReassembler::MAX_FRAME_ID_JUMP);
+
+        // IDR keyframe must bypass MAX_FRAME_ID_JUMP and resynchronize the stream
+        let huge_idr = make_datagrams(session_id, 50_000 + 500_000, 4000, true, &[9, 9], 4);
+        let resynced = reassembler
+            .process_packet(&huge_idr[0])
+            .unwrap()
+            .expect("IDR keyframe must pass through MAX_FRAME_ID_JUMP");
+        assert_eq!(resynced.frame_id, 50_000 + 500_000);
+
+        // Subsequent P-frame relative to the resynced IDR succeeds
+        let next_p = make_datagrams(session_id, 50_000 + 500_001, 5000, false, &[3, 4], 4);
+        assert_eq!(
+            reassembler
+                .process_packet(&next_p[0])
+                .unwrap()
+                .expect("P-frame after resynced IDR must be accepted")
+                .frame_id,
+            50_000 + 500_001
+        );
+    }
+
+    #[test]
+    fn test_silence_unblocks_frame_id_jump_and_rejects_oversized_fragment() {
+        let mut reassembler = FrameReassembler::new(Duration::from_millis(10));
+        let session_id = 0x2222;
+
+        // Oversized fragment payload (> MAX_FRAGMENT_PAYLOAD_SIZE) is rejected cleanly
+        let jumbo = make_datagrams(
+            session_id,
+            1,
+            1000,
+            true,
+            &vec![0xAA; FrameReassembler::MAX_FRAGMENT_PAYLOAD_SIZE + 1],
+            FrameReassembler::MAX_FRAGMENT_PAYLOAD_SIZE + 1,
+        );
+        assert!(reassembler.process_packet(&jumbo[0]).unwrap().is_none());
+        assert!(reassembler.pending_frames.is_empty());
+
+        // Establish baseline at frame 10
+        let first = make_datagrams(session_id, 10, 1000, true, &[1, 2], 4);
+        assert!(reassembler.process_packet(&first[0]).unwrap().is_some());
+
+        // Wait past silence unblock threshold (4 * max_frame_age = 40ms)
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Even a non-keyframe jump > MAX_FRAME_ID_JUMP is unblocked after prolonged silence
+        let after_pause = make_datagrams(session_id, 10_000, 99_000, false, &[7, 8], 4);
+        let done = reassembler
+            .process_packet(&after_pause[0])
+            .unwrap()
+            .expect("Prolonged silence must prevent permanent MAX_FRAME_ID_JUMP deadlock");
+        assert_eq!(done.frame_id, 10_000);
     }
 
     #[test]
@@ -1320,10 +1416,10 @@ mod tests {
         assert!(!reassembler
             .process_packet_into(&big_pkts[0], &mut reusable)
             .unwrap());
-        assert!(reassembler
+        assert!(!reassembler
             .process_packet_into(&big_pkts[1], &mut reusable)
             .unwrap());
-        assert_eq!(reusable.data, big_payload);
+        assert!(!reassembler.pending_frames.contains_key(&3));
         assert!(
             reassembler.chunk_pool.is_empty(),
             "Oversized chunks > 2048 bytes must be dropped instead of cached in chunk_pool"

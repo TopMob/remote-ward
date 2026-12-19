@@ -39,8 +39,13 @@ impl Default for PacketPacer {
 
 impl PacketPacer {
     pub fn new(pacing_factor: f32) -> Self {
+        let clamped = if pacing_factor.is_finite() {
+            pacing_factor.clamp(0.1, 0.95)
+        } else {
+            0.25
+        };
         Self {
-            pacing_factor: pacing_factor.clamp(0.1, 0.95),
+            pacing_factor: clamped,
         }
     }
 
@@ -61,7 +66,7 @@ impl PacketPacer {
         }
 
         let window_ns = self.pacing_window(target_fps).as_nanos();
-        let per_packet_ns = (window_ns / total_packets as u128) as u64;
+        let per_packet_ns = (window_ns / (total_packets - 1) as u128) as u64;
 
         Duration::from_nanos(per_packet_ns)
     }
@@ -99,7 +104,7 @@ impl PacketPacer {
             };
         }
 
-        let burst_interval_ns = (window_ns / burst_count as u128) as u64;
+        let burst_interval_ns = (window_ns / (burst_count - 1) as u128) as u64;
         BurstSchedule {
             burst_size,
             burst_count,
@@ -117,8 +122,8 @@ mod tests {
         let pacer = PacketPacer::new(0.6); // 60% от 16.66 мс (60 FPS) = ~10 мс окно отправки
         let delay = pacer.calculate_packet_delay(20, 60);
 
-        // 10 000 мкс / 20 пакетов = ~500 мкс на пакет
-        assert!(delay.as_micros() >= 450 && delay.as_micros() <= 550);
+        // 10 000 мкс / (20 - 1) интервалов = ~526 мкс на пакет
+        assert!(delay.as_micros() >= 500 && delay.as_micros() <= 560);
     }
 
     #[test]
@@ -137,12 +142,25 @@ mod tests {
         assert!(delay.as_nanos() >= 1_000);
 
         // Coalesced bursts at 60 FPS and 120 FPS avoid sub-500us busy-spin sleeps
-        for fps in [60u32, 120u32] {
+        // and span the full pacing window across (burst_count - 1) inter-burst gaps.
+        for fps in [60u32, 120u32, 144u32] {
             let sched = pacer.calculate_burst_schedule(60, fps);
             assert!(sched.burst_count >= 2);
             assert!(sched.burst_interval >= Duration::from_micros(500));
-            let total_span = sched.deadline_offset(sched.burst_count);
-            assert!(total_span <= pacer.pacing_window(fps) + Duration::from_micros(1));
+            let total_span = sched.deadline_offset(sched.burst_count - 1);
+            let window = pacer.pacing_window(fps);
+            assert!(total_span <= window + Duration::from_micros(1));
+            assert!(
+                total_span + Duration::from_micros(5) >= window,
+                "burst schedule at {} FPS should span full pacing window ({:?} vs {:?})",
+                fps,
+                total_span,
+                window
+            );
         }
+
+        // NaN pacing factor falls back cleanly instead of disabling pacing
+        let nan_pacer = PacketPacer::new(f32::NAN);
+        assert!(nan_pacer.pacing_window(60) > Duration::ZERO);
     }
 }

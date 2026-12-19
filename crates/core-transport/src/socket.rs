@@ -144,7 +144,10 @@ mod win_sock {
     }
 }
 
-/// Низкоуровневая оптимизация любого Windows UDP-сокета (`SIO_UDP_CONNRESET`, буферы 4 МБ, QoS DSCP 46)
+/// DSCP 34 (AF41 = 0x22 << 2 = 0x88), mapping bulk video to Wi-Fi WMM AC_VI instead of AC_VO.
+pub const VIDEO_DSCP_TOS: u32 = 0x88;
+
+/// Низкоуровневая оптимизация любого Windows UDP-сокета (`SIO_UDP_CONNRESET`, буферы 4 МБ, QoS DSCP 34 AF41)
 #[cfg(windows)]
 pub fn optimize_udp_socket_raw<S: std::os::windows::io::AsRawSocket>(socket: &S) {
     if let Err(e) = win_sock::disable_udp_connreset(socket) {
@@ -175,15 +178,14 @@ pub fn optimize_udp_socket_raw<S: std::os::windows::io::AsRawSocket>(socket: &S)
         tracing::trace!("Установлен SO_SNDBUF: 4 МБ");
     }
 
-    // 3. Устанавливаем QoS / DSCP 46 (Expedited Forwarding, 0x2E << 2 = 0xB8)
-    // Для Wi-Fi роутеров с поддержкой WMM (802.11e) это помещает видеопакеты в аппаратную очередь AC_VI/AC_VO
-    if let Err(e) = sock_ref.set_tos(0xB8) {
+    // 3. Устанавливаем QoS / DSCP 34 (AF41, 0x22 << 2 = 0x88) для очереди WMM Video (AC_VI)
+    if let Err(e) = sock_ref.set_tos(VIDEO_DSCP_TOS) {
         tracing::debug!(
             "QoS/TOS не поддерживается или ограничен групповой политикой Windows: {:?}",
             e
         );
     } else {
-        tracing::trace!("Установлен QoS DSCP 46 (Expedited Forwarding) для WMM");
+        tracing::trace!("Установлен QoS DSCP 34 (AF41) для WMM Video");
     }
 }
 

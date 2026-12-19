@@ -17,11 +17,10 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
 };
 use windows::Win32::Devices::Display::{
-    GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_0, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
-    DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_PIXELFORMAT_32BPP, DISPLAYCONFIG_RATIONAL,
-    DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE, DISPLAYCONFIG_SOURCE_MODE,
+    GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_MODE_INFO_0, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+    DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_PIXELFORMAT_32BPP,
+    DISPLAYCONFIG_RATIONAL, DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE, DISPLAYCONFIG_SOURCE_MODE,
     DISPLAYCONFIG_TARGET_MODE, DISPLAYCONFIG_VIDEO_SIGNAL_INFO, QDC_ALL_PATHS,
     QDC_ONLY_ACTIVE_PATHS, QUERY_DISPLAY_CONFIG_FLAGS, SDC_ALLOW_CHANGES, SDC_APPLY,
     SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_INTERNAL,
@@ -175,7 +174,10 @@ pub enum PrivacyDisplayMode {
 }
 
 pub trait PrivacyDisplayDriver: Send {
-    fn create_virtual_display(&mut self, spec: VirtualDisplaySpec) -> Result<VirtualOutputId, String>;
+    fn create_virtual_display(
+        &mut self,
+        spec: VirtualDisplaySpec,
+    ) -> Result<VirtualOutputId, String>;
     fn remove_virtual_display(&mut self);
     fn query_active_topology(&self) -> Result<DisplayTopologySnapshot, String>;
     fn query_all_paths(&self) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, String>;
@@ -241,11 +243,7 @@ impl ActiveSudoVdaSession {
         let params = VirtualDisplayRemoveParams {
             monitor_guid: REMOTE_WARD_MONITOR_GUID,
         };
-        if let Err(err) = ioctl_in_only(
-            self.handle.0,
-            IOCTL_REMOVE_VIRTUAL_DISPLAY,
-            &params,
-        ) {
+        if let Err(err) = ioctl_in_only(self.handle.0, IOCTL_REMOVE_VIRTUAL_DISPLAY, &params) {
             tracing::warn!("Не удалось удалить виртуальный дисплей SudoVDA: {}", err);
         }
     }
@@ -412,7 +410,10 @@ impl Default for SudoVdaDriver {
 }
 
 impl PrivacyDisplayDriver for SudoVdaDriver {
-    fn create_virtual_display(&mut self, spec: VirtualDisplaySpec) -> Result<VirtualOutputId, String> {
+    fn create_virtual_display(
+        &mut self,
+        spec: VirtualDisplaySpec,
+    ) -> Result<VirtualOutputId, String> {
         if let Some(prev) = self.active_session.take() {
             prev.stop_and_remove();
         }
@@ -553,7 +554,8 @@ impl PrivacyDisplayDriver for SudoVdaDriver {
             SDC_TOPOLOGY_INTERNAL,
         ] {
             // SAFETY: Calling SetDisplayConfig with a system topology flag and None buffers.
-            let fb = unsafe { SetDisplayConfig(None, None, SDC_APPLY | topo_flag | SDC_ALLOW_CHANGES) };
+            let fb =
+                unsafe { SetDisplayConfig(None, None, SDC_APPLY | topo_flag | SDC_ALLOW_CHANGES) };
             if fb == 0 {
                 return Ok(());
             }
@@ -630,7 +632,10 @@ impl<D: PrivacyDisplayDriver> VirtualDisplayManager<D> {
             }
         };
 
-        if let Err(err) = self.driver.apply_virtual_only(target, spec, &matching_paths) {
+        if let Err(err) = self
+            .driver
+            .apply_virtual_only(target, spec, &matching_paths)
+        {
             if let Err(restore_err) = self.driver.restore_topology(&snapshot) {
                 tracing::error!(
                     "Ошибка аварийного отката топологии после сбоя virtual-only: {}",
@@ -693,17 +698,14 @@ fn copy_ascii_field(dest: &mut [u8; 14], src: &[u8]) {
     dest[n] = 0;
 }
 
-fn query_display_config_snapshot(flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Result<DisplayTopologySnapshot, String> {
+fn query_display_config_snapshot(
+    flags: QUERY_DISPLAY_CONFIG_FLAGS,
+) -> Result<DisplayTopologySnapshot, String> {
     let mut path_count = 0u32;
     let mut mode_count = 0u32;
     // SAFETY: Valid mutable output pointers.
-    let size_status = unsafe {
-        GetDisplayConfigBufferSizes(
-            flags,
-            &mut path_count,
-            &mut mode_count,
-        )
-    };
+    let size_status =
+        unsafe { GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) };
     if size_status.0 != 0 {
         return Err(format!(
             "GetDisplayConfigBufferSizes failed with Win32 code {}",
@@ -805,9 +807,10 @@ fn build_virtual_only_config(
                         cx: spec.width,
                         cy: spec.height,
                     },
-                    Anonymous: windows::Win32::Devices::Display::DISPLAYCONFIG_VIDEO_SIGNAL_INFO_0 {
-                        videoStandard: 255,
-                    },
+                    Anonymous:
+                        windows::Win32::Devices::Display::DISPLAYCONFIG_VIDEO_SIGNAL_INFO_0 {
+                            videoStandard: 255,
+                        },
                     scanLineOrdering: DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE,
                 },
             },
@@ -939,8 +942,10 @@ mod tests {
         }
 
         fn physical_path() -> DISPLAYCONFIG_PATH_INFO {
-            let mut p = DISPLAYCONFIG_PATH_INFO::default();
-            p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+            let mut p = DISPLAYCONFIG_PATH_INFO {
+                flags: DISPLAYCONFIG_PATH_ACTIVE,
+                ..Default::default()
+            };
             p.targetInfo.adapterId = LUID {
                 LowPart: 0x1111,
                 HighPart: 0,
@@ -983,7 +988,11 @@ mod tests {
         fn query_all_paths(&self) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, String> {
             let n = self.state.poll_count.fetch_add(1, Ordering::SeqCst) + 1;
             let mut paths = vec![Self::physical_path()];
-            if n >= self.state.virtual_available_after_polls.load(Ordering::SeqCst) {
+            if n >= self
+                .state
+                .virtual_available_after_polls
+                .load(Ordering::SeqCst)
+            {
                 paths.push(Self::virtual_path());
             }
             Ok(paths)
@@ -1022,8 +1031,14 @@ mod tests {
         assert_eq!(std::mem::size_of::<VirtualDisplayAddParams>(), 56);
         assert_eq!(std::mem::size_of::<VirtualDisplayAddOut>(), 12);
         assert_eq!(std::mem::size_of::<VirtualDisplayRemoveParams>(), 16);
-        assert_eq!(std::mem::size_of::<VirtualDisplaySetRenderAdapterParams>(), 8);
-        assert_eq!(std::mem::size_of::<VirtualDisplayGetProtocolVersionOut>(), 4);
+        assert_eq!(
+            std::mem::size_of::<VirtualDisplaySetRenderAdapterParams>(),
+            8
+        );
+        assert_eq!(
+            std::mem::size_of::<VirtualDisplayGetProtocolVersionOut>(),
+            4
+        );
     }
 
     #[test]
@@ -1042,7 +1057,10 @@ mod tests {
 
         let (path, modes) = build_virtual_only_config(target, spec, Some(&paths)).unwrap();
         assert_eq!(path.targetInfo.id, target.target_id);
-        assert_eq!(path.flags & DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_ACTIVE);
+        assert_eq!(
+            path.flags & DISPLAYCONFIG_PATH_ACTIVE,
+            DISPLAYCONFIG_PATH_ACTIVE
+        );
 
         // SAFETY: Reading initialized union variants according to `infoType` and active `modeInfoIdx`.
         unsafe {
@@ -1054,7 +1072,15 @@ mod tests {
             assert_eq!(modes[0].Anonymous.sourceMode.position.x, 0);
             assert_eq!(modes[0].Anonymous.sourceMode.position.y, 0);
             assert_eq!(modes[1].infoType, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET);
-            assert_eq!(modes[1].Anonymous.targetMode.targetVideoSignalInfo.vSyncFreq.Numerator, 60);
+            assert_eq!(
+                modes[1]
+                    .Anonymous
+                    .targetMode
+                    .targetVideoSignalInfo
+                    .vSyncFreq
+                    .Numerator,
+                60
+            );
         }
     }
 

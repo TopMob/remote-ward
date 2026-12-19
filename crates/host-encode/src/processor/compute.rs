@@ -159,4 +159,11 @@ impl Compute {
         }
         Ok(())
     }
+
+    pub(super) fn flush(&self) {
+        // SAFETY: `self.context` is the protected D3D11 immediate context for this device.
+        unsafe {
+            self.context.Flush();
+        }
+    }
 }

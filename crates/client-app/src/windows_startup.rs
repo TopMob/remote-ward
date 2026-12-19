@@ -44,7 +44,9 @@ fn read() -> Result<Option<Vec<u16>>, String> {
     match code {
         ERROR_FILE_NOT_FOUND => Ok(None),
         ERROR_MORE_DATA | ERROR_UNSUPPORTED_TYPE => Ok(Some(Vec::new())),
-        WIN32_ERROR(0) if bytes as usize <= std::mem::size_of_val(&data) && bytes % 2 == 0 => {
+        WIN32_ERROR(0)
+            if bytes as usize <= std::mem::size_of_val(&data) && bytes.is_multiple_of(2) =>
+        {
             Ok(Some(data[..(bytes as usize / 2)].to_vec()))
         }
         WIN32_ERROR(0) => Ok(Some(Vec::new())),

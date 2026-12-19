@@ -151,7 +151,7 @@ impl Tray {
     pub fn new(hwnd: HWND, proxy: EventLoopProxy<Event>) -> windows::core::Result<Self> {
         unsafe {
             let icon = GetModuleHandleW(PCWSTR::null())
-                .and_then(|module| LoadIconW(module, PCWSTR(1usize as *const u16)))
+                .and_then(|module| LoadIconW(module, PCWSTR(std::ptr::without_provenance(1))))
                 .or_else(|_| LoadIconW(None, IDI_APPLICATION))?;
             let context = Box::new(Callback {
                 proxy,

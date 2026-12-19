@@ -1,9 +1,11 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-pub(super) const PING_INTERVAL: Duration = Duration::from_secs(1);
-pub(super) const SUSPECT_AFTER: Duration = Duration::from_secs(3);
-const EXPIRE_AFTER: Duration = Duration::from_secs(20);
+pub(super) const PING_INTERVAL: Duration =
+    Duration::from_millis(core_protocol::HEARTBEAT_INTERVAL_MS);
+pub(super) const SUSPECT_AFTER: Duration = Duration::from_millis(core_protocol::SESSION_SUSPECT_MS);
+pub(super) const EXPIRE_AFTER: Duration =
+    Duration::from_millis(core_protocol::CLIENT_SESSION_EXPIRE_MS);
 
 pub(super) struct Heartbeat {
     origin: Instant,
@@ -116,6 +118,63 @@ impl Recovery {
     }
 }
 
+/// Bounded exponential-backoff state machine for fullscreen auto-reconnect.
+pub(super) struct AutoReconnect {
+    attempt: u32,
+    next_at: Instant,
+    in_flight: bool,
+    last_error: Option<String>,
+}
+
+impl AutoReconnect {
+    pub(super) const MAX_ATTEMPTS: u32 = 5;
+    const BACKOFF_MS: [u64; 5] = [500, 1_000, 2_000, 4_000, 8_000];
+
+    pub fn new(now: Instant) -> Self {
+        Self {
+            attempt: 0,
+            next_at: now,
+            in_flight: false,
+            last_error: None,
+        }
+    }
+
+    pub fn poll_ready(&mut self, now: Instant) -> Option<u32> {
+        if self.in_flight || self.attempt >= Self::MAX_ATTEMPTS || now < self.next_at {
+            return None;
+        }
+        self.attempt += 1;
+        self.in_flight = true;
+        Some(self.attempt)
+    }
+
+    /// Returns `true` if another attempt remains, `false` when the budget is exhausted.
+    pub fn on_failure(&mut self, now: Instant, error: String) -> bool {
+        self.in_flight = false;
+        self.last_error = Some(error);
+        if self.attempt >= Self::MAX_ATTEMPTS {
+            return false;
+        }
+        let idx = (self.attempt.saturating_sub(1) as usize).min(Self::BACKOFF_MS.len() - 1);
+        self.next_at = now + Duration::from_millis(Self::BACKOFF_MS[idx]);
+        true
+    }
+
+    pub fn trigger_now(&mut self, now: Instant) {
+        self.attempt = 0;
+        self.in_flight = false;
+        self.next_at = now;
+    }
+
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,5 +236,41 @@ mod tests {
         assert_eq!(r.tick(t + EXPIRE_AFTER, just_before), Status::Expired);
         r.present(r.epoch());
         assert_eq!(r.status(), Status::Expired);
+    }
+
+    #[test]
+    fn host_timeout_exceeds_client_expire_window() {
+        const {
+            assert!(
+                core_protocol::HOST_SESSION_EXPIRE_MS > core_protocol::CLIENT_SESSION_EXPIRE_MS
+            );
+        }
+        assert_eq!(
+            EXPIRE_AFTER,
+            Duration::from_millis(core_protocol::CLIENT_SESSION_EXPIRE_MS)
+        );
+    }
+
+    #[test]
+    fn auto_reconnect_is_bounded_with_exponential_backoff() {
+        let mut t = Instant::now();
+        let mut ar = AutoReconnect::new(t);
+        let expected_delays = [500u64, 1_000, 2_000, 4_000];
+        for i in 1..=AutoReconnect::MAX_ATTEMPTS {
+            assert_eq!(ar.poll_ready(t), Some(i));
+            assert_eq!(ar.poll_ready(t), None); // in flight
+            let can_continue = ar.on_failure(t, format!("err {i}"));
+            if i < AutoReconnect::MAX_ATTEMPTS {
+                assert!(can_continue);
+                let delay = Duration::from_millis(expected_delays[(i - 1) as usize]);
+                assert_eq!(ar.poll_ready(t + delay - Duration::from_millis(1)), None);
+                t += delay;
+            } else {
+                assert!(!can_continue);
+                assert_eq!(ar.poll_ready(t + Duration::from_secs(60)), None);
+            }
+        }
+        ar.trigger_now(t);
+        assert_eq!(ar.poll_ready(t), Some(1));
     }
 }

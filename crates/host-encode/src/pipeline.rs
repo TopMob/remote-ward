@@ -10,7 +10,10 @@ use windows::Win32::Graphics::{
         ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
         D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
     },
-    Dxgi::{Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC}, IDXGIDevice},
+    Dxgi::{
+        Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+        IDXGIDevice,
+    },
 };
 
 pub struct CaptureFrame<'a> {
@@ -82,7 +85,10 @@ pub struct Pipeline {
     cadence: Cadence,
     limit: StreamSize,
     factories: Vec<Box<dyn EncoderFactory>>,
+    // Field drop order is significant: `active` drops first so NVENC unregisters
+    // all cached surfaces while `last_frame` and `source` (device) remain live.
     active: Option<(VideoCodec, Execution)>,
+    last_frame: Option<(ID3D11Texture2D, ID3D11DeviceContext, bool)>,
     source: Option<(ID3D11Device, (u32, u32), bool)>,
     retry: Option<(VideoCodec, Instant)>,
     threaded: bool,
@@ -92,7 +98,7 @@ impl Default for Pipeline {
     fn default() -> Self {
         Self::new(
             Box::new(crate::nvenc::NvencFactory),
-            std::env::var("REMOTE_WARD_ENCODE_WORKER").as_deref() == Ok("1"),
+            std::env::var("REMOTE_WARD_ENCODE_WORKER").as_deref() != Ok("0"),
         )
     }
 }
@@ -104,6 +110,7 @@ impl Pipeline {
             limit: StreamSize::Native,
             factories: vec![factory],
             active: None,
+            last_frame: None,
             source: None,
             retry: None,
             threaded,
@@ -112,11 +119,17 @@ impl Pipeline {
     pub fn add_fallback(&mut self, factory: Box<dyn EncoderFactory>) {
         self.factories.push(factory);
     }
+    pub fn is_threaded(&self) -> bool {
+        self.threaded
+    }
     pub fn uses_worker(&self) -> bool {
         matches!(
             self.active,
             Some((_, Execution::Worker(..) | Execution::ScaledWorker(..)))
         )
+    }
+    pub fn has_last_frame(&self) -> bool {
+        self.last_frame.as_ref().is_some_and(|(_, _, ready)| *ready)
     }
 
     pub fn admit(&mut self, session: u64, fps: u32, timestamp_us: u64) -> bool {
@@ -130,6 +143,7 @@ impl Pipeline {
     }
     pub fn reset(&mut self) {
         self.idle();
+        self.last_frame = None;
         self.source = None;
     }
     pub fn limit(&self) -> StreamSize {
@@ -193,7 +207,26 @@ impl Pipeline {
             }
         }
         self.source = Some((frame.device.clone(), frame.size, frame.reusable));
+        if let Ok((snapshot, ctx)) = create_snapshot_surface(frame.device, frame.size) {
+            // SAFETY: Both textures belong to the same device, format, and dimensions.
+            unsafe {
+                ctx.CopyResource(&snapshot, frame.texture);
+            }
+            self.last_frame = Some((snapshot, ctx, true));
+        }
         Ok(true)
+    }
+
+    /// Snapshot the current capture texture into the owned GPU surface so static
+    /// desktops can still satisfy startup and recovery refresh requests.
+    pub fn retain(&mut self, frame: &CaptureFrame<'_>) {
+        if let Some((snapshot, ctx, ready)) = &mut self.last_frame {
+            // SAFETY: `bind` verified `frame.texture` matches the bound device and size.
+            unsafe {
+                ctx.CopyResource(&*snapshot, frame.texture);
+            }
+            *ready = true;
+        }
     }
 
     pub fn prepare(&mut self, settings: Settings) -> Result<(), EncodeError> {
@@ -315,11 +348,14 @@ impl Pipeline {
         output: &Output,
     ) -> Result<(), EncodeError> {
         self.bind(frame)?;
+        self.retain(frame);
         self.prepare(info.settings)?;
         let result = match &mut self.active.as_mut().unwrap().1 {
             Execution::ScaledWorker(worker, processor) => {
                 worker.submit(info, output.clone(), |owned| {
-                    processor.convert_into(frame.texture, owned)
+                    processor.convert_into(frame.texture, owned)?;
+                    processor.flush();
+                    Ok(())
                 })
             }
             Execution::Scaled(session, processor) => processor
@@ -330,9 +366,10 @@ impl Pipeline {
             }
             Execution::Worker(worker, context) => worker.submit(info, output.clone(), |owned| {
                 // SAFETY: Same protected immediate context, device, dimensions and BGRA format.
-                // Submit the copy before the borrowed WGC surface returns to its pool.
+                // Copy and flush before handing the owned slot to the worker thread.
                 unsafe {
                     context.CopyResource(owned, frame.texture);
+                    context.Flush();
                 }
                 Ok(())
             }),
@@ -348,6 +385,78 @@ impl Pipeline {
         }
         result
     }
+
+    /// Re-encode the most recently captured GPU frame when the desktop is static
+    /// so startup and recovery refresh requests complete without waiting for DWM updates.
+    pub fn resubmit_last(&mut self, info: FrameInfo, output: &Output) -> Result<(), EncodeError> {
+        let Some((snapshot, _, true)) = self.last_frame.as_ref() else {
+            return Err(EncodeError::Busy);
+        };
+        let snapshot = snapshot.clone();
+        let reusable_source = self
+            .source
+            .as_ref()
+            .map(|(_, _, reusable)| *reusable)
+            .ok_or(EncodeError::DeviceLost)?;
+        self.prepare(info.settings)?;
+        let result = match &mut self.active.as_mut().unwrap().1 {
+            Execution::ScaledWorker(worker, processor) => {
+                worker.submit(info, output.clone(), |owned| {
+                    processor.convert_into(&snapshot, owned)?;
+                    processor.flush();
+                    Ok(())
+                })
+            }
+            Execution::Scaled(session, processor) => processor
+                .convert(&snapshot)
+                .and_then(|surface| session.process(surface, true, info, output)),
+            Execution::Direct(session) => session.process(&snapshot, reusable_source, info, output),
+            Execution::Worker(worker, context) => worker.submit(info, output.clone(), |owned| {
+                // SAFETY: `snapshot` is an owned BGRA texture on the same protected device.
+                unsafe {
+                    context.CopyResource(owned, &snapshot);
+                    context.Flush();
+                }
+                Ok(())
+            }),
+        };
+        if let Err(ref error) = result {
+            if !matches!(error, EncodeError::Busy) {
+                self.active = None;
+                self.retry = Some((
+                    info.settings.codec,
+                    Instant::now() + Duration::from_millis(250),
+                ));
+            }
+        }
+        result
+    }
+}
+
+fn create_snapshot_surface(
+    device: &ID3D11Device,
+    (width, height): (u32, u32),
+) -> Result<(ID3D11Texture2D, ID3D11DeviceContext), EncodeError> {
+    let context = unsafe { device.GetImmediateContext()? };
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        ..Default::default()
+    };
+    let mut texture = None;
+    // SAFETY: Valid BGRA8 texture descriptor on the bound device.
+    unsafe {
+        device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+    }
+    Ok((texture.ok_or(EncodeError::DeviceLost)?, context))
 }
 
 fn worker_surfaces(
@@ -412,5 +521,168 @@ mod cadence_tests {
         assert!(gate.admit(2, 15, 5_000_000));
         assert!(!gate.admit(2, 15, 5_001_000));
         assert!(gate.admit(2, 15, 5_066_666));
+    }
+
+    #[test]
+    fn default_pipeline_enables_worker_mode() {
+        if std::env::var("REMOTE_WARD_ENCODE_WORKER").as_deref() != Ok("0") {
+            assert!(super::Pipeline::default().is_threaded());
+        }
+    }
+
+    #[test]
+    fn static_desktop_resubmit_reencodes_retained_frame_via_worker() {
+        use super::{CaptureFrame, Pipeline};
+        use crate::{
+            EncodeError, Encoder, EncoderFactory, FrameInfo, InputFormat, Output, Settings,
+        };
+        use core_protocol::VideoCodec;
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+        use windows::core::Interface;
+        use windows::Win32::Graphics::{
+            Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0},
+            Direct3D11::*,
+            Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+        };
+
+        struct WarpReadbackFactory;
+        struct WarpReadback {
+            ctx: ID3D11DeviceContext,
+            staging: ID3D11Texture2D,
+        }
+        impl EncoderFactory for WarpReadbackFactory {
+            fn open(
+                &self,
+                device: &ID3D11Device,
+                size: (u32, u32),
+                _: InputFormat,
+                _: Settings,
+            ) -> Result<Box<dyn Encoder<ID3D11Texture2D>>, EncodeError> {
+                let mut staging = None;
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: size.0,
+                    Height: size.1,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    ..Default::default()
+                };
+                unsafe {
+                    device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+                }
+                let ctx = unsafe { device.GetImmediateContext()? };
+                Ok(Box::new(WarpReadback {
+                    ctx,
+                    staging: staging.unwrap(),
+                }))
+            }
+        }
+        impl Encoder<ID3D11Texture2D> for WarpReadback {
+            fn reconfigure(&mut self, _: Settings) -> Result<(), EncodeError> {
+                Ok(())
+            }
+            fn encode(
+                &mut self,
+                input: &ID3D11Texture2D,
+                refresh: bool,
+                _: bool,
+                bytes: &mut Vec<u8>,
+            ) -> Result<(bool, u64), EncodeError> {
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                unsafe {
+                    self.ctx.CopyResource(&self.staging, input);
+                    self.ctx
+                        .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                    let px = std::ptr::read_unaligned(mapped.pData.cast::<[u8; 4]>());
+                    self.ctx.Unmap(&self.staging, 0);
+                    bytes.extend_from_slice(&px);
+                }
+                Ok((refresh, 0))
+            }
+        }
+
+        let (w, h) = (64u32, 64u32);
+        let mut dev = None;
+        let mut ctx = None;
+        let mut tex = None;
+        let pixels = vec![0xA5u8; (w * h * 4) as usize];
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr().cast(),
+            SysMemPitch: w * 4,
+            ..Default::default()
+        };
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )
+            .unwrap();
+            let dev = dev.as_ref().unwrap();
+            let mt = ctx.as_ref().unwrap().cast::<ID3D11Multithread>().unwrap();
+            let _ = mt.SetMultithreadProtected(true);
+            dev.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    ..Default::default()
+                },
+                Some(&init),
+                Some(&mut tex),
+            )
+            .unwrap();
+        }
+        let dev = dev.unwrap();
+        let tex = tex.unwrap();
+
+        let mut pipeline = Pipeline::new(Box::new(WarpReadbackFactory), true);
+        let frame = CaptureFrame {
+            texture: &tex,
+            device: &dev,
+            size: (w, h),
+            reusable: true,
+        };
+        // Only bind (simulating an idle static desktop before a client connects).
+        assert!(pipeline.bind(&frame).unwrap());
+        assert!(pipeline.has_last_frame());
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let output: Output = Arc::new(move |u| tx.send((u.keyframe, u.bytes.to_vec())).is_ok());
+        let info = FrameInfo {
+            session_id: 7,
+            timestamp_us: 1000,
+            refresh: true,
+            settings: Settings {
+                codec: VideoCodec::H264,
+                fps: 60,
+                bitrate_kbps: 10_000,
+            },
+        };
+        // Re-encode without any new capture callback arriving.
+        pipeline.resubmit_last(info, &output).unwrap();
+        assert!(pipeline.uses_worker());
+        let (keyframe, bytes) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(keyframe);
+        assert_eq!(bytes, vec![0xA5, 0xA5, 0xA5, 0xA5]);
     }
 }

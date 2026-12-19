@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
+use crate::virtual_display::VirtualDisplayManager;
 use core_protocol::{
     ControlMessage, FramePacketizer, InputPacket, ServerHello, StreamSize, VideoCodec,
     PROTOCOL_VERSION,
@@ -13,8 +14,7 @@ use core_transport::{CongestionConfig, CongestionController, PacedSender};
 use host_capture::{CaptureBackend, ScreenCaptureSession};
 use host_encode::{CaptureFrame, EncodeError, FrameInfo, Output, Pipeline, Settings};
 use host_input::WindowsInputInjector;
-use crate::virtual_display::VirtualDisplayManager;
-type FrameCallback = host_capture::OnFrameCallback;
+type FrameCallback = host_capture::OnBackendFrameCallback;
 
 pub struct HostConfig {
     pub clipboard: bool,
@@ -124,6 +124,7 @@ pub struct ServerState {
     pub privacy_display_enabled: Arc<AtomicBool>,
     pub privacy_request: Arc<Mutex<Option<PrivacyDisplayRequest>>>,
     pub privacy_notify: Arc<tokio::sync::Notify>,
+    pub keyframe_notify: Arc<tokio::sync::Notify>,
     pub virtual_mic: Arc<Mutex<Option<crate::mic_output::VirtualMicPlayer>>>,
     pub congestion: Arc<RwLock<CongestionController>>,
 }
@@ -165,7 +166,7 @@ fn prepare_session(
     if !(core_protocol::MIN_VIDEO_KBPS..=core_protocol::MAX_VIDEO_KBPS).contains(&bitrate_kbps) {
         return Err("invalid video rate");
     }
-    if hello.target_fps != 0 && hello.target_fps != fps {
+    if !(core_protocol::MIN_FPS..=core_protocol::MAX_FPS).contains(&fps) {
         return Err("invalid frame rate");
     }
     if hello.screen_width == 0
@@ -209,6 +210,7 @@ fn prepare_session(
     {
         *state.last_client_activity.lock() = Instant::now();
         state.force_keyframe.store(true, Ordering::Release);
+        state.keyframe_notify.notify_one();
         return Ok((active, slot.codec().ok_or("no common encoder")?, w, h));
     }
     let sid = generate_nonzero_random_u64().map_err(|_| "session ID unavailable")?;
@@ -232,8 +234,16 @@ fn prepare_session(
         slot.set_limit(previous);
         "no common encoder"
     })?;
-    tracing::info!(stage = "encoder_prepare", ?codec, width = w, height = h, fps,
-        bitrate_kbps, ?size, "encoder opened and produced a probe frame");
+    tracing::info!(
+        stage = "encoder_prepare",
+        ?codec,
+        width = w,
+        height = h,
+        fps,
+        bitrate_kbps,
+        ?size,
+        "encoder opened and produced a probe frame"
+    );
     *state.stream_size.write() = size;
     *state.last_client_activity.lock() = Instant::now();
     *state.client_control_endpoint.write() = Some(src);
@@ -244,6 +254,7 @@ fn prepare_session(
     state.host_audio_enabled.store(true, Ordering::Release);
     state.force_keyframe.store(true, Ordering::Release);
     state.session_id.store(sid, Ordering::Release);
+    state.keyframe_notify.notify_one();
     Ok((sid, codec, w, h))
 }
 
@@ -292,6 +303,7 @@ impl RemoteWardHost {
             privacy_display_enabled: Arc::new(AtomicBool::new(false)),
             privacy_request: Arc::new(Mutex::new(None)),
             privacy_notify: Arc::new(tokio::sync::Notify::new()),
+            keyframe_notify: Arc::new(tokio::sync::Notify::new()),
             virtual_mic: Arc::new(Mutex::new(None)),
             congestion,
         });
@@ -340,8 +352,12 @@ impl RemoteWardHost {
             "       ЗАПУСК СЕРВЕРА REMOTE-WARD НА ХОСТЕ ({})       ",
             gpu_name
         );
-        tracing::info!(version = env!("CARGO_PKG_VERSION"), protocol = PROTOCOL_VERSION,
-            access_configured = self.config.auth_token != 0, "host build");
+        tracing::info!(
+            version = env!("CARGO_PKG_VERSION"),
+            protocol = PROTOCOL_VERSION,
+            access_configured = self.config.auth_token != 0,
+            "host build"
+        );
         tracing::info!("============================================================");
         if self.config.auth_token == 0 {
             tracing::warn!(
@@ -476,15 +492,12 @@ impl RemoteWardHost {
             })
         };
 
-        // 2. Создаем сокет для видеопотока с буфером 4 МБ для защиты от сброса пакетов ОС и QoS
+        // 2. Создаем сокет для видеопотока с отключенным SIO_UDP_CONNRESET, буферами 4 МБ и QoS DSCP 34 (AF41)
         let _ = video_socket_raw.set_read_timeout(Some(Duration::from_millis(200)));
-        let sock_ref = socket2::SockRef::from(&video_socket_raw);
-        let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
-        let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
-        let _ = sock_ref.set_tos(0xB8); // DSCP 46 (Expedited Forwarding для приоритета WMM в роутерах)
+        core_transport::optimize_std_udp_socket(&video_socket_raw);
         let video_socket = Arc::new(video_socket_raw);
         tracing::info!(
-            "Видеосокет (UDP Stream) открыт на порту {} с буфером SO_SNDBUF 4 МБ и QoS DSCP 46",
+            "Видеосокет (UDP Stream) открыт на порту {} с SIO_UDP_CONNRESET=off, буфером 4 МБ и QoS DSCP 34 (AF41)",
             self.config.video_port
         );
 
@@ -495,6 +508,7 @@ impl RemoteWardHost {
             std::thread::Builder::new()
                 .name("hole-punch".into())
                 .spawn(move || {
+                    let mut audio_rx=crate::audio::AudioRx::default();
                     let mut punch_buf = [0u8; 2048];
                     while state_punch.is_running.load(Ordering::Relaxed) {
                         if let Ok((len, src)) = video_socket_punch.recv_from(&mut punch_buf) {
@@ -550,12 +564,8 @@ impl RemoteWardHost {
                                                     src,
                                                 )
                                             {
-                                                let aligned_len = payload.len() & !3;
-                                                if aligned_len > 0 {
-                                                    let guard = state_punch.virtual_mic.lock();
-                                                    if let Some(ref mic) = *guard {
-                                                        mic.queue_pcm(&payload[..aligned_len]);
-                                                    }
+                                                if let Some(mic)=state_punch.virtual_mic.lock().as_ref(){
+                                                    audio_rx.receive(hdr,payload,|pcm|mic.queue_pcm(pcm));
                                                 }
                                             }
                                         }
@@ -618,6 +628,8 @@ impl RemoteWardHost {
             let share = self.config.clipboard;
             let mut clip = None;
             let mut clip_sid = 0;
+            const ABR_KEYFRAME_COOLDOWN: Duration = Duration::from_millis(500);
+            let mut last_abr_keyframe = Instant::now() - ABR_KEYFRAME_COOLDOWN;
             let expected_token = self.config.auth_token;
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
@@ -846,6 +858,7 @@ impl RemoteWardHost {
                                             reason
                                         );
                                         state.force_keyframe.store(true, Ordering::SeqCst);
+                                        state.keyframe_notify.notify_one();
                                     }
 
                                     ControlMessage::Nack {
@@ -898,7 +911,13 @@ impl RemoteWardHost {
                                         sequence,
                                         send_timestamp_us,
                                     } => {
-                                        if let Some(pong) = active_pong(&state, src, ping_sid, sequence, send_timestamp_us) {
+                                        if let Some(pong) = active_pong(
+                                            &state,
+                                            src,
+                                            ping_sid,
+                                            sequence,
+                                            send_timestamp_us,
+                                        ) {
                                             if let Ok(pong_bytes) = pong.to_packet() {
                                                 let _ = socket.send_to(&pong_bytes, src).await;
                                             }
@@ -935,18 +954,32 @@ impl RemoteWardHost {
                                     ControlMessage::ClientStats {
                                         rtt_us,
                                         packet_loss_rate,
+                                        nack_sent_count,
                                         ..
                                     } if is_authorized_session => {
-                                        // Полноценная динамическая ABR-адаптация через CongestionController (EWMA RTT + AIMD)
-                                        let mut cc = state.congestion.write();
-                                        let new_bitrate =
-                                            cc.update_feedback(rtt_us, packet_loss_rate);
+                                        if !packet_loss_rate.is_finite() {
+                                            continue;
+                                        }
+                                        // Полноценная динамическая ABR-адаптация через CongestionController (EWMA RTT + AIMD + NACK)
+                                        let (new_bitrate, want_keyframe) = {
+                                            let mut cc = state.congestion.write();
+                                            let rate = cc.update_feedback_with_repairs(
+                                                rtt_us,
+                                                packet_loss_rate,
+                                                nack_sent_count,
+                                            );
+                                            (rate, cc.take_keyframe_request())
+                                        };
                                         state
                                             .target_bitrate_kbps
                                             .store(new_bitrate, Ordering::SeqCst);
 
-                                        if packet_loss_rate > 0.08 {
+                                        if want_keyframe
+                                            && last_abr_keyframe.elapsed() >= ABR_KEYFRAME_COOLDOWN
+                                        {
                                             state.force_keyframe.store(true, Ordering::SeqCst);
+                                            state.keyframe_notify.notify_one();
+                                            last_abr_keyframe = Instant::now();
                                         }
                                     }
 
@@ -980,6 +1013,7 @@ impl RemoteWardHost {
                                             .target_monitor_index
                                             .store(actual_index, Ordering::SeqCst);
                                         state.force_keyframe.store(true, Ordering::SeqCst);
+                                        state.keyframe_notify.notify_one();
                                     }
 
                                     ControlMessage::SetPrivacyDisplay {
@@ -988,19 +1022,19 @@ impl RemoteWardHost {
                                         height,
                                         refresh_rate,
                                         ..
-                                    } if is_authorized_session =>
-                                    {
+                                    } if is_authorized_session => {
                                         tracing::info!(
                                             "Клиент запросил приватный виртуальный дисплей: enabled={}, {}x{}@{}Hz",
                                             enabled, width, height, refresh_rate
                                         );
-                                        *state.privacy_request.lock() = Some(PrivacyDisplayRequest {
-                                            session_id: active_sid,
-                                            enabled,
-                                            width,
-                                            height,
-                                            refresh_rate,
-                                        });
+                                        *state.privacy_request.lock() =
+                                            Some(PrivacyDisplayRequest {
+                                                session_id: active_sid,
+                                                enabled,
+                                                width,
+                                                height,
+                                                refresh_rate,
+                                            });
                                         state.privacy_notify.notify_one();
                                     }
 
@@ -1123,20 +1157,22 @@ impl RemoteWardHost {
             })
         };
 
-        // Фоновый Watchdog активности клиента (Stuck Keys @ 2s, Session Expire @ 12s)
+        // Фоновый Watchdog активности клиента (Stuck Keys @ 2s, Session Expire @ HOST_SESSION_EXPIRE_MS)
         let watchdog_task = {
             let state_wd = Arc::clone(&self.state);
             let injector_wd = Arc::clone(&self.input_injector);
             let socket_wd = Arc::clone(&control_socket);
             tokio::spawn(async move {
                 const STUCK_KEYS_TIMEOUT: Duration = Duration::from_millis(2000);
-                const SESSION_EXPIRE_TIMEOUT: Duration = Duration::from_millis(12_000);
+                const SESSION_EXPIRE_TIMEOUT: Duration =
+                    Duration::from_millis(core_protocol::HOST_SESSION_EXPIRE_MS);
                 let mut interval = tokio::time::interval(Duration::from_millis(250));
                 let mut keys_released_for_idle = false;
                 while state_wd.is_running.load(Ordering::Relaxed) {
                     interval.tick().await;
                     let ctrl_addr = *state_wd.client_control_endpoint.read();
-                    let has_client = ctrl_addr.is_some() || state_wd.client_endpoint.read().is_some();
+                    let has_client =
+                        ctrl_addr.is_some() || state_wd.client_endpoint.read().is_some();
                     if has_client {
                         let idle = state_wd.last_client_activity.lock().elapsed();
                         if idle > STUCK_KEYS_TIMEOUT {
@@ -1241,10 +1277,11 @@ impl RemoteWardHost {
             })?;
 
         let capture_paused = Arc::new(AtomicBool::new(false));
-        let reusable_surface = Arc::new(AtomicBool::new(false));
         let encoder_clone = Arc::clone(&video);
         let capture_paused_clone = Arc::clone(&capture_paused);
-        let reusable_surface_clone = Arc::clone(&reusable_surface);
+        let last_capture_frame_at = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+        let last_capture_frame_at_cb = Arc::clone(&last_capture_frame_at);
+        let last_idle_retain_at = Mutex::new(Instant::now() - Duration::from_secs(1));
         let send_capacity = sender_tx.clone();
         let stream_start_instant = Instant::now();
 
@@ -1252,13 +1289,15 @@ impl RemoteWardHost {
         let state_audio = Arc::clone(&self.state);
         let state_audio_active = Arc::clone(&self.state);
         let video_socket_audio = Arc::clone(&video_socket);
-        let mut audio_seq = 0u32;
+        let mut audio_tx = crate::audio::AudioTx::default();
 
         let audio_capture = match crate::audio_capture::WasapiAudioCapture::start_with_active_check(
             move || {
                 state_audio_active.session_id.load(Ordering::Relaxed) != 0
                     && state_audio_active.client_endpoint.read().is_some()
-                    && state_audio_active.host_audio_enabled.load(Ordering::Relaxed)
+                    && state_audio_active
+                        .host_audio_enabled
+                        .load(Ordering::Relaxed)
             },
             move |pcm_data, timestamp_us| {
                 if !state_audio.host_audio_enabled.load(Ordering::Relaxed) {
@@ -1266,9 +1305,9 @@ impl RemoteWardHost {
                 }
                 if let Some(target_addr) = *state_audio.client_endpoint.read() {
                     let active_sid = state_audio.session_id.load(Ordering::Relaxed);
-                    send_audio_pcm_chunked(
+                    audio_tx.send(
                         active_sid,
-                        &mut audio_seq,
+                        core_protocol::ChannelId::AudioHostToClient,
                         timestamp_us,
                         pcm_data,
                         |datagram| {
@@ -1347,7 +1386,8 @@ impl RemoteWardHost {
 
         let state_capture = Arc::clone(&self.state);
         let injector_frame = Arc::clone(&self.input_injector);
-        let on_frame: FrameCallback = Arc::new(move |texture, device, width, height| {
+        let output_supervisor = Arc::clone(&output);
+        let on_frame: FrameCallback = Arc::new(move |texture, device, width, height, backend| {
             let timestamp_us = stream_start_instant.elapsed().as_micros() as u64;
             let Some(mut slot) = encoder_clone.try_lock() else {
                 return Ok(());
@@ -1361,7 +1401,7 @@ impl RemoteWardHost {
                     &texture,
                     &device,
                     (width, height),
-                    reusable_surface_clone.load(Ordering::Acquire),
+                    backend == CaptureBackend::Wgc,
                 )?
             };
             if slot.bind(&frame)? {
@@ -1379,12 +1419,17 @@ impl RemoteWardHost {
             }
             let session_id = state_capture.session_id.load(Ordering::Acquire);
             if session_id == 0 || send_capacity.capacity() == 0 {
+                let mut last_retain = last_idle_retain_at.lock();
+                if last_retain.elapsed() >= Duration::from_millis(250) {
+                    slot.retain(&frame);
+                    *last_retain = Instant::now();
+                }
                 return Ok(());
             }
             let settings = Settings {
                 codec: *state_capture.selected_codec.read(),
                 fps: state_capture.target_fps.load(Ordering::Relaxed),
-                bitrate_kbps: state_capture.target_bitrate_kbps.load(Ordering::Relaxed),
+                bitrate_kbps: video_budget(&state_capture),
             };
             if frame.reusable && !slot.admit(session_id, settings.fps, timestamp_us) {
                 return Ok(());
@@ -1396,12 +1441,17 @@ impl RemoteWardHost {
                 refresh,
                 settings,
             };
-            if let Err(error) = slot.submit(&frame, info, &output) {
-                if refresh || !matches!(error, EncodeError::Busy) {
-                    state_capture.force_keyframe.store(true, Ordering::Release);
+            match slot.submit(&frame, info, &output) {
+                Ok(()) => {
+                    *last_capture_frame_at_cb.lock() = Instant::now();
                 }
-                if !matches!(error, EncodeError::Busy) {
-                    tracing::warn!(%error,"video submission failed");
+                Err(error) => {
+                    if refresh || !matches!(error, EncodeError::Busy) {
+                        state_capture.force_keyframe.store(true, Ordering::Release);
+                    }
+                    if !matches!(error, EncodeError::Busy) {
+                        tracing::warn!(%error,"video submission failed");
+                    }
                 }
             }
             Ok(())
@@ -1411,7 +1461,6 @@ impl RemoteWardHost {
         let initial_monitor = self.state.target_monitor_index.load(Ordering::Relaxed);
         let initial_cursor = self.state.local_cursor_enabled.load(Ordering::Relaxed);
 
-        reusable_surface.store(false, Ordering::SeqCst);
         let mut capture_session: Option<ScreenCaptureSession> = match start_capture_blocking(
             initial_monitor,
             !initial_cursor,
@@ -1425,7 +1474,6 @@ impl RemoteWardHost {
             Err(e) => {
                 self.state.is_running.store(false, Ordering::SeqCst);
                 self.input_injector.release_all();
-                reusable_surface.store(false, Ordering::SeqCst);
                 capture_paused.store(true, Ordering::SeqCst);
                 video.lock().reset();
                 drop(on_frame);
@@ -1444,7 +1492,6 @@ impl RemoteWardHost {
             let sess = capture_session.as_ref().expect("just initialized");
             (sess.backend, sess.width, sess.height)
         };
-        reusable_surface.store(init_backend == CaptureBackend::Wgc, Ordering::SeqCst);
 
         self.state.display_width.store(init_w, Ordering::Relaxed);
         self.state.display_height.store(init_h, Ordering::Relaxed);
@@ -1478,6 +1525,7 @@ impl RemoteWardHost {
                     true
                 }
                 _ = supervisor_state.privacy_notify.notified() => false,
+                _ = supervisor_state.keyframe_notify.notified() => false,
                 _ = tokio::time::sleep(Duration::from_millis(100)) => false,
             };
             if should_stop || !supervisor_state.is_running.load(Ordering::Relaxed) {
@@ -1485,6 +1533,58 @@ impl RemoteWardHost {
             }
 
             let active_sid_now = supervisor_state.session_id.load(Ordering::Acquire);
+            if active_sid_now != 0
+                && !capture_paused.load(Ordering::Acquire)
+                && supervisor_state.force_keyframe.load(Ordering::Acquire)
+                && last_capture_frame_at.lock().elapsed() >= Duration::from_millis(80)
+                && sender_tx.capacity() > 0
+            {
+                let settings = Settings {
+                    codec: *supervisor_state.selected_codec.read(),
+                    fps: supervisor_state.target_fps.load(Ordering::Relaxed),
+                    bitrate_kbps: video_budget(&supervisor_state),
+                };
+                let info = FrameInfo {
+                    session_id: active_sid_now,
+                    timestamp_us: stream_start_instant.elapsed().as_micros() as u64,
+                    refresh: true,
+                    settings,
+                };
+                let video_for_refresh = Arc::clone(&video);
+                let output_for_refresh = Arc::clone(&output_supervisor);
+                let state_for_refresh = Arc::clone(&supervisor_state);
+                let last_frame_at_for_refresh = Arc::clone(&last_capture_frame_at);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let Some(mut slot) = video_for_refresh.try_lock() else {
+                        return;
+                    };
+                    if !slot.has_last_frame()
+                        || state_for_refresh.session_id.load(Ordering::Acquire) != info.session_id
+                    {
+                        return;
+                    }
+                    if !state_for_refresh
+                        .force_keyframe
+                        .swap(false, Ordering::AcqRel)
+                    {
+                        return;
+                    }
+                    match slot.resubmit_last(info, &output_for_refresh) {
+                        Ok(()) => {
+                            *last_frame_at_for_refresh.lock() = Instant::now();
+                        }
+                        Err(error) => {
+                            state_for_refresh
+                                .force_keyframe
+                                .store(true, Ordering::Release);
+                            if !matches!(error, EncodeError::Busy) {
+                                tracing::warn!(%error, "static desktop refresh encode failed");
+                            }
+                        }
+                    }
+                })
+                .await;
+            }
             if active_sid_now != 0 && last_wake_pulse.elapsed() >= Duration::from_secs(25) {
                 // Сбрасываем таймеры сна и отключения экрана Windows на период активного стрима
                 // (без ES_CONTINUOUS, чтобы не зависеть от миграции tokio-задачи между потоками).
@@ -1507,25 +1607,23 @@ impl RemoteWardHost {
 
             // 0. Приватный виртуальный дисплей: запрос от клиента или авто-восстановление при отключении/таймауте
             let pending_privacy = supervisor_state.privacy_request.lock().take();
-            let need_auto_restore = active_sid_now == 0
-                && virtual_display.lock().is_virtual_active();
+            let need_auto_restore =
+                active_sid_now == 0 && virtual_display.lock().is_virtual_active();
 
             if need_auto_restore {
                 tracing::info!(
                     "Сессия клиента завершена при активном виртуальном дисплее — восстанавливаем физические мониторы..."
                 );
-                reusable_surface.store(false, Ordering::SeqCst);
                 capture_paused.store(true, Ordering::SeqCst);
                 video.lock().reset();
                 stop_capture_blocking(capture_session.take()).await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
 
                 let vd_clone = Arc::clone(&virtual_display);
-                if let Err(err) = tokio::task::spawn_blocking(move || {
-                    vd_clone.lock().disable_privacy_display()
-                })
-                .await
-                .unwrap_or_else(|e| Err(format!("spawn_blocking: {e}")))
+                if let Err(err) =
+                    tokio::task::spawn_blocking(move || vd_clone.lock().disable_privacy_display())
+                        .await
+                        .unwrap_or_else(|e| Err(format!("spawn_blocking: {e}")))
                 {
                     tracing::error!("Ошибка авто-восстановления физических мониторов: {}", err);
                 }
@@ -1548,9 +1646,12 @@ impl RemoteWardHost {
                 .await
                 {
                     Ok(sess) => {
-                        reusable_surface.store(sess.backend == CaptureBackend::Wgc, Ordering::SeqCst);
-                        supervisor_state.display_width.store(sess.width, Ordering::Relaxed);
-                        supervisor_state.display_height.store(sess.height, Ordering::Relaxed);
+                        supervisor_state
+                            .display_width
+                            .store(sess.width, Ordering::Relaxed);
+                        supervisor_state
+                            .display_height
+                            .store(sess.height, Ordering::Relaxed);
                         sync_injector_region_blocking(
                             &supervisor_injector,
                             restored_mon,
@@ -1558,7 +1659,9 @@ impl RemoteWardHost {
                             sess.height,
                         )
                         .await;
-                        supervisor_state.force_keyframe.store(true, Ordering::SeqCst);
+                        supervisor_state
+                            .force_keyframe
+                            .store(true, Ordering::SeqCst);
                         capture_dead = false;
                         last_capture_started_at = Instant::now();
                         capture_session = Some(sess);
@@ -1578,7 +1681,6 @@ impl RemoteWardHost {
                         saved_physical_monitor = current_monitor;
                     }
 
-                    reusable_surface.store(false, Ordering::SeqCst);
                     capture_paused.store(true, Ordering::SeqCst);
                     video.lock().reset();
                     stop_capture_blocking(capture_session.take()).await;
@@ -1640,10 +1742,6 @@ impl RemoteWardHost {
                     .await
                     {
                         Ok(new_session) => {
-                            reusable_surface.store(
-                                new_session.backend == CaptureBackend::Wgc,
-                                Ordering::SeqCst,
-                            );
                             supervisor_state
                                 .display_width
                                 .store(new_session.width, Ordering::Relaxed);
@@ -1660,7 +1758,9 @@ impl RemoteWardHost {
                             current_monitor = target_mon;
                             capture_dead = false;
                             last_capture_started_at = Instant::now();
-                            supervisor_state.force_keyframe.store(true, Ordering::SeqCst);
+                            supervisor_state
+                                .force_keyframe
+                                .store(true, Ordering::SeqCst);
                             let (ack_w, ack_h) = supervisor_state
                                 .stream_size
                                 .read()
@@ -1686,7 +1786,8 @@ impl RemoteWardHost {
                             next_capture_retry = Instant::now() + Duration::from_millis(500);
                             let cur_w = supervisor_state.display_width.load(Ordering::Relaxed);
                             let cur_h = supervisor_state.display_height.load(Ordering::Relaxed);
-                            let err_msg = ack_error.unwrap_or_else(|| format!("Ошибка захвата: {e:?}"));
+                            let err_msg =
+                                ack_error.unwrap_or_else(|| format!("Ошибка захвата: {e:?}"));
                             send_privacy_ack(
                                 &supervisor_state,
                                 &control_socket_ack,
@@ -1703,7 +1804,10 @@ impl RemoteWardHost {
             }
 
             // 1. Обработка неожиданного закрытия WGC (on_closed) с автоперезапуском / failover на DXGI
-            if capture_session.as_ref().is_some_and(ScreenCaptureSession::is_closed) {
+            if capture_session
+                .as_ref()
+                .is_some_and(ScreenCaptureSession::is_closed)
+            {
                 let was_wgc = capture_session
                     .as_ref()
                     .is_some_and(|s| s.backend == CaptureBackend::Wgc);
@@ -1715,7 +1819,6 @@ impl RemoteWardHost {
                     force_dxgi
                 );
 
-                reusable_surface.store(false, Ordering::SeqCst);
                 capture_paused.store(true, Ordering::SeqCst);
                 video.lock().reset();
                 stop_capture_blocking(capture_session.take()).await;
@@ -1732,10 +1835,6 @@ impl RemoteWardHost {
                 .await
                 {
                     Ok(restarted) => {
-                        reusable_surface.store(
-                            restarted.backend == CaptureBackend::Wgc,
-                            Ordering::SeqCst,
-                        );
                         supervisor_state
                             .display_width
                             .store(restarted.width, Ordering::Relaxed);
@@ -1749,7 +1848,9 @@ impl RemoteWardHost {
                             restarted.height,
                         )
                         .await;
-                        supervisor_state.force_keyframe.store(true, Ordering::SeqCst);
+                        supervisor_state
+                            .force_keyframe
+                            .store(true, Ordering::SeqCst);
                         last_capture_started_at = Instant::now();
                         capture_dead = false;
                         tracing::info!(
@@ -1773,8 +1874,12 @@ impl RemoteWardHost {
             }
 
             // 2. Динамическое переключение монитора или режима курсора
-            let target_monitor = supervisor_state.target_monitor_index.load(Ordering::Relaxed);
-            let target_cursor = supervisor_state.local_cursor_enabled.load(Ordering::Relaxed);
+            let target_monitor = supervisor_state
+                .target_monitor_index
+                .load(Ordering::Relaxed);
+            let target_cursor = supervisor_state
+                .local_cursor_enabled
+                .load(Ordering::Relaxed);
 
             if target_monitor != current_monitor || target_cursor != current_cursor {
                 tracing::info!(
@@ -1783,7 +1888,6 @@ impl RemoteWardHost {
                 );
                 // Сначала приостанавливаем обработку кадров и сбрасываем кодировщик, пока D3D11 устройство и
                 // текстуры активной сессии захвата ещё живы (иначе nvEncUnregisterResource попадёт на освобождённые ресурсы)
-                reusable_surface.store(false, Ordering::SeqCst);
                 capture_paused.store(true, Ordering::SeqCst);
                 video.lock().reset();
                 stop_capture_blocking(capture_session.take()).await;
@@ -1792,8 +1896,12 @@ impl RemoteWardHost {
                 tokio::time::sleep(Duration::from_millis(50)).await;
 
                 // Проверяем актуальный целевой монитор после паузы (на случай серии нажатий)
-                let target_monitor = supervisor_state.target_monitor_index.load(Ordering::Relaxed);
-                let target_cursor = supervisor_state.local_cursor_enabled.load(Ordering::Relaxed);
+                let target_monitor = supervisor_state
+                    .target_monitor_index
+                    .load(Ordering::Relaxed);
+                let target_cursor = supervisor_state
+                    .local_cursor_enabled
+                    .load(Ordering::Relaxed);
 
                 capture_paused.store(false, Ordering::SeqCst);
                 match start_capture_blocking(
@@ -1806,12 +1914,12 @@ impl RemoteWardHost {
                 .await
                 {
                     Ok(new_session) => {
-                        reusable_surface.store(
-                            new_session.backend == CaptureBackend::Wgc,
-                            Ordering::SeqCst,
-                        );
-                        supervisor_state.display_width.store(new_session.width, Ordering::Relaxed);
-                        supervisor_state.display_height.store(new_session.height, Ordering::Relaxed);
+                        supervisor_state
+                            .display_width
+                            .store(new_session.width, Ordering::Relaxed);
+                        supervisor_state
+                            .display_height
+                            .store(new_session.height, Ordering::Relaxed);
                         sync_injector_region_blocking(
                             &supervisor_injector,
                             target_monitor,
@@ -1823,17 +1931,25 @@ impl RemoteWardHost {
                         current_cursor = target_cursor;
                         capture_dead = false;
                         last_capture_started_at = Instant::now();
-                        supervisor_state.force_keyframe.store(true, Ordering::SeqCst);
+                        supervisor_state
+                            .force_keyframe
+                            .store(true, Ordering::SeqCst);
                         tracing::info!(
                             "Захват успешно переключен на монитор #{} [{:?}]: {}x{}",
-                            target_monitor, new_session.backend, new_session.width, new_session.height
+                            target_monitor,
+                            new_session.backend,
+                            new_session.width,
+                            new_session.height
                         );
 
                         // Отправляем подтверждение клиенту о новом мониторе и его разрешении на control endpoint
                         let client_target = *supervisor_state.client_control_endpoint.read();
                         if let Some(target_addr) = client_target {
                             let active_sid = supervisor_state.session_id.load(Ordering::Relaxed);
-                            let (width,height) = supervisor_state.stream_size.read().fit((new_session.width,new_session.height));
+                            let (width, height) = supervisor_state
+                                .stream_size
+                                .read()
+                                .fit((new_session.width, new_session.height));
                             let ack = ControlMessage::SwitchMonitorAck {
                                 session_id: active_sid,
                                 monitor_index: target_monitor,
@@ -1850,9 +1966,13 @@ impl RemoteWardHost {
                     Err(e) => {
                         tracing::warn!(
                             "Не удалось переключить монитор на #{}: {:?}. Возврат к монитору #{}",
-                            target_monitor, e, current_monitor
+                            target_monitor,
+                            e,
+                            current_monitor
                         );
-                        supervisor_state.target_monitor_index.store(current_monitor, Ordering::Relaxed);
+                        supervisor_state
+                            .target_monitor_index
+                            .store(current_monitor, Ordering::Relaxed);
                         match start_capture_blocking(
                             current_monitor,
                             !current_cursor,
@@ -1863,10 +1983,6 @@ impl RemoteWardHost {
                         .await
                         {
                             Ok(fallback_session) => {
-                                reusable_surface.store(
-                                    fallback_session.backend == CaptureBackend::Wgc,
-                                    Ordering::SeqCst,
-                                );
                                 supervisor_state
                                     .display_width
                                     .store(fallback_session.width, Ordering::Relaxed);
@@ -1891,8 +2007,7 @@ impl RemoteWardHost {
                                     fallback_err
                                 );
                                 capture_dead = true;
-                                next_capture_retry =
-                                    Instant::now() + Duration::from_secs(1);
+                                next_capture_retry = Instant::now() + Duration::from_secs(1);
                                 capture_session = None;
                             }
                         }
@@ -1910,10 +2025,6 @@ impl RemoteWardHost {
                 .await
                 {
                     Ok(recovered) => {
-                        reusable_surface.store(
-                            recovered.backend == CaptureBackend::Wgc,
-                            Ordering::SeqCst,
-                        );
                         supervisor_state
                             .display_width
                             .store(recovered.width, Ordering::Relaxed);
@@ -1927,7 +2038,9 @@ impl RemoteWardHost {
                             recovered.height,
                         )
                         .await;
-                        supervisor_state.force_keyframe.store(true, Ordering::SeqCst);
+                        supervisor_state
+                            .force_keyframe
+                            .store(true, Ordering::SeqCst);
                         capture_dead = false;
                         last_capture_started_at = Instant::now();
                         tracing::info!(
@@ -1959,14 +2072,15 @@ impl RemoteWardHost {
             };
             if let Ok(packet) = notice.to_packet() {
                 let _ = tokio::time::timeout(
-                    Duration::from_millis(100), control_socket_ack.send_to(&packet, addr)
-                ).await;
+                    Duration::from_millis(100),
+                    control_socket_ack.send_to(&packet, addr),
+                )
+                .await;
             }
         }
         self.input_injector.release_all();
         // Явный порядок остановки: сначала запрещаем создание новых сессий кодирования и уничтожаем
         // текущий кодировщик ДО остановки capture_session (чтобы не зависеть от обратного порядка Drop).
-        reusable_surface.store(false, Ordering::SeqCst);
         capture_paused.store(true, Ordering::SeqCst);
         video.lock().reset();
         stop_capture_blocking(capture_session.take()).await;
@@ -2121,7 +2235,11 @@ fn active_pong(
         && session_id != 0
         && session_id == state.session_id.load(Ordering::Acquire)
         && is_exact_endpoint(*state.client_control_endpoint.read(), src))
-    .then_some(ControlMessage::Pong { session_id, sequence, send_timestamp_us })
+    .then_some(ControlMessage::Pong {
+        session_id,
+        sequence,
+        send_timestamp_us,
+    })
 }
 
 fn retire_for_shutdown(state: &ServerState) -> Option<(u64, SocketAddr)> {
@@ -2195,46 +2313,14 @@ fn get_broadcast_targets(local_ip: &str) -> Vec<SocketAddr> {
     targets
 }
 
-/// Максимальный размер PCM-фрагмента аудио в одной UDP-датаграмме:
-/// 1360 байт кратно 4 (16-bit stereo), укладывается в MTU 1380 и клиентский буфер 2048 B (`WSAEMSGSIZE`).
-const MAX_AUDIO_CHUNK_BYTES: usize = 1360;
-
-/// Кодирует и отправляет захваченный WASAPI PCM-буфер порциями `<= MAX_AUDIO_CHUNK_BYTES` без аллокаций в куче.
-fn send_audio_pcm_chunked<F>(
-    session_id: u64,
-    audio_seq: &mut u32,
-    timestamp_us: u64,
-    pcm_data: &[u8],
-    mut send_datagram: F,
-) where
-    F: FnMut(&[u8]),
-{
-    let aligned_len = pcm_data.len() & !3;
-    if session_id == 0 || aligned_len == 0 {
-        return;
-    }
-
-    let aligned_pcm = &pcm_data[..aligned_len];
-    let hdr_len = core_protocol::DatagramHeader::SIZE;
-    let mut packet_buf = [0u8; core_protocol::DatagramHeader::SIZE + MAX_AUDIO_CHUNK_BYTES];
-
-    for chunk in aligned_pcm.chunks(MAX_AUDIO_CHUNK_BYTES) {
-        *audio_seq = audio_seq.wrapping_add(1);
-        let total_len = hdr_len + chunk.len();
-        let header = core_protocol::DatagramHeader::new(
-            session_id,
-            core_protocol::ChannelId::AudioHostToClient,
-            0,
-            *audio_seq,
-            0,
-            1,
-            timestamp_us,
-            chunk.len() as u16,
-        );
-        packet_buf[..hdr_len].copy_from_slice(header.as_bytes());
-        packet_buf[hdr_len..total_len].copy_from_slice(chunk);
-        send_datagram(&packet_buf[..total_len]);
-    }
+fn video_budget(state: &ServerState) -> u32 {
+    let streams = state.host_audio_enabled.load(Ordering::Relaxed) as u32
+        + state.virtual_mic.lock().is_some() as u32;
+    state
+        .target_bitrate_kbps
+        .load(Ordering::Relaxed)
+        .saturating_sub(streams * crate::audio::WIRE_KBPS)
+        .max(1)
 }
 
 /// Атомарно завершает устаревшую сессию клиента по таймауту (защита от TOCTOU-гонки с новым `ClientHello`).
@@ -2365,7 +2451,7 @@ async fn start_capture_blocking(
     on_frame: FrameCallback,
 ) -> Result<ScreenCaptureSession, host_capture::CaptureError> {
     tokio::task::spawn_blocking(move || {
-        ScreenCaptureSession::start_with_rate(
+        ScreenCaptureSession::start_with_backend_rate(
             monitor_index as usize,
             with_cursor,
             force_dxgi,
@@ -2557,6 +2643,60 @@ mod tests {
     }
 
     #[test]
+    fn prepare_session_accepts_clamped_negotiated_fps() {
+        let state = RemoteWardHost::new(HostConfig {
+            auth_token: 42,
+            ..HostConfig::default()
+        })
+        .state();
+        let slot = Mutex::new(Pipeline::default());
+        let src = SocketAddr::from(([127, 0, 0, 1], 8080));
+        // Out-of-range client FPS (240 / 10) is clamped by negotiate_client_fps to 144 / 15
+        // and must NOT be rejected with "invalid frame rate" by prepare_session.
+        for requested in [240u32, 10u32] {
+            let clamped = negotiate_client_fps(requested, 60);
+            let h = core_protocol::ClientHello {
+                client_token: 42,
+                target_fps: requested,
+                ..Default::default()
+            };
+            assert_eq!(
+                prepare_session(
+                    &state,
+                    &slot,
+                    &h,
+                    src,
+                    42,
+                    clamped,
+                    (Some(10_000), StreamSize::Native)
+                ),
+                Err("waiting for capture device"),
+                "clamped FPS {} (from {}) should pass FPS validation",
+                clamped,
+                requested
+            );
+        }
+        // Invalid un-clamped FPS passed directly is still rejected.
+        let h = core_protocol::ClientHello {
+            client_token: 42,
+            target_fps: 60,
+            ..Default::default()
+        };
+        assert_eq!(
+            prepare_session(
+                &state,
+                &slot,
+                &h,
+                src,
+                42,
+                5,
+                (Some(10_000), StreamSize::Native)
+            ),
+            Err("invalid frame rate")
+        );
+    }
+
+    #[test]
     fn codec_selection_requires_both_peers() {
         let mut h = core_protocol::ClientHello {
             preferred_codec: Some(VideoCodec::HEVC),
@@ -2580,14 +2720,23 @@ mod tests {
 
     #[test]
     fn ping_only_answers_for_the_current_session_and_endpoint() {
-        let host = RemoteWardHost::new(HostConfig { auth_token: 42, ..HostConfig::default() });
+        let host = RemoteWardHost::new(HostConfig {
+            auth_token: 42,
+            ..HostConfig::default()
+        });
         let state = host.state();
         let addr = "127.0.0.1:31000".parse().unwrap();
         let other_port = "127.0.0.1:31001".parse().unwrap();
         *state.client_control_endpoint.write() = Some(addr);
         state.session_id.store(10, Ordering::Release);
-        assert!(matches!(active_pong(&state, addr, 10, 4, 17),
-            Some(ControlMessage::Pong { session_id: 10, sequence: 4, send_timestamp_us: 17 })));
+        assert!(matches!(
+            active_pong(&state, addr, 10, 4, 17),
+            Some(ControlMessage::Pong {
+                session_id: 10,
+                sequence: 4,
+                send_timestamp_us: 17
+            })
+        ));
         assert!(active_pong(&state, other_port, 10, 4, 17).is_none());
         assert!(active_pong(&state, addr, 9, 4, 17).is_none());
         assert!(active_pong(&state, addr, 0, 4, 17).is_none());
@@ -2777,48 +2926,6 @@ mod tests {
         assert!(!is_exact_endpoint(Some(client_a), client_a_other_port));
         assert!(!is_exact_endpoint(Some(client_a), client_b));
         assert!(!is_exact_endpoint(None, client_a));
-    }
-
-    #[test]
-    fn test_audio_pcm_chunking_limits_and_alignment() {
-        // 4096 байт PCM (1024 стереосэмпла) должны разбиться на фрагменты <= 1360 байт (кратные 4)
-        let pcm: Vec<u8> = (0..4096u32).map(|i| (i & 0xFF) as u8).collect();
-        let mut seq = 0u32;
-        let mut packets: Vec<Vec<u8>> = Vec::new();
-
-        send_audio_pcm_chunked(0x1234_5678, &mut seq, 999_000, &pcm, |dgram| {
-            packets.push(dgram.to_vec());
-        });
-
-        assert_eq!(packets.len(), 4); // 1360 + 1360 + 1360 + 16 = 4096
-        assert_eq!(seq, 4);
-
-        let mut reassembled = Vec::new();
-        for (idx, pkt) in packets.iter().enumerate() {
-            assert!(
-                pkt.len() <= core_protocol::DatagramHeader::SIZE + MAX_AUDIO_CHUNK_BYTES,
-                "Аудиопакет #{} превышает лимит 1400 байт: {}",
-                idx,
-                pkt.len()
-            );
-            let (hdr, payload) =
-                core_protocol::DatagramHeader::parse(pkt).expect("valid audio datagram");
-            assert_eq!(hdr.get_session_id(), 0x1234_5678);
-            assert_eq!(
-                hdr.get_channel().unwrap(),
-                core_protocol::ChannelId::AudioHostToClient
-            );
-            assert!(payload.len() <= 1360);
-            assert_eq!(payload.len() % 4, 0);
-            reassembled.extend_from_slice(payload);
-        }
-        assert_eq!(reassembled, pcm);
-
-        // Нулевая сессия или хвост < 4 байт не должны отправляться
-        let mut zero_calls = 0usize;
-        send_audio_pcm_chunked(0, &mut seq, 1, &pcm, |_| zero_calls += 1);
-        send_audio_pcm_chunked(1, &mut seq, 1, &[1, 2, 3], |_| zero_calls += 1);
-        assert_eq!(zero_calls, 0);
     }
 
     #[test]

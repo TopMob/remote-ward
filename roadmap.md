@@ -320,3 +320,9 @@ Use the linked mechanisms as design inputs. Resolve moving branches to a specifi
 - Android client connecting to Windows, Android host streaming to a PC and mobile-to-mobile sessions.
 - macOS, iOS, browser clients, generic cross-platform media frameworks and platform parity work.
 - Multi-viewer sessions, cloud relays, fleet orchestration and unrelated product expansion.
+
+## Реализация P1
+
+- На хосте хранится собственная копия последней текстуры. Запрос обновления при статичном рабочем столе обрабатывает supervisor. Поток кодировщика получает только собственные поверхности.
+- Клиент ждёт опоздавшие опорные кадры до 50 мс, максимум 8 кадров. После истечения окна запрашивает IDR. Таймауты клиента и хоста составляют 12 и 15 с. Пять попыток переподключения сбрасываются только после показа видео.
+- Оба направления звука используют Opus LowDelay, стерео 48 кГц, 10 мс, CBR 96 кбит/с. Бюджет видео уменьшается на стоимость включённых аудиопотоков с заголовками. Начальная буферизация 20 мс с ограничением ожидания 15 мс. Для сборки libopus нужен CMake. Обновлять обе стороны вместе.

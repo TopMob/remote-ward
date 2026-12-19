@@ -391,7 +391,8 @@ impl VirtualMicPlayer {
                 .GetMixFormat()
                 .map_err(|e| format!("GetMixFormat('{dev_name}'): {e}"))?;
             let _mix_guard = CoTaskMemGuard(mix_ptr as *mut std::ffi::c_void);
-            let device_fmt = parse_wave_format(mix_ptr).map_err(|e| format!("parse_wave_format: {e}"))?;
+            let device_fmt =
+                parse_wave_format(mix_ptr).map_err(|e| format!("parse_wave_format: {e}"))?;
 
             let canonical_wfx = WAVEFORMATEX {
                 wFormatTag: WAVE_FORMAT_PCM_TAG,
@@ -422,7 +423,8 @@ impl VirtualMicPlayer {
                 audio_client
                     .Initialize(
                         AUDCLNT_SHAREMODE_SHARED,
-                        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                         buffer_duration,
                         0,
                         mix_ptr,
@@ -452,7 +454,7 @@ impl VirtualMicPlayer {
                 let _ = tx.send(Ok(dev_name));
             }
 
-            let mut last_data_at = Instant::now();
+            let mut playback = crate::audio::Playback::default();
             while is_running.load(Ordering::Relaxed) {
                 let padding = match audio_client.GetCurrentPadding() {
                     Ok(p) => p,
@@ -460,21 +462,26 @@ impl VirtualMicPlayer {
                 };
                 let available = buffer_frames.saturating_sub(padding);
                 if available > 0 {
-                    let mut q = queue.lock();
-                    if !q.is_empty() {
-                        last_data_at = Instant::now();
-                        let frames_to_write = available;
-                        if let Ok(ptr) = render_client.GetBuffer(frames_to_write) {
-                            let byte_len = (frames_to_write as usize) * active_fmt.block_align;
-                            let dst = std::slice::from_raw_parts_mut(ptr, byte_len);
-                            write_pcm_frames(&mut q, dst, active_fmt);
-                            let _ = render_client.ReleaseBuffer(frames_to_write, 0);
+                    let n = playback.render(
+                        &mut queue.lock(),
+                        available,
+                        active_fmt.sample_rate,
+                        Instant::now(),
+                    );
+                    if n > 0 {
+                        let Ok(ptr) = render_client.GetBuffer(n) else {
+                            break;
+                        };
+                        if ptr.is_null() {
+                            break;
                         }
-                    } else if last_data_at.elapsed() > Duration::from_millis(60) {
-                        if let Ok(ptr) = render_client.GetBuffer(available) {
-                            let byte_len = (available as usize) * active_fmt.block_align;
-                            std::ptr::write_bytes(ptr, 0, byte_len);
-                            let _ = render_client.ReleaseBuffer(available, 0);
+                        let dst = std::slice::from_raw_parts_mut(
+                            ptr,
+                            n as usize * active_fmt.block_align,
+                        );
+                        write_pcm_frames(&mut playback.samples, dst, active_fmt);
+                        if render_client.ReleaseBuffer(n, 0).is_err() {
+                            break;
                         }
                     }
                 }
@@ -502,8 +509,12 @@ mod tests {
 
     #[test]
     fn detects_virtual_cable_names() {
-        assert!(is_virtual_cable_name("CABLE Input (VB-Audio Virtual Cable)"));
-        assert!(is_virtual_cable_name("VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)"));
+        assert!(is_virtual_cable_name(
+            "CABLE Input (VB-Audio Virtual Cable)"
+        ));
+        assert!(is_virtual_cable_name(
+            "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)"
+        ));
         assert!(!is_virtual_cable_name("Speakers (Realtek(R) Audio)"));
     }
 }

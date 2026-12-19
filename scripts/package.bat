@@ -12,7 +12,7 @@ echo ===================================================
 echo     Remote-Ward Production Release Packaging
 echo ===================================================
 echo [1/5] Building workspace in release mode...
-cargo build --release --workspace
+call "scripts\build-release.bat" --workspace
 if %ERRORLEVEL% neq 0 (
     echo [ERROR] Release build failed!
     pause
@@ -36,8 +36,6 @@ copy /y "%SRC_BIN_DIR%\host-server.exe" "%DIST_DIR%\" >nul
 if errorlevel 1 exit /b 1
 copy /y "%ROOT_DIR%\launcher.bat" "%DIST_DIR%\" >nul
 if errorlevel 1 exit /b 1
-copy /y "%ROOT_DIR%\host.bat" "%DIST_DIR%\" >nul
-if errorlevel 1 exit /b 1
 copy /y "%ROOT_DIR%\readme.md" "%DIST_DIR%\" >nul
 if errorlevel 1 exit /b 1
 if not exist "%DIST_DIR%\scripts" mkdir "%DIST_DIR%\scripts"
@@ -47,6 +45,8 @@ copy /y "%ROOT_DIR%\scripts\setup_sudovda.ps1" "%DIST_DIR%\scripts\" >nul
 if errorlevel 1 exit /b 1
 
 echo [4/5] Verifying packaged binaries...
+:: Let Windows PowerShell resolve its own modules when called from PowerShell 7.
+set "PSModulePath="
 powershell -NoProfile -Command ^
     "$ErrorActionPreference = 'Stop'; " ^
     "$clientExe = Join-Path $env:DIST_DIR 'client-app.exe'; " ^

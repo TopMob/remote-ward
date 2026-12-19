@@ -22,7 +22,7 @@ if exist "client-app.exe" (
                 echo [Remote-Ward] Opening running client...
             ) else (
                 echo [Remote-Ward] Checking/building release binary...
-                cargo build --release -p client-app
+                call "scripts\build-release.bat" -p client-app
                 if !ERRORLEVEL! neq 0 (
                     echo [Remote-Ward] ERROR: Build failed.
                     pause

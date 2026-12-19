@@ -33,7 +33,7 @@ struct MessageVisitor {
 impl tracing::field::Visit for MessageVisitor {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
         if field.name() == "message" {
-            self.message = format!("{:?}", value);
+            self.message = format!("{value:?} {}", self.message).trim_end().to_owned();
         } else if self.message.is_empty() {
             self.message = format!("{}={:?}", field.name(), value);
         } else {
@@ -44,7 +44,7 @@ impl tracing::field::Visit for MessageVisitor {
 
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
         if field.name() == "message" {
-            self.message = value.to_string();
+            self.message = format!("{value} {}", self.message).trim_end().to_owned();
         } else if self.message.is_empty() {
             self.message = format!("{}={}", field.name(), value);
         } else {
@@ -73,5 +73,22 @@ impl<S: Subscriber> Layer<S> for InAppLogLayer {
             target: meta.target().to_string(),
             message: visitor.message,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn logs_include_structured_context() {
+        use tracing_subscriber::prelude::*;
+        let sub = tracing_subscriber::registry().with(super::InAppLogLayer);
+        tracing::subscriber::with_default(sub, || {
+            tracing::warn!(session_id = 1234, codec = "AVC", "context test")
+        });
+        assert!(super::snapshot_logs()
+            .iter()
+            .any(|e| e.message.contains("context test")
+                && e.message.contains("session_id=1234")
+                && e.message.contains("AVC")));
     }
 }

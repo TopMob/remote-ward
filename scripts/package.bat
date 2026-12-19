@@ -41,6 +41,8 @@ if errorlevel 1 exit /b 1
 copy /y "%ROOT_DIR%\readme.md" "%DIST_DIR%\" >nul
 if errorlevel 1 exit /b 1
 if not exist "%DIST_DIR%\scripts" mkdir "%DIST_DIR%\scripts"
+copy /y "%ROOT_DIR%\LICENSE-*" "%DIST_DIR%\" >nul || exit /b 1
+copy /y "%ROOT_DIR%\scripts\setup_vbcable.ps1" "%DIST_DIR%\scripts\" >nul || exit /b 1
 copy /y "%ROOT_DIR%\scripts\setup_sudovda.ps1" "%DIST_DIR%\scripts\" >nul
 if errorlevel 1 exit /b 1
 

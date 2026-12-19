@@ -17,6 +17,9 @@ use host_input::WindowsInputInjector;
 type FrameCallback = host_capture::OnBackendFrameCallback;
 
 pub struct HostConfig {
+    pub bind_ip: std::net::IpAddr,
+    pub stun: bool,
+    pub lan_discovery: bool,
     pub clipboard: bool,
     pub video_port: u16,
     pub control_port: u16,
@@ -58,6 +61,13 @@ impl HostConfig {
     /// 1) `REMOTE_WARD_TOKEN` из переменных окружения (16-символьный hex, `0x`-hex или десятичный, != 0);
     /// 2) поле `auth_token` из `remote_ward_config.json`, если файл существует и значение != 0;
     /// 3) криптостойкая генерация ненулевого `u64` через `getrandom::getrandom`.
+    pub fn config_path() -> std::path::PathBuf {
+        std::env::var_os("APPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Remote-Ward")
+            .join("remote_ward_config.json")
+    }
     pub fn resolve_auth_token() -> u64 {
         if let Ok(env_val) = std::env::var("REMOTE_WARD_TOKEN") {
             if let Some(token) = Self::parse_auth_token_str(&env_val) {
@@ -65,7 +75,7 @@ impl HostConfig {
             }
         }
 
-        if let Ok(content) = std::fs::read_to_string("remote_ward_config.json") {
+        if let Ok(content) = std::fs::read_to_string(Self::config_path()) {
             if let Some(token) = parse_auth_token_from_json(&content) {
                 return token;
             }
@@ -79,6 +89,9 @@ impl HostConfig {
 impl Default for HostConfig {
     fn default() -> Self {
         Self {
+            bind_ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
+            stun: false,
+            lan_discovery: true,
             video_port: 48000,
             control_port: 48001,
             bitrate_kbps: 45_000, // 45 Мбит/с для кристальной четкости в динамике без "мыла"
@@ -175,6 +188,9 @@ fn prepare_session(
         || hello.dpi_scale <= 0.0
     {
         return Err("invalid display");
+    }
+    if expected_token == 0 || !constant_time_eq_u64(expected_token, hello.client_token) {
+        return Err("invalid token");
     }
     let _guard = state.session_lifecycle_lock.lock();
     if !state.is_running.load(Ordering::Acquire) {
@@ -367,9 +383,13 @@ impl RemoteWardHost {
 
         // 1. Создаем сокет для управления и ввода с оптимизацией буферов и QoS DSCP
         let control_socket =
-            Arc::new(UdpSocket::bind(format!("0.0.0.0:{}", self.config.control_port)).await?);
+            Arc::new(UdpSocket::bind((self.config.bind_ip, self.config.control_port)).await?);
         let video_socket_raw =
-            std::net::UdpSocket::bind(format!("0.0.0.0:{}", self.config.video_port))?;
+            std::net::UdpSocket::bind((self.config.bind_ip, self.config.video_port))?;
+        let _console = crate::virtual_display::ConsoleGuard::install()
+            .map_err(|e| tracing::debug!(%e,"console handler unavailable"))
+            .ok();
+        tokio::task::spawn_blocking(crate::virtual_display::recover_orphan).await??;
         core_transport::optimize_udp_socket(&control_socket);
         tracing::info!(
             "Управляющий сокет (Control & Input) слушает на порту {} с QoS DSCP 46",
@@ -379,11 +399,15 @@ impl RemoteWardHost {
         // Определение публичного адреса хоста через STUN без конкуренции на recv_from(control_socket):
         // задача только отправляет STUN Binding Request, а ответ читает единый цикл control_task
         let (stun_request, stun_tx_id) = core_transport::build_binding_request();
+        let use_stun = self.config.stun;
         let stun_task = {
             let stun_socket = Arc::clone(&control_socket);
             let public_endpoint_state = Arc::clone(&self.state.public_endpoint);
             let is_running_stun = Arc::clone(&self.state.is_running);
             tokio::spawn(async move {
+                if !use_stun {
+                    return;
+                }
                 for &server in core_transport::DEFAULT_STUN_SERVERS {
                     if !is_running_stun.load(Ordering::Relaxed)
                         || public_endpoint_state.read().is_some()
@@ -409,6 +433,8 @@ impl RemoteWardHost {
         };
 
         // Фоновая рассылка UDP-маяков (LAN Discovery) для мгновенного обнаружения лаунчером клиента
+        let lan_discovery = self.config.lan_discovery;
+        let bind_ip = self.config.bind_ip;
         let discovery_task = {
             let is_running_discovery = Arc::clone(&self.state.is_running);
             let control_port = self.config.control_port;
@@ -419,7 +445,10 @@ impl RemoteWardHost {
             let gpu_name_beacon = gpu_name.clone();
 
             tokio::spawn(async move {
-                let broadcast_sock = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+                if !lan_discovery {
+                    return;
+                }
+                let broadcast_sock = match tokio::net::UdpSocket::bind((bind_ip, 0)).await {
                     Ok(s) => {
                         let _ = s.set_broadcast(true);
                         s
@@ -432,9 +461,13 @@ impl RemoteWardHost {
 
                 let computer_name =
                     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "RemoteWard-Host".to_string());
-                let local_ip = core_transport::get_local_ip()
-                    .map(|ip| ip.to_string())
-                    .unwrap_or_else(|| "127.0.0.1".to_string());
+                let local_ip = if bind_ip.is_unspecified() {
+                    core_transport::get_local_ip()
+                } else {
+                    Some(bind_ip)
+                }
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "127.0.0.1".to_string());
                 let broadcast_targets = get_broadcast_targets(&local_ip);
 
                 // Отдельный сокет, привязанный к физическому LAN IP, чтобы broadcast-пакеты
@@ -495,7 +528,8 @@ impl RemoteWardHost {
         // 2. Создаем сокет для видеопотока с отключенным SIO_UDP_CONNRESET, буферами 4 МБ и QoS DSCP 34 (AF41)
         let _ = video_socket_raw.set_read_timeout(Some(Duration::from_millis(200)));
         core_transport::optimize_std_udp_socket(&video_socket_raw);
-        let video_socket = Arc::new(video_socket_raw);
+        let control_socket = Arc::new(core_transport::secure::Control::server(control_socket));
+        let video_socket = control_socket.media(video_socket_raw);
         tracing::info!(
             "Видеосокет (UDP Stream) открыт на порту {} с SIO_UDP_CONNRESET=off, буфером 4 МБ и QoS DSCP 34 (AF41)",
             self.config.video_port
@@ -632,10 +666,12 @@ impl RemoteWardHost {
             let mut last_abr_keyframe = Instant::now() - ABR_KEYFRAME_COOLDOWN;
             let expected_token = self.config.auth_token;
             tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
+                let mut buf = [0u8; 4120];
+                let mut plain = [0; 4096];
+                let mut input_sequence = None;
                 while state.is_running.load(Ordering::Relaxed) {
                     let recv_res = tokio::select! {
-                        res = socket.recv_from(&mut buf) => res,
+                        res = socket.raw.recv_from(&mut buf) => res,
                         _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
                     };
                     match recv_res {
@@ -649,7 +685,7 @@ impl RemoteWardHost {
                             }
 
                             // 0. Если STUN-ответ ещё не получен, проверяем STUN Binding Response
-                            if state.public_endpoint.read().is_none() {
+                            if use_stun && state.public_endpoint.read().is_none() {
                                 if let Ok(public_addr) =
                                     core_transport::parse_binding_response(data, &stun_tx_id)
                                 {
@@ -671,6 +707,12 @@ impl RemoteWardHost {
                                 }
                             }
 
+                            let Some(n) =
+                                socket.incoming(src, expected_token, data, &mut plain).await
+                            else {
+                                continue;
+                            };
+                            let data = &plain[..n];
                             // 1. Проверяем пакеты ввода (MSG_TYPE_INPUT)
                             // Пакеты ввода поступают по управляющему сокету клиента: проверяем точный SocketAddr,
                             // активный session_id != 0 и совпадение session_id пакета ДО обновления last_client_activity.
@@ -685,6 +727,17 @@ impl RemoteWardHost {
                                     if active_sid != 0 {
                                         if let Ok(mut input_pkt) = InputPacket::from_packet(data) {
                                             if input_pkt.session_id == active_sid {
+                                                if input_sequence.is_some_and(|(sid, seq)| {
+                                                    sid == active_sid
+                                                        && !core_transport::is_newer_frame(
+                                                            input_pkt.sequence,
+                                                            seq,
+                                                        )
+                                                }) {
+                                                    continue;
+                                                }
+                                                input_sequence =
+                                                    Some((active_sid, input_pkt.sequence));
                                                 *state.last_client_activity.lock() = Instant::now();
                                                 if let core_protocol::InputEvent::MouseMoveAbsolute { x, y } = &mut input_pkt.event {
                                                     let size = *state.stream_size.read();
@@ -739,6 +792,14 @@ impl RemoteWardHost {
                                     ControlMessage::ClientHello(hello)
                                     | ControlMessage::ClientHelloWithSize { hello, .. }
                                     | ControlMessage::ClientHelloWithRate { hello, .. } => {
+                                        if expected_token == 0
+                                            || !constant_time_eq_u64(
+                                                hello.client_token,
+                                                expected_token,
+                                            )
+                                        {
+                                            continue;
+                                        }
                                         let session_state = Arc::clone(&state);
                                         let slot = Arc::clone(&control_video);
                                         let request = hello.clone();
@@ -780,6 +841,7 @@ impl RemoteWardHost {
                                             }
                                         };
 
+                                        socket.activate(src);
                                         tracing::info!(
                                             "Клиент подключился: {} (v{}) с адреса {} [session_id={}]",
                                             hello.client_name,
@@ -895,12 +957,13 @@ impl RemoteWardHost {
                                     } if share && is_authorized_session => {
                                         if clip_sid != active_sid {
                                             clip_sid = active_sid;
-                                            clip = Some(crate::clipboard::Exchange::new());
+                                            clip =
+                                                Some(crate::clipboard::SharedExchange::default());
                                         }
                                         if let Some(exchange) = clip.as_mut() {
-                                            exchange.receive(serial, ack, text);
+                                            exchange.receive(serial, ack, text).await;
                                             if let Ok(bytes) =
-                                                exchange.packet(active_sid).to_packet()
+                                                exchange.packet(active_sid).await.to_packet()
                                             {
                                                 let _ = socket.send_to(&bytes, src).await;
                                             }
@@ -1251,7 +1314,6 @@ impl RemoteWardHost {
         let video_sender_thread = std::thread::Builder::new()
             .name("video-sender".into())
             .spawn(move || {
-                let _timer = core_transport::ScopedTimerPeriod::set(1);
                 while is_running_sender.load(Ordering::Relaxed) {
                     match sender_rx.blocking_recv() {
                         Some(frame) => {
@@ -1475,7 +1537,7 @@ impl RemoteWardHost {
                 self.state.is_running.store(false, Ordering::SeqCst);
                 self.input_injector.release_all();
                 capture_paused.store(true, Ordering::SeqCst);
-                video.lock().reset();
+                reset_video(&video).await;
                 drop(on_frame);
                 drop(sender_tx);
                 shutdown_tasks_and_threads(
@@ -1518,6 +1580,7 @@ impl RemoteWardHost {
         let control_socket_ack = Arc::clone(&control_socket);
         let virtual_display = Arc::new(parking_lot::Mutex::new(VirtualDisplayManager::default()));
 
+        let mut timer = None;
         loop {
             let should_stop = tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
@@ -1597,6 +1660,11 @@ impl RemoteWardHost {
                 }
                 last_wake_pulse = Instant::now();
             }
+            if active_sid_now != 0 {
+                timer.get_or_insert_with(|| core_transport::ScopedTimerPeriod::set(1));
+            } else {
+                timer.take();
+            }
             if active_sid_now == 0 {
                 if let Some(mut slot) = video.try_lock() {
                     if supervisor_state.session_id.load(Ordering::Acquire) == 0 {
@@ -1615,7 +1683,7 @@ impl RemoteWardHost {
                     "Сессия клиента завершена при активном виртуальном дисплее — восстанавливаем физические мониторы..."
                 );
                 capture_paused.store(true, Ordering::SeqCst);
-                video.lock().reset();
+                reset_video(&video).await;
                 stop_capture_blocking(capture_session.take()).await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -1682,7 +1750,7 @@ impl RemoteWardHost {
                     }
 
                     capture_paused.store(true, Ordering::SeqCst);
-                    video.lock().reset();
+                    reset_video(&video).await;
                     stop_capture_blocking(capture_session.take()).await;
                     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -1820,7 +1888,7 @@ impl RemoteWardHost {
                 );
 
                 capture_paused.store(true, Ordering::SeqCst);
-                video.lock().reset();
+                reset_video(&video).await;
                 stop_capture_blocking(capture_session.take()).await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 capture_paused.store(false, Ordering::SeqCst);
@@ -1889,7 +1957,7 @@ impl RemoteWardHost {
                 // Сначала приостанавливаем обработку кадров и сбрасываем кодировщик, пока D3D11 устройство и
                 // текстуры активной сессии захвата ещё живы (иначе nvEncUnregisterResource попадёт на освобождённые ресурсы)
                 capture_paused.store(true, Ordering::SeqCst);
-                video.lock().reset();
+                reset_video(&video).await;
                 stop_capture_blocking(capture_session.take()).await;
 
                 // Даем 50 мс для полного завершения потока WGC и освобождения ресурсов GPU
@@ -2082,7 +2150,7 @@ impl RemoteWardHost {
         // Явный порядок остановки: сначала запрещаем создание новых сессий кодирования и уничтожаем
         // текущий кодировщик ДО остановки capture_session (чтобы не зависеть от обратного порядка Drop).
         capture_paused.store(true, Ordering::SeqCst);
-        video.lock().reset();
+        reset_video(&video).await;
         stop_capture_blocking(capture_session.take()).await;
         if virtual_display.lock().is_virtual_active() {
             let vd_shutdown = Arc::clone(&virtual_display);
@@ -2145,84 +2213,17 @@ fn generate_nonzero_random_u64() -> Result<u64, String> {
     Err("CSPRNG repeatedly produced zero".to_string())
 }
 
-/// Извлекает ненулевое поле `"auth_token"` (число `u64` или строку) из JSON-конфига без внешних зависимостей.
 fn parse_auth_token_from_json(content: &str) -> Option<u64> {
-    let bytes = content.as_bytes();
-    let mut i = 0;
-
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            let start = i + 1;
-            i += 1;
-            let mut escaped = false;
-            while i < bytes.len() {
-                if escaped {
-                    escaped = false;
-                } else if bytes[i] == b'\\' {
-                    escaped = true;
-                } else if bytes[i] == b'"' {
-                    break;
-                }
-                i += 1;
-            }
-            if i >= bytes.len() {
-                break;
-            }
-            let key = &content[start..i];
-            i += 1;
-
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-
-            if i < bytes.len() && bytes[i] == b':' {
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-
-                if key == "auth_token" && i < bytes.len() {
-                    if bytes[i] == b'"' {
-                        let val_start = i + 1;
-                        i += 1;
-                        let mut val_escaped = false;
-                        while i < bytes.len() {
-                            if val_escaped {
-                                val_escaped = false;
-                            } else if bytes[i] == b'\\' {
-                                val_escaped = true;
-                            } else if bytes[i] == b'"' {
-                                break;
-                            }
-                            i += 1;
-                        }
-                        if i < bytes.len() {
-                            return HostConfig::parse_auth_token_str(&content[val_start..i]);
-                        }
-                        return None;
-                    } else {
-                        let val_start = i;
-                        while i < bytes.len() && bytes[i].is_ascii_digit() {
-                            i += 1;
-                        }
-                        if i > val_start {
-                            if let Ok(v) = content[val_start..i].parse::<u64>() {
-                                return (v != 0).then_some(v);
-                            }
-                        }
-                        return None;
-                    }
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-    None
+    let obj: serde_json::Value = serde_json::from_str(content).ok()?;
+    let token = obj
+        .get("host_auth_token")
+        .or_else(|| obj.get("auth_token"))?;
+    token
+        .as_u64()
+        .filter(|n| *n != 0)
+        .or_else(|| HostConfig::parse_auth_token_str(token.as_str()?))
 }
 
-/// Строгая проверка точного совпадения `SocketAddr` (IP + порт).
-#[inline]
 fn active_pong(
     state: &ServerState,
     src: SocketAddr,
@@ -2311,6 +2312,13 @@ fn get_broadcast_targets(local_ip: &str) -> Vec<SocketAddr> {
         )));
     }
     targets
+}
+
+async fn reset_video(video: &Arc<Mutex<Pipeline>>) {
+    let video = video.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || video.lock().reset()).await {
+        tracing::error!(%e,"encoder reset");
+    }
 }
 
 fn video_budget(state: &ServerState) -> u32 {
@@ -2421,7 +2429,7 @@ async fn start_capture_after_topology_change(
 
 async fn send_privacy_ack(
     state: &ServerState,
-    socket: &UdpSocket,
+    socket: &core_transport::secure::Control,
     session_id: u64,
     enabled: bool,
     width: u32,

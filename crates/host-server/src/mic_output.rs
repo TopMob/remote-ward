@@ -498,7 +498,13 @@ impl Drop for VirtualMicPlayer {
     fn drop(&mut self) {
         self.is_running.store(false, Ordering::Relaxed);
         if let Some(handle) = self.thread_handle.take() {
-            let _ = handle.join();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_blocking(move || {
+                    let _ = handle.join();
+                });
+            } else {
+                let _ = handle.join();
+            }
         }
     }
 }

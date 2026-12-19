@@ -65,6 +65,9 @@ impl Binding {
     }
 }
 
+fn default_bind() -> String {
+    "0.0.0.0".into()
+}
 fn default_true() -> bool {
     true
 }
@@ -110,14 +113,23 @@ pub struct AppConfig {
     #[serde(default)]
     pub mic_auto_enable: bool,
     #[serde(default)]
-    pub auth_token: u64,
+    #[serde(alias = "auth_token")]
+    pub host_auth_token: u64,
+    #[serde(default)]
+    pub client_tokens: std::collections::BTreeMap<String, u64>,
+    #[serde(default = "default_bind")]
+    pub bind_address: String,
+    #[serde(default)]
+    pub stun: bool,
+    #[serde(default = "default_true")]
+    pub lan_discovery: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            last_host_ip: "192.168.1.4".to_string(),
-            recent_ips: vec!["192.168.1.4".to_string(), "127.0.0.1".to_string()],
+            last_host_ip: String::new(),
+            recent_ips: vec![],
             quality_preset: "Ultra (45 Mbps, 60 FPS)".to_string(),
             stream_size: core_protocol::StreamSize::Native,
             target_fps: 60,
@@ -136,7 +148,11 @@ impl Default for AppConfig {
             monitor_binding: None,
             menu_key: 0,
             monitor_key: 0,
-            auth_token: 0,
+            host_auth_token: 0,
+            client_tokens: Default::default(),
+            bind_address: default_bind(),
+            stun: false,
+            lan_discovery: true,
         }
     }
 }
@@ -205,7 +221,7 @@ impl AppConfig {
         })
     }
     pub fn config_path() -> PathBuf {
-        PathBuf::from("remote_ward_config.json")
+        host_server::HostConfig::config_path()
     }
 
     /// Приводит числовые параметры конфигурации к допустимым безопасным диапазонам.
@@ -223,19 +239,28 @@ impl AppConfig {
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        let mut config = Self::load_from_path(&path);
+        let mut config = if !path.exists()
+            && std::path::Path::new("remote_ward_config.json").is_file()
+        {
+            let mut legacy = Self::load_from_path(std::path::Path::new("remote_ward_config.json"));
+            // A legacy token might belong to a remote peer. Generate a fresh host identity.
+            legacy.host_auth_token = 0;
+            legacy
+        } else {
+            Self::load_from_path(&path)
+        };
 
         if let Ok(env_raw) = std::env::var("REMOTE_WARD_TOKEN") {
             if let Some(env_token) = host_server::HostConfig::parse_auth_token_str(&env_raw) {
-                config.auth_token = env_token;
+                config.host_auth_token = env_token;
                 return config;
             }
             tracing::warn!("Игнорируется некорректное или нулевое значение REMOTE_WARD_TOKEN");
         }
 
-        if config.auth_token == 0 {
-            config.auth_token = host_server::HostConfig::resolve_auth_token();
-            if config.auth_token != 0 {
+        if config.host_auth_token == 0 {
+            config.host_auth_token = host_server::HostConfig::resolve_auth_token();
+            if config.host_auth_token != 0 {
                 config.save();
             }
         }
@@ -274,6 +299,12 @@ impl AppConfig {
 
     pub fn save(&self) {
         let path = Self::config_path();
+        if let Some(dir) = path.parent() {
+            if let Err(e) = fs::create_dir_all(dir) {
+                tracing::error!(%e,"config directory");
+                return;
+            }
+        }
         self.save_to_path(&path);
     }
 
@@ -410,6 +441,19 @@ mod tests {
     }
 
     #[test]
+    fn separate_target_credentials_roundtrip() {
+        let mut cfg = AppConfig {
+            host_auth_token: 42,
+            ..Default::default()
+        };
+        cfg.client_tokens.insert("host:48001".into(), 123);
+        let text = serde_json::to_string(&cfg).unwrap();
+        let loaded: AppConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(loaded.host_auth_token, 42);
+        assert_eq!(loaded.client_tokens["host:48001"], 123);
+        assert!(!loaded.stun);
+    }
+    #[test]
     fn legacy_config_does_not_enable_host_autostart() {
         let mut saved = serde_json::to_value(AppConfig::default()).unwrap();
         saved.as_object_mut().unwrap().remove("autostart_host");
@@ -466,7 +510,7 @@ mod tests {
         assert_eq!(reloaded.bitrate_mbps, 100);
         assert_eq!(reloaded.target_fps, 144);
         assert_eq!(reloaded.cas_sharpening, 1.0);
-        assert_eq!(reloaded.auth_token, 42);
+        assert_eq!(reloaded.host_auth_token, 42);
 
         let _ = fs::remove_dir_all(&dir);
     }

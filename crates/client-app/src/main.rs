@@ -5,7 +5,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let _timer = core_transport::ScopedTimerPeriod::set(1);
+    host_server::init_dpi();
 
     tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new(

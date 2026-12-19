@@ -179,6 +179,7 @@ pub trait PrivacyDisplayDriver: Send {
         spec: VirtualDisplaySpec,
     ) -> Result<VirtualOutputId, String>;
     fn remove_virtual_display(&mut self);
+    fn preserve_display(&mut self) {}
     fn query_active_topology(&self) -> Result<DisplayTopologySnapshot, String>;
     fn query_all_paths(&self) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, String>;
     fn apply_virtual_only(
@@ -228,8 +229,8 @@ struct ActiveSudoVdaSession {
     keepalive_thread: Option<JoinHandle<()>>,
 }
 
-impl ActiveSudoVdaSession {
-    fn stop_and_remove(mut self) {
+impl Drop for ActiveSudoVdaSession {
+    fn drop(&mut self) {
         {
             let (lock, cvar) = &*self.stop_signal;
             if let Ok(mut stop) = lock.lock() {
@@ -415,7 +416,7 @@ impl PrivacyDisplayDriver for SudoVdaDriver {
         spec: VirtualDisplaySpec,
     ) -> Result<VirtualOutputId, String> {
         if let Some(prev) = self.active_session.take() {
-            prev.stop_and_remove();
+            drop(prev);
         }
 
         let handle = Arc::new(Self::open_device()?);
@@ -484,14 +485,20 @@ impl PrivacyDisplayDriver for SudoVdaDriver {
         })
     }
 
+    fn preserve_display(&mut self) {
+        if let Some(session) = self.active_session.take() {
+            *RETAINED.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+        }
+    }
     fn remove_virtual_display(&mut self) {
         if let Some(session) = self.active_session.take() {
-            session.stop_and_remove();
+            drop(session);
         }
+        clear_snapshot();
     }
 
     fn query_active_topology(&self) -> Result<DisplayTopologySnapshot, String> {
-        query_display_config_snapshot(QDC_ONLY_ACTIVE_PATHS)
+        query_display_config(QDC_ONLY_ACTIVE_PATHS, true)
     }
 
     fn query_all_paths(&self) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, String> {
@@ -609,7 +616,13 @@ impl<D: PrivacyDisplayDriver> VirtualDisplayManager<D> {
             return Err("Не найдено активных мониторов для сохранения топологии".to_string());
         }
 
-        let target = self.driver.create_virtual_display(spec)?;
+        let target = match self.driver.create_virtual_display(spec) {
+            Ok(target) => target,
+            Err(e) => {
+                self.driver.remove_virtual_display();
+                return Err(e);
+            }
+        };
 
         let deadline = Instant::now() + TOPOLOGY_WAIT_TIMEOUT;
         let matching_paths = loop {
@@ -641,6 +654,10 @@ impl<D: PrivacyDisplayDriver> VirtualDisplayManager<D> {
                     "Ошибка аварийного отката топологии после сбоя virtual-only: {}",
                     restore_err
                 );
+                self.saved_topology = Some(snapshot);
+                self.active_target = Some(target);
+                self.mode = PrivacyDisplayMode::VirtualActive;
+                return Err(format!("{err}: {restore_err}"));
             }
             self.driver.remove_virtual_display();
             return Err(err);
@@ -655,21 +672,18 @@ impl<D: PrivacyDisplayDriver> VirtualDisplayManager<D> {
     /// Восстанавливает физические мониторы и удаляет виртуальный дисплей.
     pub fn disable_privacy_display(&mut self) -> Result<(), String> {
         if self.mode != PrivacyDisplayMode::VirtualActive {
-            self.driver.remove_virtual_display();
-            self.saved_topology = None;
-            self.active_target = None;
             return Ok(());
         }
-
-        let restore_result = match self.saved_topology.take() {
-            Some(ref snapshot) => self.driver.restore_topology(snapshot),
-            None => Ok(()),
-        };
-
+        let snapshot = self
+            .saved_topology
+            .as_ref()
+            .ok_or("Missing physical display snapshot")?;
+        self.driver.restore_topology(snapshot)?;
         self.driver.remove_virtual_display();
         self.active_target = None;
         self.mode = PrivacyDisplayMode::Physical;
-        restore_result
+        self.saved_topology = None;
+        Ok(())
     }
 }
 
@@ -683,6 +697,7 @@ impl<D: PrivacyDisplayDriver> Drop for VirtualDisplayManager<D> {
     fn drop(&mut self) {
         if self.mode == PrivacyDisplayMode::VirtualActive {
             if let Err(err) = self.disable_privacy_display() {
+                self.driver.preserve_display();
                 tracing::error!(
                     "Ошибка восстановления физических мониторов при завершении VirtualDisplayManager: {}",
                     err
@@ -701,40 +716,185 @@ fn copy_ascii_field(dest: &mut [u8; 14], src: &[u8]) {
 fn query_display_config_snapshot(
     flags: QUERY_DISPLAY_CONFIG_FLAGS,
 ) -> Result<DisplayTopologySnapshot, String> {
-    let mut path_count = 0u32;
-    let mut mode_count = 0u32;
-    // SAFETY: Valid mutable output pointers.
-    let size_status =
-        unsafe { GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) };
-    if size_status.0 != 0 {
-        return Err(format!(
-            "GetDisplayConfigBufferSizes failed with Win32 code {}",
-            size_status.0
-        ));
-    }
+    query_display_config(flags, false)
+}
 
-    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-    // SAFETY: Vectors are allocated with exact `path_count` and `mode_count` capacity.
-    let query_status = unsafe {
-        QueryDisplayConfig(
-            flags,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            None,
-        )
-    };
-    if query_status.0 != 0 {
-        return Err(format!(
-            "QueryDisplayConfig failed with Win32 code {}",
-            query_status.0
-        ));
+// Query directly into zero-initialized, aligned backing storage. The on-disk
+// format is versioned and local to the Windows DisplayConfig ABI.
+static RETAINED: Mutex<Option<ActiveSudoVdaSession>> = Mutex::new(None);
+fn snapshot_path() -> std::path::PathBuf {
+    crate::HostConfig::config_path().with_file_name("physical-v1.bin")
+}
+fn clear_snapshot() {
+    let _ = std::fs::remove_file(snapshot_path());
+}
+fn decode_snapshot(bytes: &[u8]) -> Result<DisplayTopologySnapshot, String> {
+    if bytes.len() < 12 || &bytes[..4] != b"RWD1" {
+        return Err("Invalid topology header".into());
     }
-    paths.truncate(path_count as usize);
-    modes.truncate(mode_count as usize);
-    Ok(DisplayTopologySnapshot { paths, modes })
+    let np = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let nm = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    if !(1..=256).contains(&np)
+        || nm > 1024
+        || bytes.len()
+            != 12
+                + np * size_of::<DISPLAYCONFIG_PATH_INFO>()
+                + nm * size_of::<DISPLAYCONFIG_MODE_INFO>()
+    {
+        return Err("Invalid topology size".into());
+    }
+    let (a, b) = bytes[12..].split_at(np * size_of::<DISPLAYCONFIG_PATH_INFO>());
+    // SAFETY: Both Win32 structures consist solely of integer fields, integer
+    // newtypes and unions. All bit patterns are valid. Sizes were checked above.
+    unsafe {
+        Ok(DisplayTopologySnapshot {
+            paths: a
+                .chunks_exact(size_of::<DISPLAYCONFIG_PATH_INFO>())
+                .map(|x| {
+                    x.as_ptr()
+                        .cast::<DISPLAYCONFIG_PATH_INFO>()
+                        .read_unaligned()
+                })
+                .collect(),
+            modes: b
+                .chunks_exact(size_of::<DISPLAYCONFIG_MODE_INFO>())
+                .map(|x| {
+                    x.as_ptr()
+                        .cast::<DISPLAYCONFIG_MODE_INFO>()
+                        .read_unaligned()
+                })
+                .collect(),
+        })
+    }
+}
+pub fn recover_orphan() -> Result<(), String> {
+    let path = snapshot_path();
+    if !path.exists() {
+        return Ok(());
+    }
+    if path.metadata().map_err(|e| e.to_string())?.len() > 256 * 1024 {
+        return Err("Topology file too large".into());
+    }
+    let saved = decode_snapshot(&std::fs::read(path).map_err(|e| e.to_string())?)?;
+    SudoVdaDriver::new().restore_topology(&saved)?;
+    if let Some(active) = RETAINED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        drop(active);
+    } else if let Ok(handle) = SudoVdaDriver::open_device() {
+        SudoVdaDriver::verify_protocol(handle.0)?;
+        let params = VirtualDisplayRemoveParams {
+            monitor_guid: REMOTE_WARD_MONITOR_GUID,
+        };
+        // The driver can already have timed the orphan out.
+        if let Err(e) = ioctl_in_only(handle.0, IOCTL_REMOVE_VIRTUAL_DISPLAY, &params) {
+            tracing::debug!(%e,"orphan removal");
+        }
+    }
+    clear_snapshot();
+    Ok(())
+}
+unsafe extern "system" fn console_close(kind: u32) -> windows::Win32::Foundation::BOOL {
+    use windows::Win32::System::Console::*;
+    if matches!(
+        kind,
+        CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+    ) {
+        let _ = recover_orphan();
+    }
+    false.into()
+}
+pub struct ConsoleGuard;
+impl ConsoleGuard {
+    pub fn install() -> windows::core::Result<Self> {
+        unsafe {
+            windows::Win32::System::Console::SetConsoleCtrlHandler(Some(console_close), true)?;
+        }
+        Ok(Self)
+    }
+}
+impl Drop for ConsoleGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ =
+                windows::Win32::System::Console::SetConsoleCtrlHandler(Some(console_close), false);
+        }
+    }
+}
+fn query_display_config(
+    flags: QUERY_DISPLAY_CONFIG_FLAGS,
+    save: bool,
+) -> Result<DisplayTopologySnapshot, String> {
+    for _ in 0..5 {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        // SAFETY: Valid mutable output pointers.
+        let size_status =
+            unsafe { GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) };
+        if size_status.0 == 122 {
+            continue;
+        }
+        if size_status.0 != 0 {
+            return Err(format!(
+                "GetDisplayConfigBufferSizes failed with Win32 code {}",
+                size_status.0
+            ));
+        }
+
+        if path_count > 256 || mode_count > 1024 {
+            return Err("Topology too large".into());
+        }
+        let mut paths =
+            vec![0u64; (path_count as usize * size_of::<DISPLAYCONFIG_PATH_INFO>()).div_ceil(8)];
+        let mut modes =
+            vec![0u64; (mode_count as usize * size_of::<DISPLAYCONFIG_MODE_INFO>()).div_ceil(8)];
+        let query_status = unsafe {
+            QueryDisplayConfig(
+                flags,
+                &mut path_count,
+                paths.as_mut_ptr().cast(),
+                &mut mode_count,
+                modes.as_mut_ptr().cast(),
+                None,
+            )
+        };
+        if query_status.0 == 122 {
+            continue;
+        }
+        if query_status.0 != 0 {
+            return Err(format!(
+                "QueryDisplayConfig failed with Win32 code {}",
+                query_status.0
+            ));
+        }
+        let mut bytes = b"RWD1".to_vec();
+        bytes.extend(path_count.to_le_bytes());
+        bytes.extend(mode_count.to_le_bytes());
+        bytes.extend_from_slice(
+            &bytemuck::cast_slice::<u64, u8>(&paths)
+                [..path_count as usize * size_of::<DISPLAYCONFIG_PATH_INFO>()],
+        );
+        bytes.extend_from_slice(
+            &bytemuck::cast_slice::<u64, u8>(&modes)
+                [..mode_count as usize * size_of::<DISPLAYCONFIG_MODE_INFO>()],
+        );
+        let snapshot = decode_snapshot(&bytes)?;
+        if save {
+            use std::{fs, io::Write};
+            let path = snapshot_path();
+            if path.exists() {
+                return Err("Previous topology recovery still pending".into());
+            }
+            fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+            let tmp = path.with_extension("tmp");
+            let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(&bytes)
+                .and_then(|_| f.sync_all())
+                .map_err(|e| e.to_string())?;
+            drop(f);
+            fs::rename(tmp, path).map_err(|e| e.to_string())?;
+        }
+        return Ok(snapshot);
+    }
+    Err("Display topology kept changing".into())
 }
 
 fn same_luid(a: LUID, b: LUID) -> bool {
@@ -907,6 +1067,7 @@ mod tests {
         removed_count: AtomicUsize,
         restored_count: AtomicUsize,
         applied_virtual_count: AtomicUsize,
+        fail_restore: AtomicBool,
         fail_apply_virtual: AtomicBool,
         virtual_available_after_polls: AtomicUsize,
         poll_count: AtomicUsize,
@@ -919,6 +1080,7 @@ mod tests {
                 removed_count: AtomicUsize::new(0),
                 restored_count: AtomicUsize::new(0),
                 applied_virtual_count: AtomicUsize::new(0),
+                fail_restore: AtomicBool::new(false),
                 fail_apply_virtual: AtomicBool::new(false),
                 virtual_available_after_polls: AtomicUsize::new(1),
                 poll_count: AtomicUsize::new(0),
@@ -1014,6 +1176,9 @@ mod tests {
         }
 
         fn restore_topology(&self, snapshot: &DisplayTopologySnapshot) -> Result<(), String> {
+            if self.state.fail_restore.load(Ordering::Acquire) {
+                return Err("restore failed".into());
+            }
             assert_eq!(snapshot.paths.len(), 1);
             assert_eq!(snapshot.paths[0].targetInfo.id, 1);
             self.state.restored_count.fetch_add(1, Ordering::SeqCst);
@@ -1111,6 +1276,21 @@ mod tests {
         assert_eq!(state.removed_count.load(Ordering::SeqCst), 2);
     }
 
+    #[test]
+    fn failed_restore_retains_virtual_and_snapshot_for_retry() {
+        let state = Arc::new(MockState::default());
+        let mut mgr = VirtualDisplayManager::new(MockDriver {
+            state: state.clone(),
+        });
+        mgr.enable_privacy_display(1920, 1080, 60).unwrap();
+        state.fail_restore.store(true, Ordering::Release);
+        assert!(mgr.disable_privacy_display().is_err());
+        assert!(mgr.is_virtual_active());
+        assert_eq!(state.removed_count.load(Ordering::Acquire), 0);
+        state.fail_restore.store(false, Ordering::Release);
+        mgr.disable_privacy_display().unwrap();
+        assert_eq!(state.removed_count.load(Ordering::Acquire), 1);
+    }
     #[test]
     fn privacy_display_rolls_back_if_apply_fails() {
         let state = Arc::new(MockState::default());

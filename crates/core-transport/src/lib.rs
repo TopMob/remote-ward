@@ -2,6 +2,7 @@ pub mod congestion;
 pub mod nack;
 pub mod pacer;
 pub mod reassembler;
+pub mod secure;
 pub mod sender;
 pub mod socket;
 pub mod stun;

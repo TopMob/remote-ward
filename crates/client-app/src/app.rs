@@ -127,6 +127,7 @@ impl ReceiveWindow {
 }
 
 pub struct DecodedFrameQueue {
+    proxy: std::sync::OnceLock<Option<EventLoopProxy<tray::Event>>>,
     inner: parking_lot::Mutex<std::collections::VecDeque<StreamFrame>>,
     capacity: usize,
     buf_pool_tx: crossbeam_channel::Sender<Vec<u8>>,
@@ -135,6 +136,7 @@ pub struct DecodedFrameQueue {
 impl DecodedFrameQueue {
     fn new(capacity: usize, buf_pool_tx: crossbeam_channel::Sender<Vec<u8>>) -> Self {
         Self {
+            proxy: Default::default(),
             inner: parking_lot::Mutex::new(std::collections::VecDeque::with_capacity(capacity)),
             capacity: capacity.max(1),
             buf_pool_tx,
@@ -150,7 +152,14 @@ impl DecodedFrameQueue {
                 }
             }
         }
+        let notify = q.is_empty();
         q.push_back(frame);
+        drop(q);
+        if notify {
+            if let Some(Some(p)) = self.proxy.get() {
+                let _ = p.send_event(tray::Event::Wake);
+            }
+        }
     }
 
     fn drain_into(&self, out: &mut Vec<StreamFrame>) {
@@ -292,6 +301,7 @@ impl RawFrameQueue {
 }
 
 pub struct StreamingSession {
+    _timer: core_transport::ScopedTimerPeriod,
     metrics: Arc<VideoMetrics>,
     heartbeat: Arc<parking_lot::Mutex<Heartbeat>>,
     recovery_epoch: Arc<AtomicU64>,
@@ -1178,7 +1188,16 @@ impl RemoteWardClientApp {
                 preferred_codec: self.app_config.preferred_codec,
                 monitor_index: self.app_config.selected_monitor,
                 clipboard: self.app_config.clipboard,
-                auth_token: self.app_config.auth_token,
+                auth_token: self.app_config.host_auth_token,
+                bind_ip: match self.app_config.bind_address.parse() {
+                    Ok(ip) => ip,
+                    Err(_) => {
+                        self.launcher_ui.host_error = Some("Некорректный адрес привязки".into());
+                        return;
+                    }
+                },
+                stun: self.app_config.stun,
+                lan_discovery: self.app_config.lan_discovery,
                 ..Default::default()
             };
             let host = Arc::new(host_server::RemoteWardHost::new(host_cfg));
@@ -1327,6 +1346,7 @@ impl RemoteWardClientApp {
 
         let probe = self.launcher_ui.decoder_probe.clone();
         let config_clone = self.app_config.clone();
+        let proxy = self.tray_proxy.clone();
         tokio::spawn(async move {
             let res = spawn_streaming_pipeline(
                 target_endpoint,
@@ -1335,6 +1355,7 @@ impl RemoteWardClientApp {
                 probe,
                 is_running,
                 cancel_notify,
+                proxy,
             )
             .await;
             let _ = tx.send(res).await;
@@ -1446,6 +1467,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
             return;
         }
         match event {
+            tray::Event::Wake => {}
             tray::Event::Open => self.show_launcher(),
             tray::Event::ExplorerRestarted => {
                 if self.tray.as_mut().is_some_and(Tray::register) {
@@ -1766,7 +1788,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
         }
         self.sync_stream_input();
         event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(1),
+            Instant::now() + Duration::from_millis(32),
         ));
 
         // 1. Автоматическое переподключение в полноэкранном режиме по расписанию backoff
@@ -2572,6 +2594,7 @@ async fn spawn_streaming_pipeline(
     probe: Arc<DecoderProbe>,
     is_running: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
+    proxy: Option<EventLoopProxy<tray::Event>>,
 ) -> Result<StreamingSession, String> {
     let host_video_port = 48000u16;
     let metrics = Arc::new(VideoMetrics::default());
@@ -2624,7 +2647,16 @@ async fn spawn_streaming_pipeline(
     }
     // 5 мс read_timeout позволяет вовремя опрашивать collect_pending_nacks даже при потере хвоста кадра
     let _ = video_socket_std.set_read_timeout(Some(Duration::from_millis(5)));
-    let video_socket = Arc::new(video_socket_std);
+    let token = config
+        .client_tokens
+        .get(&host_endpoint)
+        .copied()
+        .ok_or("Укажите токен этого хоста")?;
+    let control_socket = Arc::new(tokio::select! {
+        _=cancel_notify.notified()=>return Err("Отменено".into()),
+        r=core_transport::secure::Control::connect(control_socket,host_ctrl_addr,token)=>r.map_err(|e|format!("Не удалось установить защищённое соединение. Проверьте адрес, токен и версию хоста ({e})"))?,
+    });
+    let video_socket = control_socket.media(video_socket_std);
 
     // 3. Отправляем ClientHello с динамическим портом local_video_port и ожидаем ServerHello
     let target_bitrate = core_protocol::video_kbps(config.bitrate_mbps);
@@ -2643,7 +2675,7 @@ async fn spawn_streaming_pipeline(
         client_name: "remote-ward-client".into(),
         client_version: env!("CARGO_PKG_VERSION").into(),
         protocol_version: core_protocol::PROTOCOL_VERSION as u32,
-        client_token: config.auth_token,
+        client_token: token,
         supported_codecs: offered,
         preferred_codec: None,
         screen_width: display.0,
@@ -2657,7 +2689,7 @@ async fn spawn_streaming_pipeline(
     };
     let (control_cmd_tx, mut control_cmd_rx) = mpsc::unbounded_channel::<ControlMessage>();
     let handshake = handshake::Handshake {
-        socket: &control_socket,
+        socket: control_socket.as_ref(),
         host: host_ctrl_addr,
         running: &is_running,
         cancel: &cancel_notify,
@@ -2688,6 +2720,7 @@ async fn spawn_streaming_pipeline(
         monitor_resize_tx,
         buf_pool_tx_session,
     } = channels;
+    let _ = frame_queue.proxy.set(proxy);
     let session_id = server_hello.session_id;
     tracing::info!(session_id,codec=?server_hello.selected_codec,width=server_hello.width,height=server_hello.height,fps=server_hello.target_fps,"decoder ready");
     let host_video_addr = SocketAddr::new(host_ctrl_addr.ip(), host_video_port);
@@ -2723,18 +2756,22 @@ async fn spawn_streaming_pipeline(
     let current_rtt_rx = Arc::clone(&current_rtt_us);
     tokio::spawn(async move {
         let mut buf = [0u8; 2048];
-        let mut clip = share.then(host_server::clipboard::Exchange::new);
+        let clip = share.then(host_server::clipboard::SharedExchange::default);
         let mut poll = tokio::time::interval(Duration::from_millis(120));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        while is_running_ctrl_rx.load(Ordering::Acquire) {
+        loop {
+            let stopped = cancel_ctrl_rx.notified();
+            if !is_running_ctrl_rx.load(Ordering::Acquire) {
+                break;
+            }
             let recv_res = tokio::select! {
-                _ = cancel_ctrl_rx.notified() => break,
+                _ = stopped => break,
                 _ = poll.tick(), if share => {
                     if input_suspended_ctrl.load(Ordering::Acquire) {
                         continue;
                     }
-                    if let Some(exchange) = clip.as_mut() {
-                        if let Ok(bytes) = exchange.packet(session_id).to_packet() {
+                    if let Some(exchange) = clip.as_ref() {
+                        if let Ok(bytes) = exchange.packet(session_id).await.to_packet() {
                             let _ = ctrl_socket_rx.send_to(&bytes, host_ctrl_addr).await;
                         }
                     }
@@ -2755,8 +2792,8 @@ async fn spawn_streaming_pipeline(
                             ControlMessage::Clipboard {
                                 serial, ack, text, ..
                             } if !input_suspended_ctrl.load(Ordering::Acquire) => {
-                                if let Some(exchange) = clip.as_mut() {
-                                    exchange.receive(serial, ack, text);
+                                if let Some(exchange) = clip.as_ref() {
+                                    exchange.receive(serial, ack, text).await;
                                 }
                             }
                             ControlMessage::SwitchMonitorAck {
@@ -3216,6 +3253,7 @@ async fn spawn_streaming_pipeline(
     };
 
     let session = StreamingSession {
+        _timer: core_transport::ScopedTimerPeriod::set(1),
         heartbeat,
         recovery_epoch,
         input_suspended,
@@ -3346,18 +3384,17 @@ fn run_client_inner(
     windows_launch: bool,
     startup_error: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let _timer = core_transport::ScopedTimerPeriod::set(1);
-
     tracing::info!("============================================================");
     tracing::info!("              ЗАПУСК REMOTE-WARD LAUNCHER GUI               ");
     tracing::info!("============================================================");
 
     let event_loop = client_event_loop(&mut EventLoop::<tray::Event>::with_user_event())?;
     event_loop.set_control_flow(ControlFlow::WaitUntil(
-        Instant::now() + Duration::from_millis(1),
+        Instant::now() + Duration::from_millis(32),
     ));
 
     let mut app = RemoteWardClientApp::new(app_config);
+    let _ = app.keyboard.proxy.set(event_loop.create_proxy());
     app.tray_proxy = Some(event_loop.create_proxy());
     app.windows_launch = windows_launch;
     app.launcher_ui.startup_error = startup_error;

@@ -1,0 +1,348 @@
+//! One Noise association per connection. Even nonces identify control/input,
+//! odd nonces identify media. Each lane has its own replay window.
+use parking_lot::{Mutex, RwLock};
+use sha2::{Digest, Sha256};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::net::UdpSocket;
+
+const HELLO: &[u8; 4] = b"RWN2";
+const MAX: usize = 8192;
+fn handshake(token: u64, client: bool) -> io::Result<snow::HandshakeState> {
+    if token == 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let key: [u8; 32] = Sha256::digest(token.to_be_bytes()).into();
+    let b = snow::Builder::new(
+        "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s"
+            .parse()
+            .map_err(io::Error::other)?,
+    )
+    .prologue(b"remote-ward/v2")
+    .map_err(io::Error::other)?
+    .psk(0, &key)
+    .map_err(io::Error::other)?;
+    if client {
+        b.build_initiator()
+    } else {
+        b.build_responder()
+    }
+    .map_err(io::Error::other)
+}
+
+#[derive(Default)]
+struct Window {
+    top: u64,
+    bits: u128,
+}
+impl Window {
+    fn accept(&mut self, n: u64) -> bool {
+        if n > self.top {
+            self.bits = self
+                .bits
+                .checked_shl((n - self.top).min(128) as u32)
+                .unwrap_or(0);
+            self.top = n;
+        }
+        let delta = self.top - n;
+        if delta >= 128 || self.bits & (1 << delta) != 0 {
+            return false;
+        }
+        self.bits |= 1 << delta;
+        true
+    }
+}
+struct Peer {
+    addr: SocketAddr,
+    state: snow::StatelessTransportState,
+    tx: [AtomicU64; 2],
+    rx: [Mutex<Window>; 2],
+}
+impl Peer {
+    fn new(addr: SocketAddr, h: snow::HandshakeState) -> io::Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            addr,
+            state: h
+                .into_stateless_transport_mode()
+                .map_err(io::Error::other)?,
+            tx: Default::default(),
+            rx: Default::default(),
+        }))
+    }
+    #[allow(deprecated)] // fetch_update supports the workspace MSRV
+    fn seal<'a>(&self, lane: usize, data: &[u8], buf: &'a mut [u8]) -> io::Result<&'a [u8]> {
+        let seq = self.tx[lane]
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < u64::MAX / 2).then_some(n + 1)
+            })
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        let nonce = seq * 2 + lane as u64;
+        buf[..8].copy_from_slice(&nonce.to_be_bytes());
+        let n = self
+            .state
+            .write_message(nonce, data, &mut buf[8..])
+            .map_err(io::Error::other)?;
+        Ok(&buf[..8 + n])
+    }
+    fn open(&self, lane: usize, data: &[u8], buf: &mut [u8]) -> Option<usize> {
+        if data.len() <= 24 || data.len() - 24 > buf.len() {
+            return None;
+        }
+        let nonce = u64::from_be_bytes(data[..8].try_into().ok()?);
+        if nonce % 2 != lane as u64 {
+            return None;
+        }
+        let n = self.state.read_message(nonce, &data[8..], buf).ok()?;
+        self.rx[lane].lock().accept(nonce / 2).then_some(n)
+    }
+}
+type Active = Arc<RwLock<Option<Arc<Peer>>>>;
+pub struct Control {
+    pub raw: Arc<UdpSocket>,
+    active: Active,
+    pending: Mutex<Option<Arc<Peer>>>,
+    confirmed: Mutex<Option<Arc<Peer>>>,
+}
+impl Control {
+    pub fn server(raw: Arc<UdpSocket>) -> Self {
+        Self {
+            raw,
+            active: Default::default(),
+            pending: Default::default(),
+            confirmed: Default::default(),
+        }
+    }
+    pub async fn connect(raw: Arc<UdpSocket>, host: SocketAddr, token: u64) -> io::Result<Self> {
+        let mut buf = [0; 256];
+        for _ in 0..4 {
+            let mut h = handshake(token, true)?;
+            buf[..4].copy_from_slice(HELLO);
+            let n = h
+                .write_message(&[], &mut buf[4..])
+                .map_err(io::Error::other)?;
+            raw.send_to(&buf[..n + 4], host).await?;
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+            while let Ok(Ok((n, src))) =
+                tokio::time::timeout_at(deadline, raw.recv_from(&mut buf)).await
+            {
+                if src == host
+                    && n == 52
+                    && buf.starts_with(HELLO)
+                    && matches!(h.read_message(&buf[4..n], &mut [0; 64]), Ok(0))
+                {
+                    let socket = Self::server(raw);
+                    *socket.active.write() = Some(Peer::new(host, h)?);
+                    return Ok(socket);
+                }
+            }
+        }
+        Err(io::ErrorKind::TimedOut.into())
+    }
+    /// The responder only installs a pending key. Replaying a first flight
+    /// cannot replace the established association.
+    pub async fn incoming(
+        &self,
+        src: SocketAddr,
+        token: u64,
+        data: &[u8],
+        plain: &mut [u8],
+    ) -> Option<usize> {
+        if data.len() == 52 && data.starts_with(HELLO) {
+            let mut h = handshake(token, false).ok()?;
+            let mut buf = [0; 128];
+            if h.read_message(&data[4..], &mut buf).ok()? != 0 {
+                return None;
+            }
+            buf[..4].copy_from_slice(HELLO);
+            let n = h.write_message(&[], &mut buf[4..]).ok()?;
+            *self.pending.lock() = Some(Peer::new(src, h).ok()?);
+            let _ = self.raw.send_to(&buf[..n + 4], src).await;
+            return None;
+        }
+        if let Some(peer) = self.confirmed.lock().as_ref().filter(|p| p.addr == src) {
+            if let Some(n) = peer.open(0, data, plain) {
+                return Some(n);
+            }
+        }
+        if let Some(peer) = self.active.read().as_ref().filter(|p| p.addr == src) {
+            if let Some(n) = peer.open(0, data, plain) {
+                return Some(n);
+            }
+        }
+        let mut pending = self.pending.lock();
+        let n = pending
+            .as_ref()
+            .filter(|p| p.addr == src)?
+            .open(0, data, plain)?;
+        if let Ok(
+            core_protocol::ControlMessage::ClientHello(_)
+            | core_protocol::ControlMessage::ClientHelloWithRate { .. }
+            | core_protocol::ControlMessage::ClientHelloWithSize { .. },
+        ) = core_protocol::ControlMessage::from_packet(&plain[..n])
+        {
+            *self.confirmed.lock() = pending.take();
+            return Some(n);
+        }
+        None
+    }
+    pub fn activate(&self, src: SocketAddr) {
+        let peer = {
+            let mut confirmed = self.confirmed.lock();
+            if confirmed.as_ref().is_some_and(|p| p.addr == src) {
+                confirmed.take()
+            } else {
+                None
+            }
+        };
+        if let Some(peer) = peer {
+            *self.active.write() = Some(peer);
+        }
+    }
+    pub fn media(&self, raw: std::net::UdpSocket) -> Arc<Media> {
+        Arc::new(Media {
+            raw,
+            active: self.active.clone(),
+        })
+    }
+    pub async fn send_to(&self, data: &[u8], target: SocketAddr) -> io::Result<usize> {
+        let peer = self
+            .active
+            .read()
+            .clone()
+            .filter(|p| p.addr == target)
+            .or_else(|| self.confirmed.lock().clone().filter(|p| p.addr == target))
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let mut buf = [0; MAX + 24];
+        self.raw
+            .send_to(peer.seal(0, data, &mut buf)?, target)
+            .await?;
+        Ok(data.len())
+    }
+    pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let mut wire = [0; MAX + 24];
+        loop {
+            let (n, src) = self.raw.recv_from(&mut wire).await?;
+            if let Some(len) = self
+                .active
+                .read()
+                .as_ref()
+                .filter(|p| p.addr == src)
+                .and_then(|p| p.open(0, &wire[..n], buf))
+            {
+                return Ok((len, src));
+            }
+        }
+    }
+}
+pub struct Media {
+    raw: std::net::UdpSocket,
+    active: Active,
+}
+impl Media {
+    pub fn send_to(&self, data: &[u8], target: SocketAddr) -> io::Result<usize> {
+        let peer = self
+            .active
+            .read()
+            .clone()
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let mut buf = [0; 2072];
+        self.raw.send_to(peer.seal(1, data, &mut buf)?, target)?;
+        Ok(data.len())
+    }
+    pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let mut wire = [0; 2072];
+        let (n, src) = self.raw.recv_from(&mut wire)?;
+        let len = self
+            .active
+            .read()
+            .as_ref()
+            .and_then(|p| p.open(1, &wire[..n], buf))
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Ok((len, src))
+    }
+}
+impl crate::sender::Datagram for Media {
+    fn send_datagram(&self, data: &[u8], target: SocketAddr) -> io::Result<usize> {
+        self.send_to(data, target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn encrypted_udp_exchange() {
+        let host = Control::server(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+        let addr = host.raw.local_addr().unwrap();
+        let other = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client = async {
+            let client = Control::connect(other, addr, 55).await.unwrap();
+            let hello = core_protocol::ControlMessage::ClientHello(core_protocol::ClientHello {
+                client_token: 55,
+                ..Default::default()
+            });
+            client
+                .send_to(&hello.to_packet().unwrap(), addr)
+                .await
+                .unwrap();
+            let mut plain = [0; 512];
+            let (n, _) = client.recv_from(&mut plain).await.unwrap();
+            assert_eq!(&plain[..n], b"ready");
+        };
+        let server = async {
+            let mut wire = [0; 512];
+            let mut plain = [0; 512];
+            loop {
+                let (n, from) = host.raw.recv_from(&mut wire).await.unwrap();
+                if let Some(n) = host.incoming(from, 55, &wire[..n], &mut plain).await {
+                    assert!(matches!(
+                        core_protocol::ControlMessage::from_packet(&plain[..n]),
+                        Ok(core_protocol::ControlMessage::ClientHello(_))
+                    ));
+                    host.activate(from);
+                    host.send_to(b"ready", from).await.unwrap();
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(client, server);
+        })
+        .await
+        .unwrap();
+    }
+    #[test]
+    fn noise_lanes_and_replay() {
+        let addr = "127.0.0.1:42".parse().unwrap();
+        let mut c = handshake(42, true).unwrap();
+        let mut h = handshake(42, false).unwrap();
+        let mut wire = [0; 128];
+        let mut plain = [0; 128];
+        let n = c.write_message(&[], &mut wire).unwrap();
+        assert!(handshake(43, false)
+            .unwrap()
+            .read_message(&wire[..n], &mut plain)
+            .is_err());
+        h.read_message(&wire[..n], &mut plain).unwrap();
+        let n = h.write_message(&[], &mut wire).unwrap();
+        c.read_message(&wire[..n], &mut plain).unwrap();
+        let (c, h) = (Peer::new(addr, c).unwrap(), Peer::new(addr, h).unwrap());
+        for lane in [0, 1] {
+            let data = c.seal(lane, b"hello", &mut wire).unwrap();
+            let mut corrupt = data.to_vec();
+            corrupt[9] ^= 1;
+            assert_eq!(h.open(lane, &corrupt, &mut plain), None);
+            assert_eq!(h.open(1 - lane, data, &mut plain), None);
+            assert_eq!(h.open(lane, data, &mut plain), Some(5));
+            assert_eq!(&plain[..5], b"hello");
+            assert_eq!(h.open(lane, data, &mut plain), None);
+        }
+    }
+}

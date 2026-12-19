@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, LoadIconW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow,
     TrackPopupMenu, HICON, IDI_APPLICATION, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW,
     TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+    WM_LBUTTONUP, WM_NULL,
 };
 use winit::event_loop::EventLoopProxy;
 
@@ -30,8 +30,28 @@ pub struct Instance(HANDLE);
 
 impl Instance {
     pub fn acquire(activate: bool) -> windows::core::Result<Option<Self>> {
-        let handle = unsafe { CreateMutexW(None, false, MUTEX_NAME)? };
-        let duplicate = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
+        use windows::Win32::{
+            Foundation::{LocalFree, HLOCAL},
+            Security::{Authorization::*, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES},
+        };
+        let (handle, duplicate) = unsafe {
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                w!("D:P(A;;GA;;;SY)(A;;GA;;;OW)S:(ML;;NW;;;ME)"),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )?;
+            let attrs = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: false.into(),
+            };
+            let result = CreateMutexW(Some(&attrs), false, MUTEX_NAME);
+            let duplicate = GetLastError() == ERROR_ALREADY_EXISTS;
+            let _ = LocalFree(HLOCAL(sd.0));
+            (result?, duplicate)
+        };
         let guard = Self(handle);
         if !duplicate {
             return Ok(Some(guard));
@@ -61,6 +81,7 @@ impl Drop for Instance {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Event {
+    Wake,
     Open,
     Menu,
     ExplorerRestarted,
@@ -123,7 +144,7 @@ unsafe extern "system" fn subclass(
     let event = if msg == CALLBACK {
         match (lparam.0 as u32) & 0xFFFF {
             NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP => Some(Event::Open),
-            WM_CONTEXTMENU | WM_RBUTTONUP => Some(Event::Menu),
+            WM_CONTEXTMENU => Some(Event::Menu),
             _ => None,
         }
     } else if msg == ctx.taskbar_created {
@@ -161,6 +182,7 @@ impl Tray {
             if context.taskbar_created == 0 || context.activate == 0 {
                 return Err(windows::core::Error::from_win32());
             }
+            ChangeWindowMessageFilterEx(hwnd, context.activate, MSGFLT_ALLOW, None)?;
             ChangeWindowMessageFilterEx(hwnd, context.taskbar_created, MSGFLT_ALLOW, None)?;
             ChangeWindowMessageFilterEx(hwnd, CALLBACK, MSGFLT_ALLOW, None)?;
             SetWindowSubclass(

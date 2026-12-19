@@ -159,7 +159,12 @@ impl ScreenCaptureSession {
         if force_dxgi {
             let cb_dxgi: OnFrameCallback =
                 Arc::new(move |tex, dev, w, h| cb_arc(tex, dev, w, h, CaptureBackend::Dxgi));
-            return Self::start_dxgi_monitor_internal(monitor_index, cb_dxgi, dxgi_fps);
+            return Self::start_dxgi_monitor_internal(
+                monitor_index,
+                cb_dxgi,
+                dxgi_fps,
+                with_cursor,
+            );
         }
 
         // 1. Попытка запуска через основной механизм: Windows Graphics Capture (WGC)
@@ -196,7 +201,7 @@ impl ScreenCaptureSession {
         // 2. Резервный запуск через DXGI Desktop Duplication (Failover)
         let cb_dxgi: OnFrameCallback =
             Arc::new(move |tex, dev, w, h| cb_arc(tex, dev, w, h, CaptureBackend::Dxgi));
-        Self::start_dxgi_monitor_internal(monitor_index, cb_dxgi, dxgi_fps)
+        Self::start_dxgi_monitor_internal(monitor_index, cb_dxgi, dxgi_fps, with_cursor)
     }
 
     /// Прямой запуск через DXGI Desktop Duplication (для принудительного использования или тестирования резерва)
@@ -212,13 +217,14 @@ impl ScreenCaptureSession {
             + Sync
             + 'static,
     {
-        Self::start_dxgi_monitor_internal(monitor_index, Arc::new(callback), None)
+        Self::start_dxgi_monitor_internal(monitor_index, Arc::new(callback), None, true)
     }
 
     fn start_dxgi_monitor_internal(
         monitor_index: usize,
         callback: OnFrameCallback,
         fps: Option<Arc<AtomicU32>>,
+        with_cursor: bool,
     ) -> Result<Self, CaptureError> {
         let (adapter_idx, output_idx) = Self::resolve_dxgi_adapter_output(monitor_index);
         let mut capturer = DxgiCapturer::new(adapter_idx, output_idx)?;
@@ -231,6 +237,7 @@ impl ScreenCaptureSession {
             .name("dxgi-capture-thread".into())
             .spawn(move || {
                 let mut deadline = Instant::now();
+                let mut overlay = CursorOverlay::default();
                 while !stop_clone.load(Ordering::Relaxed) {
                     // Let duplication accumulate desktop changes while the last frame
                     // is released. Dropping an acquired frame can lose a final update.
@@ -249,7 +256,7 @@ impl ScreenCaptureSession {
                     {
                         match capturer.acquire_frame(100) {
                             Ok(frame) => {
-                                if frame.info.LastPresentTime == 0 {
+                                if frame.info.LastPresentTime == 0 && !with_cursor {
                                     // Обновление только позиции/формы курсора без нового кадра рабочего стола
                                     continue;
                                 }
@@ -263,7 +270,13 @@ impl ScreenCaptureSession {
                                         deadline + interval
                                     };
                                 }
-                                let tex_ptr = frame.texture.as_raw();
+                                let composited = if with_cursor {
+                                    overlay.draw(&capturer, &frame).ok().flatten()
+                                } else {
+                                    None
+                                };
+                                let tex_ptr =
+                                    composited.as_ref().unwrap_or(&frame.texture).as_raw();
                                 let dev_ptr = capturer.device.as_raw();
                                 let fw = capturer.width;
                                 let fh = capturer.height;
@@ -287,6 +300,7 @@ impl ScreenCaptureSession {
                         continue;
                     }
                     if need_recreate {
+                        overlay = CursorOverlay::default();
                         tracing::warn!(
                             "DXGI Desktop Duplication: потеря контекста, пересоздание..."
                         );
@@ -390,5 +404,60 @@ impl ScreenCaptureSession {
 impl Drop for ScreenCaptureSession {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+// DXGI only reports a visible pointer when it is separate from the desktop.
+// Draw on a private GDI-compatible texture, never on a borrowed duplication surface.
+#[derive(Default)]
+struct CursorOverlay {
+    position: Option<(i32, i32)>,
+    texture: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
+}
+impl CursorOverlay {
+    fn draw(
+        &mut self,
+        c: &DxgiCapturer,
+        frame: &crate::dxgi::AcquiredFrame<'_>,
+    ) -> windows::core::Result<Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>> {
+        use windows::Win32::{
+            Graphics::{Direct3D11::*, Dxgi::IDXGISurface1},
+            UI::WindowsAndMessaging::*,
+        };
+        if frame.info.LastMouseUpdateTime != 0 {
+            let p = frame.info.PointerPosition;
+            self.position = p.Visible.as_bool().then_some((p.Position.x, p.Position.y));
+        }
+        let Some((x, y)) = self.position else {
+            return Ok(None);
+        };
+        unsafe {
+            let mut cursor = CURSORINFO {
+                cbSize: size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            GetCursorInfo(&mut cursor)?;
+            if cursor.flags != CURSOR_SHOWING {
+                return Ok(None);
+            }
+            if self.texture.is_none() {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                frame.texture.GetDesc(&mut desc);
+                desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+                desc.MiscFlags = D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32;
+                desc.CPUAccessFlags = 0;
+                desc.Usage = D3D11_USAGE_DEFAULT;
+                c.device
+                    .CreateTexture2D(&desc, None, Some(&mut self.texture))?;
+            }
+            let tex = self.texture.as_ref().unwrap();
+            c.context.CopyResource(tex, &frame.texture);
+            let surface: IDXGISurface1 = tex.cast()?;
+            let dc = surface.GetDC(false)?;
+            let result = DrawIconEx(dc, x, y, HICON(cursor.hCursor.0), 0, 0, 0, None, DI_NORMAL);
+            surface.ReleaseDC(None)?;
+            result?;
+            Ok(Some(tex.clone()))
+        }
     }
 }

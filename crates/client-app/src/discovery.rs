@@ -61,17 +61,20 @@ fn upsert_discovered_host(
     true
 }
 
-#[derive(Clone)]
 pub struct LanDiscovery {
+    task: Option<tokio::task::JoinHandle<()>>,
     hosts: Arc<Mutex<HashMap<String, DiscoveredHost>>>,
 }
 
 impl LanDiscovery {
     pub fn new() -> Self {
+        Self::configured(true)
+    }
+    pub fn configured(enabled: bool) -> Self {
         let hosts = Arc::new(Mutex::new(HashMap::new()));
         let hosts_clone = Arc::clone(&hosts);
 
-        tokio::spawn(async move {
+        let task=enabled.then(||tokio::spawn(async move {
             let socket = match socket2::Socket::new(
                 socket2::Domain::IPV4,
                 socket2::Type::DGRAM,
@@ -128,9 +131,9 @@ impl LanDiscovery {
                     }
                 }
             }
-        });
+        }));
 
-        Self { hosts }
+        Self { hosts, task }
     }
 
     /// Получить список всех активных хостов (активны за последние 5 секунд)
@@ -144,6 +147,13 @@ impl LanDiscovery {
     }
 }
 
+impl Drop for LanDiscovery {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
 impl Default for LanDiscovery {
     fn default() -> Self {
         Self::new()

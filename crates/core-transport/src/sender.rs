@@ -207,11 +207,11 @@ where
 
 #[inline]
 fn send_to_with_retry(
-    socket: &UdpSocket,
+    socket: &impl Datagram,
     packet: &[u8],
     target_addr: SocketAddr,
 ) -> std::io::Result<usize> {
-    send_packet_with_retry(|| socket.send_to(packet, target_addr))
+    send_packet_with_retry(|| socket.send_datagram(packet, target_addr))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -262,16 +262,24 @@ impl NackRetransmitState {
     }
 }
 
-pub struct PacedSender {
-    socket: Arc<UdpSocket>,
+pub trait Datagram {
+    fn send_datagram(&self, data: &[u8], target: SocketAddr) -> std::io::Result<usize>;
+}
+impl Datagram for UdpSocket {
+    fn send_datagram(&self, data: &[u8], target: SocketAddr) -> std::io::Result<usize> {
+        self.send_to(data, target)
+    }
+}
+pub struct PacedSender<S = UdpSocket> {
+    socket: Arc<S>,
     pacer: PacketPacer,
     nack_buffer: Arc<Mutex<NackBuffer>>,
     nack_state: Mutex<NackRetransmitState>,
     target_fps: AtomicU32,
 }
 
-impl PacedSender {
-    pub fn new(socket: Arc<UdpSocket>, target_fps: u32) -> Self {
+impl<S: Datagram> PacedSender<S> {
+    pub fn new(socket: Arc<S>, target_fps: u32) -> Self {
         Self {
             socket,
             pacer: PacketPacer::default(),
@@ -282,7 +290,7 @@ impl PacedSender {
     }
 
     pub fn with_pacer(
-        socket: Arc<UdpSocket>,
+        socket: Arc<S>,
         pacer: PacketPacer,
         nack_buffer: Arc<Mutex<NackBuffer>>,
         target_fps: u32,
@@ -297,7 +305,7 @@ impl PacedSender {
     }
 
     pub fn with_nack_rate_limit(
-        socket: Arc<UdpSocket>,
+        socket: Arc<S>,
         pacer: PacketPacer,
         nack_buffer: Arc<Mutex<NackBuffer>>,
         target_fps: u32,
@@ -366,7 +374,7 @@ impl PacedSender {
 
         // 3. Отправляем пакеты пачками, выдерживая абсолютные дедлайны `frame_start + burst_idx * burst_interval`
         for (idx, packet) in packets.iter().enumerate() {
-            send_to_with_retry(&self.socket, packet, target_addr)?;
+            send_to_with_retry(self.socket.as_ref(), packet, target_addr)?;
 
             if schedule.burst_count > 1
                 && (idx + 1) % schedule.burst_size == 0
@@ -477,7 +485,10 @@ impl PacedSender {
             count
         };
 
-        state.tokens = (state.tokens - copied_count as f64).max(0.0);
+        state.tokens = (state.tokens - copied_count.max(1) as f64).max(0.0);
+        if copied_count == 0 {
+            return 0;
+        }
         if let Some(rec) = state
             .frame_history
             .iter_mut()
@@ -498,7 +509,7 @@ impl PacedSender {
 
         let mut sent = 0usize;
         for pkt in &state.packets_scratch[..copied_count] {
-            if send_to_with_retry(&self.socket, pkt, target_addr).is_ok() {
+            if send_to_with_retry(self.socket.as_ref(), pkt, target_addr).is_ok() {
                 sent += 1;
             }
         }
@@ -568,6 +579,17 @@ mod tests {
         assert_eq!(paced.handle_nack_retransmit(3, &[0, 1], target_addr), 0);
     }
 
+    #[test]
+    fn unknown_frames_consume_budget_without_polluting_history() {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let addr = sock.local_addr().unwrap();
+        let paced = PacedSender::new(sock, 60);
+        let before = paced.nack_state.lock().tokens;
+        assert_eq!(paced.handle_nack_retransmit(456, &[0], addr), 0);
+        let state = paced.nack_state.lock();
+        assert!(state.tokens < before);
+        assert!(state.frame_history.is_empty());
+    }
     #[test]
     fn test_send_frame_packets_nanosecond_pacing_bounded_duration() {
         let sender_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());

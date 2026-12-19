@@ -92,14 +92,17 @@ pub struct Pipeline {
     source: Option<(ID3D11Device, (u32, u32), bool)>,
     retry: Option<(VideoCodec, Instant)>,
     threaded: bool,
+    native_nv12: bool,
 }
 
 impl Default for Pipeline {
     fn default() -> Self {
-        Self::new(
+        let mut pipeline = Self::new(
             Box::new(crate::nvenc::NvencFactory),
             std::env::var("REMOTE_WARD_ENCODE_WORKER").as_deref() != Ok("0"),
-        )
+        );
+        pipeline.native_nv12 = true;
+        pipeline
     }
 }
 
@@ -114,6 +117,7 @@ impl Pipeline {
             source: None,
             retry: None,
             threaded,
+            native_nv12: false,
         }
     }
     pub fn add_fallback(&mut self, factory: Box<dyn EncoderFactory>) {
@@ -242,7 +246,7 @@ impl Pipeline {
         let (device, size, reusable) = self.source.as_ref().ok_or(EncodeError::DeviceLost)?;
         self.active = None;
         let dst = self.limit.fit(*size);
-        let processor = if dst != *size {
+        let processor = if self.native_nv12 || dst != *size {
             match Processor::new(device, *size, dst, settings.fps) {
                 Ok(p) => Some(p),
                 Err(err) => {

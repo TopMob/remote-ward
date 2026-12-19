@@ -2,10 +2,10 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::HashSet;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY,
+    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY,
 };
 
 /// Local Win32 event marker only. Never serialized or used for authentication.
@@ -24,7 +24,8 @@ fn validate_scancode(scan_code: u16) -> Result<(), InputError> {
     Ok(())
 }
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SetCursorPos, SM_CXSCREEN, SM_CYSCREEN,
+    GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 use crate::error::InputError;
@@ -174,22 +175,38 @@ impl WindowsInputInjector {
             InputEvent::MouseMoveAbsolute { x, y } => {
                 let geom = *self.geometry.read();
                 let (clamped_x, clamped_y) = clamp_absolute_cursor(geom, *x, *y);
-                // SAFETY: `clamped_x`/`clamped_y` вычислены в границах активного монитора,
-                // вызов Win32 `SetCursorPos` безопасен для любых `i32` координат.
-                if let Err(err) = unsafe { SetCursorPos(clamped_x, clamped_y) } {
-                    tracing::warn!(
-                        "Ошибка SetCursorPos({}, {}): {:?}",
-                        clamped_x,
-                        clamped_y,
-                        err
-                    );
-                    return Err(InputError::SendInputFailed {
-                        sent: 0,
-                        expected: 1,
-                        error_code: err.code().0 as u32,
-                    });
-                }
-                Ok(())
+                let axis = |v: i32, origin: i32, size: i32| {
+                    let span = i64::from(size).max(1);
+                    (((i64::from(v) - i64::from(origin)) * 65536 + 32768) / span).clamp(0, 65535)
+                        as i32
+                };
+                let (dx, dy) = unsafe {
+                    (
+                        axis(
+                            clamped_x,
+                            GetSystemMetrics(SM_XVIRTUALSCREEN),
+                            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                        ),
+                        axis(
+                            clamped_y,
+                            GetSystemMetrics(SM_YVIRTUALSCREEN),
+                            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                        ),
+                    )
+                };
+                send_fn(&[INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx,
+                            dy,
+                            dwFlags: MOUSEEVENTF_MOVE
+                                | MOUSEEVENTF_ABSOLUTE
+                                | MOUSEEVENTF_VIRTUALDESK,
+                            ..Default::default()
+                        },
+                    },
+                }])
             }
 
             InputEvent::MouseButton { button, state } => {
@@ -385,115 +402,30 @@ impl WindowsInputInjector {
 
     /// Гарантированный сброс всех зажатых клавиш и кнопок мыши при обрыве соединения или завершении сессии
     pub fn release_all(&self) {
-        let mut inputs = Vec::new();
-
-        // 1. Отпускаем все зажатые кнопки мыши
-        let held_buttons: Vec<MouseButton> = {
-            let mut guard = self.pressed_mouse_buttons.lock();
-            guard.drain().collect()
-        };
-
-        for button in held_buttons {
-            let (flag, data) = match button {
-                MouseButton::Left => (MOUSEEVENTF_LEFTUP, 0),
-                MouseButton::Right => (MOUSEEVENTF_RIGHTUP, 0),
-                MouseButton::Middle => (MOUSEEVENTF_MIDDLEUP, 0),
-                MouseButton::X1 => (MOUSEEVENTF_XUP, XBUTTON1),
-                MouseButton::X2 => (MOUSEEVENTF_XUP, XBUTTON2),
-            };
-            inputs.push(INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: data,
-                        dwFlags: flag,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
+        self.release_with(|inputs| self.send(inputs));
+    }
+    fn release_with(&self, send: impl Fn(&[INPUT]) -> Result<(), InputError>) {
+        let keys = self.pressed_keys();
+        let buttons = self.pressed_mouse_buttons();
+        for button in buttons {
+            let _ = self.inject_with_sender(
+                &InputEvent::MouseButton {
+                    button,
+                    state: ButtonState::Released,
                 },
-            });
+                &send,
+            );
         }
-
-        // Страховочный сброс базовых кнопок мыши
-        for flag in [
-            MOUSEEVENTF_LEFTUP,
-            MOUSEEVENTF_RIGHTUP,
-            MOUSEEVENTF_MIDDLEUP,
-        ] {
-            inputs.push(INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: 0,
-                        dwFlags: flag,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
+        for (scan_code, is_extended) in keys {
+            let _ = self.inject_with_sender(
+                &InputEvent::Keyboard {
+                    scan_code,
+                    is_extended,
+                    is_down: false,
                 },
-            });
+                &send,
+            );
         }
-
-        // 2. Отпускаем все реально зажатые клавиши
-        let held_keys: Vec<(u16, bool)> = {
-            let mut guard = self.pressed_keys.lock();
-            guard.drain().collect()
-        };
-
-        for (scan_code, is_extended) in held_keys {
-            let mut dw_flags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
-            if is_extended {
-                dw_flags |= KEYEVENTF_EXTENDEDKEY;
-            }
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(0),
-                        wScan: scan_code,
-                        dwFlags: dw_flags,
-                        time: 0,
-                        dwExtraInfo: REMOTE_WARD_KEYBOARD_TAG,
-                    },
-                },
-            });
-        }
-
-        // Страховочный сброс системных модификаторов: LCtrl, RCtrl, LAlt, RAlt, LShift, RShift, LWin, RWin
-        let modifier_scancodes = [
-            (0x1D, false),
-            (0x1D, true),
-            (0x38, false),
-            (0x38, true),
-            (0x2A, false),
-            (0x36, false),
-            (0x5B, true),
-            (0x5C, true),
-        ];
-
-        for (sc, is_ext) in modifier_scancodes {
-            let mut dw_flags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
-            if is_ext {
-                dw_flags |= KEYEVENTF_EXTENDEDKEY;
-            }
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(0),
-                        wScan: sc,
-                        dwFlags: dw_flags,
-                        time: 0,
-                        dwExtraInfo: REMOTE_WARD_KEYBOARD_TAG,
-                    },
-                },
-            });
-        }
-
-        let _ = self.send(&inputs);
     }
 }
 
@@ -556,6 +488,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn release_retries_only_tracked_inputs() {
+        let injector = WindowsInputInjector::with_dimensions(1920, 1080);
+        injector
+            .inject_with_sender(
+                &InputEvent::Keyboard {
+                    scan_code: 30,
+                    is_extended: false,
+                    is_down: true,
+                },
+                ok_send,
+            )
+            .unwrap();
+        injector.release_with(fail_send);
+        assert!(injector.is_key_pressed(30, false));
+        injector.release_with(ok_send);
+        injector.release_with(|_| panic!("redundant release"));
+    }
     #[test]
     fn test_failed_send_does_not_mutate_pressed_tracking() {
         let injector = WindowsInputInjector::with_dimensions(1920, 1080);
@@ -651,6 +601,7 @@ mod tests {
             Err(InputError::InvalidParameters(_))
         ));
         assert_eq!(injector.pressed_keys().len(), MAX_PRESSED_KEYS);
+        injector.release_with(ok_send);
     }
 
     #[test]

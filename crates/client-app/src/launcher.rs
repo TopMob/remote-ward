@@ -116,8 +116,8 @@ impl LauncherUI {
                 LauncherTab::Connect
             },
             manual_ip_input: config.last_host_ip.clone(),
-            auth_token_input: format!("{:016x}", config.auth_token),
-            discovery: LanDiscovery::new(),
+            auth_token_input: saved_token(config, &config.last_host_ip),
+            discovery: LanDiscovery::configured(config.lan_discovery),
             error_message: None,
             host_server_info: None,
             show_overlay: false,
@@ -425,12 +425,10 @@ impl LauncherUI {
         action
     }
 
-    fn ensure_valid_auth_token(&mut self, config: &mut AppConfig) -> bool {
+    fn ensure_valid_auth_token(&mut self, config: &mut AppConfig, target: &str) -> bool {
         if let Some(token) = host_server::HostConfig::parse_auth_token_str(&self.auth_token_input) {
-            if config.auth_token != token {
-                config.auth_token = token;
-                config.save();
-            }
+            config.client_tokens.insert(target.to_owned(), token);
+            config.save();
             true
         } else {
             self.error_message = Some("Проверьте токен доступа хоста".to_string());
@@ -449,7 +447,9 @@ impl LauncherUI {
         ui.label(theme::section_title("В сети").size(22.));
         ui.add_space(12.);
         let discovered = self.discovery.get_active_hosts();
-        if discovered.is_empty() {
+        if !config.lan_discovery {
+            ui.label(theme::dim("Поиск по локальной сети выключен"));
+        } else if discovered.is_empty() {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(theme::dim("Поиск компьютеров…"));
@@ -458,7 +458,15 @@ impl LauncherUI {
             for host in discovered {
                 let card_res = self.draw_host_card(ui, &host);
                 if let Some(target_addr) = card_res {
-                    if self.ensure_valid_auth_token(config) {
+                    if !config.client_tokens.contains_key(&target_addr)
+                        && self.parse_manual_endpoint().as_ref() != Some(&target_addr)
+                    {
+                        self.manual_ip_input = target_addr.clone();
+                        self.auth_token_input.clear();
+                        self.error_message = Some("Введите токен выбранного компьютера".into());
+                    } else if config.client_tokens.contains_key(&target_addr)
+                        || self.ensure_valid_auth_token(config, &target_addr)
+                    {
                         config.record_ip(&host.beacon.host_ip);
                         action = LauncherAction::Connect(target_addr);
                     }
@@ -488,6 +496,9 @@ impl LauncherUI {
                     .hint_text("IP или имя хоста")
                     .vertical_align(egui::Align::Center),
             );
+            if addr.changed() {
+                self.auth_token_input = saved_token(config, &self.manual_ip_input);
+            }
             ui.label(theme::dim("Токен доступа"));
             let token = ui.add_sized(
                 [w, theme::CONTROL_HEIGHT],
@@ -495,16 +506,6 @@ impl LauncherUI {
                     .font(egui::TextStyle::Monospace)
                     .vertical_align(egui::Align::Center),
             );
-            if token.changed() {
-                if let Some(value) =
-                    host_server::HostConfig::parse_auth_token_str(&self.auth_token_input)
-                {
-                    if config.auth_token != value {
-                        config.auth_token = value;
-                        config.save();
-                    }
-                }
-            }
             ui.add_space(6.);
             let enter = (addr.lost_focus() || token.lost_focus())
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -515,7 +516,7 @@ impl LauncherUI {
             highlight_focus(ui, &submit);
             if (submit.clicked() || enter) && self.connecting_addr.is_none() {
                 if let Some(target) = self.parse_manual_endpoint() {
-                    if self.ensure_valid_auth_token(config) {
+                    if self.ensure_valid_auth_token(config, &target) {
                         config.record_ip(&self.manual_ip_input);
                         action = LauncherAction::Connect(target);
                     }
@@ -530,6 +531,7 @@ impl LauncherUI {
                     for ip in &config.recent_ips {
                         if ui.button(ip.as_str()).clicked() {
                             self.manual_ip_input = ip.clone();
+                            self.auth_token_input = saved_token(config, ip);
                         }
                     }
                 });
@@ -769,11 +771,32 @@ impl LauncherUI {
                     }
 
                     ui.add_space(8.0);
+                    ui.add_enabled_ui(!is_running, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Привязка IP");
+                            let before = config.lan_discovery;
+                            let changed = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut config.bind_address)
+                                        .desired_width(140.),
+                                )
+                                .changed()
+                                | ui.checkbox(&mut config.stun, "STUN").changed()
+                                | ui.checkbox(&mut config.lan_discovery, "Обнаружение в LAN")
+                                    .changed();
+                            if before != config.lan_discovery {
+                                self.discovery = LanDiscovery::configured(config.lan_discovery);
+                            }
+                            if changed {
+                                config.save();
+                            }
+                        });
+                    });
                     let active_token = self
                         .host_server_info
                         .as_ref()
                         .filter(|i| i.is_running && i.auth_token != 0)
-                        .map_or(config.auth_token, |i| i.auth_token);
+                        .map_or(config.host_auth_token, |i| i.auth_token);
                     let token_hex = format!("{:016x}", active_token);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
@@ -1539,6 +1562,12 @@ fn is_valid_hostname(host: &str) -> bool {
 }
 
 /// Проверяет синтаксис адреса и нормализует его к виду `host:port` без блокирующего DNS-запроса.
+fn saved_token(config: &AppConfig, ip: &str) -> String {
+    normalize_endpoint(ip)
+        .and_then(|target| config.client_tokens.get(&target))
+        .map(|t| format!("{t:016x}"))
+        .unwrap_or_default()
+}
 pub fn normalize_endpoint(raw: &str) -> Option<String> {
     let input = raw.trim();
     if input.is_empty() || input.bytes().any(|b| b.is_ascii_whitespace()) {

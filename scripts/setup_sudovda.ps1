@@ -18,8 +18,6 @@ function Test-IsAdmin {
 }
 
 function Find-SevenZip {
-    $cmd = Get-Command 7z -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
     foreach ($candidate in @(
         "$env:ProgramFiles\7-Zip\7z.exe",
         "${env:ProgramFiles(x86)}\7-Zip\7z.exe"
@@ -36,35 +34,33 @@ function Install-FromDriverDir([string]$Dir) {
         throw "Для установки драйвера SudoVDA запустите PowerShell от имени администратора."
     }
 
-    $installBat = Join-Path $Dir "install.bat"
-    if (Test-Path -LiteralPath $installBat) {
-        Write-Host "Запуск $installBat..." -ForegroundColor Cyan
-        & cmd.exe /c "`"$installBat`""
-        if ($LASTEXITCODE -ne 0) {
-            throw "install.bat завершился с кодом $LASTEXITCODE"
+    $pins = @{
+        'nefconc.exe' = '9DBA1F1A9E2B21843C4A0CA6C6FFA9E747250DD6E42C8C14325CA069AD43EA8F'
+        'sudovda.cat' = '2F9189DE5604BEC9D86F51640CC540639E394D9AD0F8E689129375E95F2D22F8'
+        'sudovda.cer' = '6ACCDCD519F6179D967DB4EAA20ECF25A732BA30E87F4CFFEBC768B2C13C9007'
+        'SudoVDA.dll' = '47EE263CB5DE9382C6630A2D7F3DAFEC4A49419F953BEEC869CA5DD0C460FF63'
+        'SudoVDA.inf' = 'AD69AC682756F0CF339B081FAC7E6E8159FDF2CA01CA69DF8945C7246C286925'
+    }
+    foreach ($name in $pins.Keys) {
+        if ((Get-FileHash -LiteralPath (Join-Path $Dir $name) -Algorithm SHA256).Hash -ne $pins[$name]) {
+            throw "Unexpected SHA-256 for $name"
         }
-        return
     }
-
-    $infPath = Join-Path $Dir "SudoVDA.inf"
-    if (-not (Test-Path -LiteralPath $infPath)) {
-        throw "В папке '$Dir' не найдены ни install.bat, ни SudoVDA.inf"
+    $thumb = '3C918FC73525AD8B1521B6DB26B71F694277CC49'
+    $cer = [Security.Cryptography.X509Certificates.X509Certificate2]::new((Join-Path $Dir 'sudovda.cer'))
+    if ($cer.Thumbprint -ne $thumb) { throw 'Unexpected SudoVDA certificate' }
+    foreach ($name in 'nefconc.exe','sudovda.cat','SudoVDA.dll') {
+        $sig = Get-AuthenticodeSignature -LiteralPath (Join-Path $Dir $name)
+        $expected = if ($name -eq 'nefconc.exe') { 'FF0CCF318FD8C14775023A0B52C28FFCCA59D7F7' } else { $thumb }
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne $expected) {
+            throw "Windows does not trust the pinned signature for $name. No root certificates were installed."
+        }
     }
-
-    $cerPath = Join-Path $Dir "sudovda.cer"
-    if (Test-Path -LiteralPath $cerPath) {
-        & certutil.exe -addstore -f root $cerPath
-        & certutil.exe -addstore -f TrustedPublisher $cerPath
-    }
-
-    $nefconc = Join-Path $Dir "nefconc.exe"
-    if (Test-Path -LiteralPath $nefconc) {
-        & $nefconc --remove-device-node --hardware-id "root\sudomaker\sudovda" --class-guid "4D36E968-E325-11CE-BFC1-08002BE10318" | Out-Null
-        & $nefconc --create-device-node --class-name Display --class-guid "4D36E968-E325-11CE-BFC1-08002BE10318" --hardware-id "root\sudomaker\sudovda"
-        & $nefconc --install-driver --inf-path $infPath
-    } else {
-        & pnputil.exe /add-driver $infPath /install
-    }
+    $nefconc = Join-Path $Dir 'nefconc.exe'
+    & $nefconc --create-device-node --class-name Display --class-guid '4D36E968-E325-11CE-BFC1-08002BE10318' --hardware-id 'root\sudomaker\sudovda'
+    if ($LASTEXITCODE) { throw 'Device creation failed' }
+    & $nefconc --install-driver --inf-path (Join-Path $Dir 'SudoVDA.inf')
+    if ($LASTEXITCODE) { throw 'Installation failed' }
 }
 
 Write-Host "=== Проверка драйвера виртуального монитора SudoVDA ===" -ForegroundColor Cyan
@@ -79,7 +75,7 @@ if ($existing) {
     Write-Host "[WARN] Устройство SudoVDA найдено, но статус: $($existing.Status)" -ForegroundColor Yellow
 }
 
-if ([string]::IsNullOrWhiteSpace($DriverDir)) {
+if ($AutoInstall -and [string]::IsNullOrWhiteSpace($DriverDir)) {
     foreach ($candidate in @(
         "$env:ProgramFiles\Apollo\drivers\sudovda",
         "${env:ProgramFiles(x86)}\Apollo\drivers\sudovda"
@@ -102,45 +98,18 @@ if (-not [string]::IsNullOrWhiteSpace($DriverDir)) {
     }
 
     Write-Host "Скачивание релиза Apollo (SudoVDA)..." -ForegroundColor Cyan
-    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/ClassicOldSong/Apollo/releases/latest"
-    $asset = $release.assets | Where-Object { $_.name -like "Apollo-*.exe" } | Select-Object -First 1
-    if (-not $asset) {
-        throw "Не найден установщик Apollo-*.exe в последнем релизе."
-    }
-
-    $tmpExe = Join-Path $env:TEMP $asset.name
-    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpExe
-
     $sevenZip = Find-SevenZip
-    if ($sevenZip) {
-        Write-Host "Извлечение только драйвера SudoVDA через 7-Zip..." -ForegroundColor Cyan
-        $tmpExtract = Join-Path $env:TEMP "sudovda-extract"
-        if (Test-Path -LiteralPath $tmpExtract) {
-            Remove-Item -LiteralPath $tmpExtract -Recurse -Force
-        }
-        & $sevenZip x $tmpExe "drivers\sudovda\*" "-o$tmpExtract" -y | Out-Null
-        $extractedDir = Join-Path $tmpExtract "drivers\sudovda"
-        if (-not (Test-Path -LiteralPath $extractedDir)) {
-            throw "Не удалось извлечь drivers\sudovda из $tmpExe"
-        }
-        Install-FromDriverDir -Dir $extractedDir
-    } else {
-        Write-Host "Тихая установка Apollo (включает драйвер SudoVDA)..." -ForegroundColor Cyan
-        $proc = Start-Process -FilePath $tmpExe -ArgumentList "/S" -Wait -PassThru
-        if ($proc.ExitCode -ne 0) {
-            throw "Установщик $($asset.name) завершился с кодом $($proc.ExitCode)"
-        }
-        # Останавливаем фоновый сервис и процесс Apollo, чтобы не конфликтовали с Remote-Ward
-        $svc = Get-Service -Name "ApolloService" -ErrorAction SilentlyContinue
-        if ($svc) {
-            if ($svc.Status -eq "Running") {
-                Stop-Service -Name "ApolloService" -Force -ErrorAction SilentlyContinue
-            }
-            Set-Service -Name "ApolloService" -StartupType Disabled -ErrorAction SilentlyContinue
-            Write-Host "Сервис ApolloService остановлен и переведён в Disabled (оставлен только драйвер SudoVDA)." -ForegroundColor Gray
-        }
-        Get-Process -Name "sunshine" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    if (-not $sevenZip) { throw '7-Zip is required for extraction. Alternatively use -DriverDir.' }
+    $tmpExtract = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+    New-Item -ItemType Directory -Path $tmpExtract | Out-Null
+    $tmpExe = Join-Path $tmpExtract 'Apollo-0.4.6.exe'
+    Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe' -OutFile $tmpExe
+    if ((Get-FileHash -LiteralPath $tmpExe -Algorithm SHA256).Hash -ne '42B2AEFAACB3474511517A56B96EE9F0517F30AC38B5DD2FDA9FD5B478F5021A') {
+        throw 'Apollo SHA-256 mismatch'
     }
+    & $sevenZip x $tmpExe 'drivers\sudovda\*' "-o$tmpExtract" -y | Out-Null
+    if ($LASTEXITCODE) { throw 'Driver extraction failed' }
+    Install-FromDriverDir -Dir (Join-Path $tmpExtract 'drivers\sudovda')
 } else {
     Write-Host ""
     Write-Host "Драйвер SudoVDA на этом ПК не найден." -ForegroundColor Yellow

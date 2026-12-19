@@ -39,7 +39,7 @@ pub(crate) struct Report {
 struct Route {
     menu: Binding,
     monitor: Binding,
-    monitor_pending: bool,
+
     monitor_held: bool,
     #[cfg(test)]
     report: Report,
@@ -54,7 +54,7 @@ impl Default for Route {
             report: Report::default(),
             menu: crate::config::AppConfig::default().menu(),
             monitor: crate::config::AppConfig::default().monitor(),
-            monitor_pending: false,
+
             monitor_held: false,
             tx: None,
             down: [[false; 256]; 2],
@@ -68,7 +68,7 @@ impl Route {
         focused: bool,
         key: &KBDLLHOOKSTRUCT,
         is_down: bool,
-        hud: &AtomicBool,
+        capture: &Capture,
     ) -> bool {
         #[cfg(test)]
         {
@@ -102,7 +102,7 @@ impl Route {
             code => code as u16,
         };
         let extended = key.flags.contains(LLKHF_EXTENDED);
-        let handled = self.forward(scan, extended, is_down, hud);
+        let handled = self.forward(scan, extended, is_down, capture);
         #[cfg(test)]
         if handled {
             self.report.suppressed += 1;
@@ -112,7 +112,7 @@ impl Route {
 
     // Both paths share a single pressed set, so a release arriving through the
     // other path still balances a press. Only the hook can suppress Windows.
-    fn forward(&mut self, scan: u16, extended: bool, is_down: bool, hud: &AtomicBool) -> bool {
+    fn forward(&mut self, scan: u16, extended: bool, is_down: bool, capture: &Capture) -> bool {
         let Some(&held) = self.down[extended as usize].get(scan as usize) else {
             return false;
         };
@@ -134,14 +134,16 @@ impl Route {
         let matches_mods = |b: Binding| !win && (ctrl, shift, alt) == (b.ctrl, b.shift, b.alt);
         if is_down && !held {
             if monitor_key && matches_mods(self.monitor) {
-                self.monitor_pending = true;
+                capture.monitor_pending.store(true, Ordering::Release);
+                capture.wake();
                 self.monitor_held = true;
                 return true;
             }
             if keycode_to_scancode(self.menu.key) == Some((scan, extended))
                 && matches_mods(self.menu)
             {
-                hud.store(true, Ordering::Release);
+                capture.open_hud.store(true, Ordering::Release);
+                capture.wake();
                 return true;
             }
         }
@@ -172,7 +174,6 @@ impl Route {
     }
 
     fn release(&mut self) {
-        self.monitor_pending = false;
         self.monitor_held = false;
         let Some(tx) = self.tx.take() else {
             return;
@@ -202,6 +203,8 @@ pub(super) struct Capture {
     #[cfg(test)]
     installed: AtomicBool,
     open_hud: AtomicBool,
+    monitor_pending: AtomicBool,
+    pub(super) proxy: std::sync::OnceLock<winit::event_loop::EventLoopProxy<crate::tray::Event>>,
     #[cfg(test)]
     busy: AtomicU64,
     window_presses: AtomicU64,
@@ -211,6 +214,11 @@ pub(super) struct Capture {
 }
 
 impl Capture {
+    fn wake(&self) {
+        if let Some(p) = self.proxy.get() {
+            let _ = p.send_event(crate::tray::Event::Wake);
+        }
+    }
     pub(super) fn configure(&self, cfg: &crate::config::AppConfig) {
         let mut route = self.route.lock();
         route.menu = cfg.menu();
@@ -218,7 +226,7 @@ impl Capture {
     }
 
     pub(super) fn take_monitor(&self) -> bool {
-        std::mem::take(&mut self.route.lock().monitor_pending)
+        self.monitor_pending.swap(false, Ordering::AcqRel)
     }
 
     pub(super) fn reset(&self) {
@@ -251,6 +259,7 @@ impl Capture {
             // Complete any in-flight send before enqueueing all releases.
             self.route.lock().release();
         }
+        self.monitor_pending.store(false, Ordering::Release);
         self.open_hud.store(false, Ordering::Release);
     }
 
@@ -295,7 +304,7 @@ impl Capture {
         {
             return;
         }
-        let _forwarded = route.forward(scan, extended, down, &self.open_hud);
+        let _forwarded = route.forward(scan, extended, down, self);
         #[cfg(test)]
         if _forwarded {
             #[cfg(test)]
@@ -392,7 +401,7 @@ unsafe fn dispatch(
                 }
                 // SAFETY: HC_ACTION provides a live KBDLLHOOKSTRUCT until this call returns.
                 let key = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
-                route.hook(focused, key, is_down, &capture.open_hud)
+                route.hook(focused, key, is_down, capture)
             })
             .unwrap_or(false)
         {

@@ -16,3 +16,6 @@ tracing = { workspace = true }
 bytemuck = { workspace = true }
 parking_lot = { workspace = true }
 socket2 = { workspace = true }
+
+snow = "0.10.3"
+sha2 = "0.10"

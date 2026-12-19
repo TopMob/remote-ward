@@ -1,4 +1,4 @@
-use clipboard_win::{get_clipboard_string, seq_num, set_clipboard_string};
+use clipboard_win::{formats::Unicode, seq_num, Clipboard};
 use core_protocol::ControlMessage;
 use std::num::NonZeroU32;
 
@@ -30,7 +30,10 @@ impl Exchange {
             if value.is_empty() || value.len() > LIMIT || value.contains('\0') {
                 return;
             }
-            if set_clipboard_string(&value).is_err() {
+            if Clipboard::new()
+                .and_then(|_guard| clipboard_win::set(Unicode, value.as_str()))
+                .is_err()
+            {
                 return;
             }
             self.local = seq_num();
@@ -42,7 +45,9 @@ impl Exchange {
         let now = seq_num();
         if self.ready && now.is_some() && self.local != now {
             self.pending = None;
-            if let Ok(text) = get_clipboard_string() {
+            if let Ok(text) =
+                Clipboard::new().and_then(|_guard| clipboard_win::get::<String, _>(Unicode))
+            {
                 if seq_num() == now {
                     self.local = now;
                     self.serial += 1;
@@ -93,5 +98,33 @@ mod tests {
         assert!(bytes.len() < 1200);
         assert!(matches!(ControlMessage::from_packet(&bytes).unwrap(),
             ControlMessage::Clipboard { session_id: 7, text: Some(value), .. } if value == text));
+    }
+}
+
+#[derive(Default)]
+pub struct SharedExchange(std::sync::Arc<parking_lot::Mutex<Option<Exchange>>>);
+impl SharedExchange {
+    pub async fn receive(&self, serial: u64, ack: u64, text: Option<String>) {
+        let state = self.0.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            state
+                .lock()
+                .get_or_insert_with(Exchange::new)
+                .receive(serial, ack, text)
+        })
+        .await;
+    }
+    pub async fn packet(&self, sid: u64) -> ControlMessage {
+        let state = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            state.lock().get_or_insert_with(Exchange::new).packet(sid)
+        })
+        .await
+        .unwrap_or(ControlMessage::Clipboard {
+            session_id: sid,
+            serial: 0,
+            ack: 0,
+            text: None,
+        })
     }
 }

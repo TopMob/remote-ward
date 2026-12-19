@@ -17,7 +17,7 @@ if exist "client-app.exe" (
     if exist "Cargo.toml" (
         where cargo >nul 2>&1
         if !ERRORLEVEL! equ 0 (
-            powershell -NoProfile -File "scripts\prepare-launch.ps1"
+            powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\prepare-launch.ps1"
             if !ERRORLEVEL! equ 10 (
                 echo [Remote-Ward] Opening running client...
             ) else (
@@ -45,12 +45,9 @@ if not defined BIN_PATH (
     exit /b 1
 )
 
-echo [Remote-Ward] Starting Remote-Ward Client as Administrator (%BIN_PATH%)...
-if "%~1"=="" (
-    powershell -NoProfile -Command "try { Start-Process -FilePath '%~dp0%BIN_PATH%' -WorkingDirectory '%~dp0' -Verb RunAs -ErrorAction Stop; exit 0 } catch { exit 1 }"
-) else (
-    powershell -NoProfile -Command "try { Start-Process -FilePath '%~dp0%BIN_PATH%' -ArgumentList '%*' -WorkingDirectory '%~dp0' -Verb RunAs -ErrorAction Stop; exit 0 } catch { exit 1 }"
-)
+setlocal DisableDelayedExpansion
+echo [Remote-Ward] Starting Remote-Ward Client...
+start "" /D "%~dp0." "%~dp0%BIN_PATH%" %*
 set "APP_EXIT_CODE=%ERRORLEVEL%"
 
 if %APP_EXIT_CODE% neq 0 (

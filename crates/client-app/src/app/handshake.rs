@@ -3,12 +3,39 @@ use core_protocol::{ClientHello, ControlMessage, ServerHello, StreamSize};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+#[cfg(test)]
 use tokio::net::UdpSocket;
 use tokio::sync::{oneshot, Notify};
 use tokio::time::{timeout, timeout_at, Instant};
 
-pub(super) struct Handshake<'a> {
-    pub socket: &'a UdpSocket,
+pub(super) trait Channel: Sync {
+    fn send_to(
+        &self,
+        data: &[u8],
+        peer: SocketAddr,
+    ) -> impl std::future::Future<Output = std::io::Result<usize>> + Send;
+    fn recv_from(
+        &self,
+        data: &mut [u8],
+    ) -> impl std::future::Future<Output = std::io::Result<(usize, SocketAddr)>> + Send;
+}
+macro_rules! channel {
+    ($t:ty) => {
+        impl Channel for $t {
+            async fn send_to(&self, data: &[u8], peer: SocketAddr) -> std::io::Result<usize> {
+                self.send_to(data, peer).await
+            }
+            async fn recv_from(&self, data: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+                self.recv_from(data).await
+            }
+        }
+    };
+}
+channel!(core_transport::secure::Control);
+#[cfg(test)]
+channel!(UdpSocket);
+pub(super) struct Handshake<'a, S: Channel> {
+    pub socket: &'a S,
     pub host: SocketAddr,
     pub running: &'a AtomicBool,
     pub cancel: &'a Notify,
@@ -16,7 +43,7 @@ pub(super) struct Handshake<'a> {
     pub size: StreamSize,
 }
 
-impl Handshake<'_> {
+impl<S: Channel> Handshake<'_, S> {
     pub(super) async fn release(&self, session_id: u64, reason: &str) {
         if let Ok(bytes) = (ControlMessage::Disconnect {
             session_id,

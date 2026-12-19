@@ -244,7 +244,10 @@ impl DxgiCapturer {
             let hr = e.code();
             if hr == DXGI_ERROR_WAIT_TIMEOUT {
                 return Err(CaptureError::Timeout(timeout_ms));
-            } else if hr == DXGI_ERROR_ACCESS_LOST {
+            } else if hr == DXGI_ERROR_ACCESS_LOST
+                || hr == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED
+                || hr == windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET
+            {
                 return Err(CaptureError::AccessLost);
             } else if hr == DXGI_ERROR_MODE_CHANGE_IN_PROGRESS {
                 return Err(CaptureError::ModeChanged);

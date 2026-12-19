@@ -483,6 +483,7 @@ impl WasapiAudioPlayer {
                             let n = playback.render(
                                 &mut audio_queue.lock(),
                                 active.buffer_frame_count.saturating_sub(padding),
+                                padding,
                                 active.format.sample_rate,
                                 Instant::now(),
                             );

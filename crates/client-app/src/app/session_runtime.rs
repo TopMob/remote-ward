@@ -477,15 +477,16 @@ pub(super) async fn spawn_streaming_pipeline(
     let video_socket = control_socket.media(video_socket_std);
 
     // 3. Отправляем ClientHello с динамическим портом local_video_port и ожидаем ServerHello
-    let target_bitrate = core_protocol::video_kbps(config.bitrate_mbps);
-    let target_fps = config.target_fps;
+    let profile = config.profile(&host_endpoint);
+    let target_bitrate = core_protocol::video_kbps(profile.bitrate_mbps);
+    let target_fps = profile.target_fps;
 
     let probe_task = probe.clone();
     let mut routes = tokio::select! {
         _ = cancel_notify.notified() => return Err("Подключение отменено".into()),
         result = tokio::task::spawn_blocking(move || probe_task.routes()) => result.map_err(|e|e.to_string())?,
     };
-    let preference = (!config.auto_codec).then_some(config.preferred_codec);
+    let preference = (!profile.auto_codec).then_some(profile.preferred_codec);
     rank_routes(&mut routes, preference, target_fps);
     tracing::debug!(?routes, ?preference, target_fps, "ranked decoder paths");
     let offered: Vec<_> = routes.iter().map(|route| route.codec).collect();
@@ -512,7 +513,7 @@ pub(super) async fn spawn_streaming_pipeline(
         running: &is_running,
         cancel: &cancel_notify,
         rate: target_bitrate,
-        size: config.stream_size,
+        size: profile.stream_size,
     };
     let (server_hello, channels) = handshake
         .negotiate(offer, |reply| {
@@ -551,11 +552,12 @@ pub(super) async fn spawn_streaming_pipeline(
         None::<Instant>,
     )));
     let privacy_display_ctrl = Arc::clone(&privacy_display_state);
-    let mic_state = Arc::new(parking_lot::Mutex::new((MicState::Off, None::<Instant>)));
-    let mic_state_ctrl = Arc::clone(&mic_state);
-    let mic_capture: Arc<parking_lot::Mutex<Option<host_server::WasapiAudioCapture>>> =
-        Arc::new(parking_lot::Mutex::new(None));
-    let mic_capture_ctrl = Arc::clone(&mic_capture);
+    let microphone = Arc::new(parking_lot::Mutex::new(Microphone::default()));
+    let mic_ctrl = microphone.clone();
+    let control_feedback = control_cmd_tx.clone();
+    let mic_sender = Arc::new(parking_lot::Mutex::new(
+        host_server::audio::AudioTx::default(),
+    ));
     let mic_video_socket = Arc::clone(&video_socket);
     let now = Instant::now();
     let heartbeat = Arc::new(parking_lot::Mutex::new(Heartbeat::new(now)));
@@ -570,7 +572,15 @@ pub(super) async fn spawn_streaming_pipeline(
     let is_running_ctrl_rx = Arc::clone(&is_running);
     let cancel_ctrl_rx = Arc::clone(&cancel_notify);
     let ctrl_socket_rx = Arc::clone(&control_socket);
-    let size_limit = config.stream_size;
+    let size_limit = profile.stream_size;
+    let mut adaptive = profile
+        .adaptive_resolution
+        .then(|| resolution::AdaptiveResolution::new(size_limit));
+    let report_metrics = metrics.clone();
+    let mut dimensions = (server_hello.width, server_hello.height);
+    report_metrics.network.lock().dimensions = dimensions;
+    let mut last_report = 0;
+    let mut probe_sequence = 0u64;
     let share = config.clipboard;
     let current_rtt_rx = Arc::clone(&current_rtt_us);
     tasks.push(tokio::spawn(async move {
@@ -625,7 +635,9 @@ pub(super) async fn spawn_streaming_pipeline(
                                 if core_protocol::valid_stream_size(width, height)
                                     && size_limit.fit((width, height)) == (width, height)
                                 {
-                                    let _ = monitor_resize_tx.send((width, height));
+                                    dimensions = (width, height);
+                                    report_metrics.network.lock().dimensions = dimensions;
+                                    let _ = monitor_resize_tx.send(dimensions);
                                 }
                             }
                             ControlMessage::PrivacyDisplayAck {
@@ -653,19 +665,59 @@ pub(super) async fn spawn_streaming_pipeline(
                                     if core_protocol::valid_stream_size(width, height)
                                         && size_limit.fit((width, height)) == (width, height)
                                     {
-                                        let _ = monitor_resize_tx.send((width, height));
+                                        dimensions = (width, height);
+                                        report_metrics.network.lock().dimensions = dimensions;
+                                        let _ = monitor_resize_tx.send(dimensions);
                                     }
                                 }
                             }
+                            ControlMessage::StreamReport {
+                                sequence,
+                                width,
+                                height,
+                                capture_us,
+                                encode_us,
+                                mic_ready,
+                                ..
+                            } if sequence > last_report
+                                && core_protocol::valid_stream_size(width, height)
+                                && size_limit.fit((width, height)) == (width, height) =>
+                            {
+                                last_report = sequence;
+                                if dimensions != (width, height) {
+                                    dimensions = (width, height);
+                                    let _ = monitor_resize_tx.send(dimensions);
+                                    // The first IDR can arrive before its control acknowledgement.
+                                    let _ =
+                                        control_feedback.send(ControlMessage::RequestKeyframe {
+                                            session_id,
+                                            reason: core_protocol::KeyframeReason::DecoderReset,
+                                        });
+                                }
+                                let mut sample = report_metrics.network.lock();
+                                sample.dimensions = dimensions;
+                                sample.reported_at = Some(Instant::now());
+                                sample.capture_us = capture_us;
+                                sample.encode_us = encode_us;
+                                drop(sample);
+                                mic_ctrl.lock().host_ready = mic_ready.unwrap_or(false);
+                            }
                             ControlMessage::MicStatusAck { enabled, error, .. } => {
-                                if enabled && error.is_none() {
+                                let mut mic = mic_ctrl.lock();
+                                if !mic.accepts(enabled, error.is_some()) {
+                                    continue;
+                                }
+                                mic.pending = None;
+                                mic.error = error;
+                                if enabled && mic.error.is_none() {
                                     let sock = Arc::clone(&mic_video_socket);
                                     let is_run = Arc::clone(&is_running_ctrl_rx);
-                                    let mut audio_tx = host_server::audio::AudioTx::default();
+                                    let audio_tx = mic_sender.clone();
+                                    audio_tx.lock().restart();
                                     match host_server::WasapiAudioCapture::start_microphone(
                                         move || is_run.load(Ordering::Acquire),
                                         move |pcm, ts_us| {
-                                            audio_tx.send(
+                                            audio_tx.lock().send(
                                                 session_id,
                                                 core_protocol::ChannelId::AudioClientToHost,
                                                 ts_us,
@@ -677,29 +729,21 @@ pub(super) async fn spawn_streaming_pipeline(
                                         },
                                     ) {
                                         Ok(cap) => {
-                                            *mic_capture_ctrl.lock() = Some(cap);
-                                            let mut guard = mic_state_ctrl.lock();
-                                            guard.0 = MicState::On;
-                                            guard.1 = None;
+                                            mic.capture = Some(cap);
+                                            mic.host_ready = true;
                                         }
                                         Err(e) => {
-                                            *mic_capture_ctrl.lock() = None;
-                                            let mut guard = mic_state_ctrl.lock();
-                                            guard.0 = MicState::Error(format!(
+                                            mic.error = Some(format!(
                                                 "Не удалось открыть микрофон на клиенте: {e}"
                                             ));
-                                            guard.1 = None;
+                                            let _ = control_feedback.send(
+                                                ControlMessage::SetMicEnabled {
+                                                    session_id,
+                                                    enabled: false,
+                                                },
+                                            );
                                         }
                                     }
-                                } else {
-                                    *mic_capture_ctrl.lock() = None;
-                                    let mut guard = mic_state_ctrl.lock();
-                                    guard.1 = None;
-                                    guard.0 = if let Some(err) = error {
-                                        MicState::Error(err)
-                                    } else {
-                                        MicState::Off
-                                    };
                                 }
                             }
                             ControlMessage::Pong {
@@ -840,7 +884,7 @@ pub(super) async fn spawn_streaming_pipeline(
     let video_socket_task = Arc::clone(&video_socket);
     let control_cmd_tx_rx = control_cmd_tx.clone();
     let current_rtt_stats = Arc::clone(&current_rtt_us);
-    let audio_player = Arc::new(if config.audio_enabled {
+    let audio_player = Arc::new(if profile.audio_enabled {
         crate::audio_player::WasapiAudioPlayer::new().ok()
     } else {
         None
@@ -907,12 +951,15 @@ pub(super) async fn spawn_streaming_pipeline(
                         reassembler.take_loss_counts();
                     let kbps = window.take_kbps(last_stats_sent.elapsed());
                     rx_metrics.kbps.store(kbps, Ordering::Relaxed);
-                    *rx_metrics.network.lock() = crate::launcher::NetworkSample {
-                        expected: total_pkts,
-                        missing: packets_lost_window,
-                        repaired: repaired_pkts,
-                        jitter_ms: window.jitter_us / 1000.,
-                    };
+                    let render_latency_us = rx_metrics.render_us.swap(0, Ordering::Relaxed);
+                    {
+                        let mut sample = rx_metrics.network.lock();
+                        sample.render_us = render_latency_us;
+                        sample.expected = total_pkts;
+                        sample.missing = packets_lost_window;
+                        sample.repaired = repaired_pkts;
+                        sample.jitter_ms = window.jitter_us / 1000.;
+                    }
                     let gaps = std::mem::take(&mut sequence_gaps);
                     tracing::debug!(
                         kbps,
@@ -938,9 +985,18 @@ pub(super) async fn spawn_streaming_pipeline(
                         rtt_us: current_rtt_stats.load(Ordering::Relaxed),
                         jitter_us: window.jitter_us.round() as u32,
                         decode_latency_us: rx_metrics.decode_us.swap(0, Ordering::Relaxed),
-                        render_latency_us: rx_metrics.render_us.swap(0, Ordering::Relaxed),
+                        render_latency_us,
                         packet_loss_rate: loss_rate,
                         nack_sent_count: nack_count,
+                    });
+                    probe_sequence += 1;
+                    let limit = adaptive.as_mut().map(|ctl| {
+                        ctl.observe(total_pkts, loss_rate, window.jitter_us.round() as u32)
+                    });
+                    let _ = control_cmd_tx_rx.send(ControlMessage::StreamProbe {
+                        session_id,
+                        sequence: probe_sequence,
+                        limit,
                     });
                     nack_sent_window = 0;
                     last_stats_sent = Instant::now();
@@ -1107,12 +1163,11 @@ pub(super) async fn spawn_streaming_pipeline(
         current_monitor_shared,
         display_mode_1to1: (display.0, display.1, refresh_1to1),
         privacy_display_state,
-        mic_state,
-        mic_capture,
+        microphone,
         disconnect_reason,
     };
 
-    if !config.audio_enabled {
+    if !profile.audio_enabled {
         let _ = session
             .control_tx
             .send(ControlMessage::SetHostAudioEnabled {
@@ -1120,7 +1175,7 @@ pub(super) async fn spawn_streaming_pipeline(
                 enabled: false,
             });
     }
-    if config.mic_auto_enable {
+    if profile.mic_auto_enable {
         session.toggle_mic();
     }
 

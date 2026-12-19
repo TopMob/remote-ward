@@ -143,7 +143,10 @@ impl LauncherUI {
                     } else if config.client_tokens.contains_key(&target_addr)
                         || self.ensure_valid_auth_token(config, &target_addr)
                     {
-                        config.record_ip(&host.beacon.host_ip);
+                        self.manual_ip_input = target_addr.clone();
+                        self.auth_token_input = saved_token(config, &target_addr);
+                        self.speed = SpeedTest::default();
+                        config.record_ip(&target_addr);
                         action = LauncherAction::Connect(target_addr);
                     }
                 }
@@ -203,7 +206,14 @@ impl LauncherUI {
             if addr.changed() || token.changed() {
                 self.speed = SpeedTest::default();
             }
-            if self.speed.draw(ui, config, self.connecting_addr.is_none()) {
+            let endpoint = self.parse_manual_endpoint().unwrap_or_default();
+            if config.profiles.contains_key(&endpoint.to_ascii_lowercase()) {
+                ui.label(theme::dim("Действует отдельный профиль видео и звука"));
+            }
+            if self
+                .speed
+                .draw(ui, config, &endpoint, self.connecting_addr.is_none())
+            {
                 if let Some(target) = self.parse_manual_endpoint() {
                     if self.ensure_valid_auth_token(config, &target) {
                         self.speed
@@ -230,7 +240,7 @@ impl LauncherUI {
         action
     }
 
-    pub(super) fn mark_custom_if_needed(config: &mut AppConfig) {
+    pub(super) fn mark_custom_if_needed(config: &mut crate::config::StreamProfile) {
         let is_preset_match = (config.quality_preset == "Ultra (45 Mbps, 60 FPS)"
             && config.bitrate_mbps == 45
             && config.target_fps == 60)
@@ -352,7 +362,13 @@ impl SpeedTest {
             let _ = tx.send(measured);
         }));
     }
-    fn draw(&mut self, ui: &mut egui::Ui, config: &mut AppConfig, enabled: bool) -> bool {
+    fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &mut AppConfig,
+        endpoint: &str,
+        enabled: bool,
+    ) -> bool {
         if let Some(rx) = &mut self.result {
             match rx.try_recv() {
                 Ok(m) => {
@@ -385,8 +401,9 @@ impl SpeedTest {
                     .button(format!("Установить {} Мбит/с", m.recommended_mbps))
                     .clicked()
                 {
-                    config.bitrate_mbps = m.recommended_mbps;
-                    LauncherUI::mark_custom_if_needed(config);
+                    let profile = config.profile_mut(endpoint);
+                    profile.bitrate_mbps = m.recommended_mbps;
+                    LauncherUI::mark_custom_if_needed(profile);
                     config.save();
                 }
             }

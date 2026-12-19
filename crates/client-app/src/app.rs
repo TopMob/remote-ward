@@ -1,4 +1,5 @@
 mod input_controller;
+mod resolution;
 mod session_runtime;
 mod window;
 use input_controller::*;
@@ -272,6 +273,37 @@ impl RawFrameQueue {
     }
 }
 
+#[derive(Default)]
+struct Microphone {
+    pending: Option<(bool, Instant)>,
+    capture: Option<host_server::WasapiAudioCapture>,
+    error: Option<String>,
+    host_ready: bool,
+}
+impl Microphone {
+    fn accepts(&self, enabled: bool, failed: bool) -> bool {
+        self.pending.is_some_and(|(desired, since)| {
+            since.elapsed() < Duration::from_secs(5) && (desired == enabled || (desired && failed))
+        })
+    }
+
+    fn status(&self) -> MicState {
+        if self.pending.is_some() {
+            return MicState::Switching;
+        }
+        if let Some(cap) = &self.capture {
+            if !self.host_ready {
+                return MicState::Waiting("Восстанавливаем виртуальный аудиовход хоста".into());
+            }
+            if !cap.ready() {
+                return MicState::Waiting("Ожидаем подключения микрофона".into());
+            }
+            return MicState::On;
+        }
+        self.error.clone().map_or(MicState::Off, MicState::Error)
+    }
+}
+
 pub struct StreamingSession {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     _decoder: DecoderWorker,
@@ -297,8 +329,7 @@ pub struct StreamingSession {
     pub current_monitor_shared: Arc<AtomicU32>,
     pub display_mode_1to1: (u32, u32, u32),
     pub privacy_display_state: Arc<parking_lot::Mutex<(PrivacyDisplayState, Option<Instant>)>>,
-    pub mic_state: Arc<parking_lot::Mutex<(MicState, Option<Instant>)>>,
-    pub mic_capture: Arc<parking_lot::Mutex<Option<host_server::WasapiAudioCapture>>>,
+    microphone: Arc<parking_lot::Mutex<Microphone>>,
     pub disconnect_reason: Arc<parking_lot::Mutex<Option<String>>>,
 }
 
@@ -373,37 +404,30 @@ impl StreamingSession {
     }
 
     fn current_mic_state(&self) -> MicState {
-        let mut guard = self.mic_state.lock();
-        if matches!(guard.0, MicState::Switching) {
-            if let Some(since) = guard.1 {
-                if since.elapsed() >= Duration::from_secs(5) {
-                    guard.0 =
-                        MicState::Error("Таймаут ответа сервера при включении микрофона".into());
-                    guard.1 = None;
+        let mut mic = self.microphone.lock();
+        if let Some((enable, since)) = mic.pending {
+            if since.elapsed() >= Duration::from_secs(5) {
+                mic.pending = None;
+                mic.error = Some("Хост не подтвердил переключение микрофона".into());
+                if enable {
+                    let _ = self.control_tx.send(ControlMessage::SetMicEnabled {
+                        session_id: self.session_id,
+                        enabled: false,
+                    });
                 }
             }
         }
-        if matches!(guard.0, MicState::On)
-            && !self.mic_capture.lock().as_ref().is_some_and(|c| c.ready())
-        {
-            return MicState::Error("Микрофон недоступен. Ожидаем подключения устройства.".into());
-        }
-        guard.0.clone()
+        mic.status()
     }
 
     fn toggle_mic(&self) {
-        let mut guard = self.mic_state.lock();
-        if matches!(guard.0, MicState::Switching) {
+        let mut mic = self.microphone.lock();
+        if mic.pending.is_some() {
             return;
         }
-        let enable = !matches!(guard.0, MicState::On);
-        guard.0 = MicState::Switching;
-        guard.1 = Some(Instant::now());
-        drop(guard);
-
-        if !enable {
-            *self.mic_capture.lock() = None;
-        }
+        let enable = mic.capture.take().is_none();
+        mic.error = None;
+        mic.pending = Some((enable, Instant::now()));
         let _ = self.control_tx.send(ControlMessage::SetMicEnabled {
             session_id: self.session_id,
             enabled: enable,
@@ -413,7 +437,7 @@ impl StreamingSession {
 
 impl Drop for StreamingSession {
     fn drop(&mut self) {
-        *self.mic_capture.lock() = None;
+        *self.microphone.lock() = Microphone::default();
         self.is_running.store(false, Ordering::SeqCst);
         self.cancel_notify.notify_waiters();
         self.raw_frame_queue.close();
@@ -840,9 +864,9 @@ impl RemoteWardClientApp {
             tracing::info!("Запуск встроенного хост-сервера Remote-Ward...");
             self.launcher_ui.host_error = None;
             let host_cfg = host_server::HostConfig {
-                bitrate_kbps: core_protocol::video_kbps(self.app_config.bitrate_mbps),
-                fps: self.app_config.target_fps,
-                preferred_codec: self.app_config.preferred_codec,
+                bitrate_kbps: core_protocol::video_kbps(self.app_config.stream.bitrate_mbps),
+                fps: self.app_config.stream.target_fps,
+                preferred_codec: self.app_config.stream.preferred_codec,
                 monitor_index: self.app_config.selected_monitor,
                 clipboard: self.app_config.clipboard,
                 auth_token: self.app_config.active_host_token(),
@@ -1115,6 +1139,21 @@ mod tests {
     use super::*;
     use windows::Win32::UI::Input::{GetRegisteredRawInputDevices, RAWINPUTDEVICE};
     use winit::platform::windows::EventLoopBuilderExtWindows;
+
+    #[test]
+    fn mic_rejects_late_duplicate_and_opposite_acknowledgements() {
+        let mut mic = Microphone::default();
+        assert!(!mic.accepts(true, false));
+        mic.pending = Some((true, Instant::now()));
+        assert!(mic.accepts(true, false));
+        assert!(mic.accepts(false, true));
+        assert!(!mic.accepts(false, false));
+        mic.pending = Some((false, Instant::now()));
+        assert!(!mic.accepts(true, false));
+        assert!(mic.accepts(false, false));
+        mic.pending = Some((true, Instant::now() - Duration::from_secs(6)));
+        assert!(!mic.accepts(true, false));
+    }
 
     #[test]
     fn launcher_tracks_smooth_scroll_until_it_settles() {

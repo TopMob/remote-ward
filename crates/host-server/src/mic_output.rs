@@ -307,8 +307,44 @@ fn write_pcm_frames(queue: &mut VecDeque<u8>, dst: &mut [u8], format: AudioOutpu
 pub struct VirtualMicPlayer {
     queue: Arc<Mutex<VecDeque<u8>>>,
     is_running: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
     thread_handle: Option<std::thread::JoinHandle<()>>,
     device_name: String,
+}
+
+fn supervise_output(
+    running: &AtomicBool,
+    ready: &AtomicBool,
+    queue: &Mutex<VecDeque<u8>>,
+    init_tx: std::sync::mpsc::Sender<Result<String, String>>,
+    mut open: impl FnMut(&mut dyn FnMut(String)) -> Result<(), String>,
+    mut wait: impl FnMut(Duration),
+) {
+    let mut init = Some(init_tx);
+    let mut delay = Duration::from_millis(250);
+    while running.load(Ordering::Acquire) {
+        let result = open(&mut |name| {
+            ready.store(true, Ordering::Release);
+            if let Some(tx) = init.take() {
+                let _ = tx.send(Ok(name));
+            }
+        });
+        ready.store(false, Ordering::Release);
+        queue.lock().clear();
+        if !running.load(Ordering::Acquire) {
+            break;
+        }
+        let error = result
+            .err()
+            .unwrap_or_else(|| "Вывод звука остановлен".into());
+        if let Some(tx) = init.take() {
+            let _ = tx.send(Err(error));
+            break;
+        }
+        tracing::warn!(%error, ?delay, "Повторное открытие виртуального микрофона");
+        wait(delay);
+        delay = (delay * 2).min(Duration::from_secs(3));
+    }
 }
 
 impl VirtualMicPlayer {
@@ -318,25 +354,35 @@ impl VirtualMicPlayer {
         let is_running = Arc::new(AtomicBool::new(true));
         let is_running_clone = Arc::clone(&is_running);
 
+        let ready = Arc::new(AtomicBool::new(false));
+        let worker_ready = ready.clone();
         let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<String, String>>();
 
         let thread_handle = std::thread::Builder::new()
             .name("virtual-mic-output".into())
             .spawn(move || {
                 let _com = ComInitGuard::init_mta();
-                if let Err(err) = Self::run_loop(&is_running_clone, &queue_clone, Some(init_tx)) {
-                    tracing::warn!("VirtualMicPlayer завершился с ошибкой: {}", err);
-                }
+                supervise_output(
+                    &is_running_clone,
+                    &worker_ready,
+                    &queue_clone,
+                    init_tx,
+                    |started| Self::run_loop(&is_running_clone, &queue_clone, started),
+                    std::thread::park_timeout,
+                );
             })
             .map_err(|e| format!("Не удалось запустить поток виртуального микрофона: {e}"))?;
 
-        let device_name = init_rx
-            .recv_timeout(Duration::from_secs(3))
-            .map_err(|_| "Таймаут инициализации виртуального аудиокабеля".to_string())??;
+        let device_name = init_rx.recv_timeout(Duration::from_secs(3)).map_err(|_| {
+            is_running.store(false, Ordering::Release);
+            thread_handle.thread().unpark();
+            "Таймаут инициализации виртуального аудиокабеля".to_string()
+        })??;
 
         Ok(Self {
             queue,
             is_running,
+            ready,
             thread_handle: Some(thread_handle),
             device_name,
         })
@@ -346,9 +392,15 @@ impl VirtualMicPlayer {
         &self.device_name
     }
 
+    pub fn ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
     pub fn queue_pcm(&self, pcm_bytes: &[u8]) {
         let mut q = self.queue.lock();
-        push_pcm_to_queue(&mut q, pcm_bytes);
+        if self.ready() {
+            push_pcm_to_queue(&mut q, pcm_bytes);
+        }
     }
 
     pub fn clear(&self) {
@@ -358,7 +410,7 @@ impl VirtualMicPlayer {
     fn run_loop(
         is_running: &AtomicBool,
         queue: &Mutex<VecDeque<u8>>,
-        mut init_tx: Option<std::sync::mpsc::Sender<Result<String, String>>>,
+        started: impl FnOnce(String),
     ) -> Result<(), String> {
         // SAFETY: COM инициализирован в MTA на этом потоке.
         unsafe {
@@ -366,27 +418,10 @@ impl VirtualMicPlayer {
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                     .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
 
-            let (device, dev_name) = match find_virtual_cable_render_device(&enumerator) {
-                Ok(res) => res,
-                Err(err) => {
-                    if let Some(tx) = init_tx.take() {
-                        let _ = tx.send(Err(err.clone()));
-                    }
-                    return Err(err);
-                }
-            };
-
-            let audio_client: IAudioClient = match device.Activate(CLSCTX_ALL, None) {
-                Ok(c) => c,
-                Err(e) => {
-                    let msg = format!("Не удалось открыть '{dev_name}': {e}");
-                    if let Some(tx) = init_tx.take() {
-                        let _ = tx.send(Err(msg.clone()));
-                    }
-                    return Err(msg);
-                }
-            };
-
+            let (device, dev_name) = find_virtual_cable_render_device(&enumerator)?;
+            let audio_client: IAudioClient = device
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| format!("Не удалось открыть '{dev_name}': {e}"))?;
             let mix_ptr = audio_client
                 .GetMixFormat()
                 .map_err(|e| format!("GetMixFormat('{dev_name}'): {e}"))?;
@@ -450,39 +485,36 @@ impl VirtualMicPlayer {
                 active_fmt.sample_rate,
                 active_fmt.channels
             );
-            if let Some(tx) = init_tx.take() {
-                let _ = tx.send(Ok(dev_name));
-            }
-
+            started(dev_name);
             let mut playback = crate::audio::Playback::default();
             while is_running.load(Ordering::Relaxed) {
-                let padding = match audio_client.GetCurrentPadding() {
-                    Ok(p) => p,
-                    Err(_) => break,
-                };
+                let padding = audio_client
+                    .GetCurrentPadding()
+                    .map_err(|e| format!("GetCurrentPadding: {e}"))?;
                 let available = buffer_frames.saturating_sub(padding);
                 if available > 0 {
                     let n = playback.render(
                         &mut queue.lock(),
                         available,
+                        padding,
                         active_fmt.sample_rate,
                         Instant::now(),
                     );
                     if n > 0 {
-                        let Ok(ptr) = render_client.GetBuffer(n) else {
-                            break;
-                        };
+                        let ptr = render_client
+                            .GetBuffer(n)
+                            .map_err(|e| format!("GetBuffer: {e}"))?;
                         if ptr.is_null() {
-                            break;
+                            return Err("Пустой буфер WASAPI".into());
                         }
                         let dst = std::slice::from_raw_parts_mut(
                             ptr,
                             n as usize * active_fmt.block_align,
                         );
                         write_pcm_frames(&mut playback.samples, dst, active_fmt);
-                        if render_client.ReleaseBuffer(n, 0).is_err() {
-                            break;
-                        }
+                        render_client
+                            .ReleaseBuffer(n, 0)
+                            .map_err(|e| format!("ReleaseBuffer: {e}"))?;
                     }
                 }
                 std::thread::sleep(Duration::from_millis(3));
@@ -498,6 +530,7 @@ impl Drop for VirtualMicPlayer {
     fn drop(&mut self) {
         self.is_running.store(false, Ordering::Relaxed);
         if let Some(handle) = self.thread_handle.take() {
+            handle.thread().unpark();
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 runtime.spawn_blocking(move || {
                     let _ = handle.join();
@@ -512,6 +545,43 @@ impl Drop for VirtualMicPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cable_reopens_after_failure_without_playing_stale_audio() {
+        let running = AtomicBool::new(true);
+        let ready = AtomicBool::new(false);
+        let queue = Mutex::new(VecDeque::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut attempts = 0;
+        let mut waits = Vec::new();
+        supervise_output(
+            &running,
+            &ready,
+            &queue,
+            tx,
+            |started| {
+                assert!(!ready.load(Ordering::Acquire));
+                assert!(queue.lock().is_empty());
+                attempts += 1;
+                if attempts == 2 {
+                    return Err("missing".into());
+                }
+                started("cable".into());
+                assert!(ready.load(Ordering::Acquire));
+                if attempts == 1 {
+                    queue.lock().extend([1, 2, 3, 4]);
+                    return Err("unplugged".into());
+                }
+                running.store(false, Ordering::Release);
+                Ok(())
+            },
+            |delay| waits.push(delay.as_millis()),
+        );
+        assert_eq!(rx.into_iter().collect::<Vec<_>>(), [Ok("cable".into())]);
+        assert_eq!(waits, [250, 500]);
+        assert_eq!(attempts, 3);
+        assert!(!ready.load(Ordering::Acquire));
+    }
 
     #[test]
     fn detects_virtual_cable_names() {

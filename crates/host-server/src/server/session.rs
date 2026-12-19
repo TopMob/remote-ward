@@ -118,6 +118,11 @@ pub(super) fn prepare_session(
         ?size,
         "encoder opened and produced a probe frame"
     );
+    // A replacement session needs its own explicit microphone request.
+    *state.virtual_mic.lock() = None;
+    *state.stream_ceiling.write() = size;
+    state.capture_us.store(0, Ordering::Relaxed);
+    state.encode_us.store(0, Ordering::Relaxed);
     *state.stream_size.write() = size;
     *state.last_client_activity.lock() = Instant::now();
     *state.client_control_endpoint.write() = Some(src);

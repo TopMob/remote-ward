@@ -28,13 +28,25 @@ pub type OnFrameCallback = Arc<
         + Sync,
 >;
 
+pub(crate) type TimedFrameCallback = Arc<
+    dyn Fn(
+            *mut std::ffi::c_void,
+            *mut std::ffi::c_void,
+            u32,
+            u32,
+            crate::FrameTime,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+        + Send
+        + Sync,
+>;
+
 struct WgcFlags {
-    callback: OnFrameCallback,
+    callback: TimedFrameCallback,
     closed: Arc<AtomicBool>,
 }
 
 struct WgcCaptureHandler {
-    callback: OnFrameCallback,
+    callback: TimedFrameCallback,
     closed: Arc<AtomicBool>,
     last_warn_at: Option<Instant>,
 }
@@ -75,7 +87,8 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
         let texture_raw = frame.as_raw_texture().as_raw();
         let device_raw = frame.device().as_raw();
 
-        if let Err(e) = (self.callback)(texture_raw, device_raw, width, height) {
+        let timestamp = crate::FrameTime::Wgc(frame.timestamp().map_or(0, |time| time.Duration));
+        if let Err(e) = (self.callback)(texture_raw, device_raw, width, height, timestamp) {
             let now = Instant::now();
             let should_warn = self
                 .last_warn_at
@@ -209,6 +222,17 @@ impl WgcCaptureSession {
             + Sync
             + 'static,
     {
+        Self::start_timed(
+            monitor_index,
+            with_cursor,
+            Arc::new(move |tex, dev, w, h, _| callback(tex, dev, w, h)),
+        )
+    }
+    pub(crate) fn start_timed(
+        monitor_index: usize,
+        with_cursor: bool,
+        cb_arc: TimedFrameCallback,
+    ) -> Result<Self, CaptureError> {
         let monitor = Self::resolve_wgc_monitor(monitor_index)?;
         let bounds = Self::query_monitor_bounds(HMONITOR(monitor.as_raw_hmonitor()));
         let width = monitor
@@ -226,7 +250,6 @@ impl WgcCaptureSession {
                 CaptureError::InitializationFailed("Не удалось определить высоту монитора".into())
             })?;
 
-        let cb_arc: OnFrameCallback = Arc::new(callback);
         let closed = Arc::new(AtomicBool::new(false));
 
         let cursor_setting = if with_cursor {
@@ -292,7 +315,7 @@ mod tests {
     fn test_wgc_handler_on_closed_sets_flag() {
         let closed = Arc::new(AtomicBool::new(false));
         let mut handler = WgcCaptureHandler {
-            callback: Arc::new(|_, _, _, _| Ok(())),
+            callback: Arc::new(|_, _, _, _, _| Ok(())),
             closed: Arc::clone(&closed),
             last_warn_at: None,
         };

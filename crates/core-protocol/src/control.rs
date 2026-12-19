@@ -306,6 +306,21 @@ pub enum ControlMessage {
     BandwidthTest {
         step: u8,
     },
+    // Append extensions to preserve all previous bincode discriminants.
+    StreamProbe {
+        session_id: u64,
+        sequence: u64,
+        limit: Option<StreamSize>,
+    },
+    StreamReport {
+        session_id: u64,
+        sequence: u64,
+        width: u32,
+        height: u32,
+        capture_us: u32,
+        encode_us: u32,
+        mic_ready: Option<bool>,
+    },
 }
 
 impl ControlMessage {
@@ -399,7 +414,9 @@ impl ControlMessage {
             Self::SetPrivacyDisplay { session_id, .. } => Some(*session_id),
             Self::PrivacyDisplayAck { session_id, .. } => Some(*session_id),
             Self::SetMicEnabled { session_id, .. } => Some(*session_id),
-            Self::MicStatusAck { session_id, .. } => Some(*session_id),
+            Self::StreamProbe { session_id, .. }
+            | Self::StreamReport { session_id, .. }
+            | Self::MicStatusAck { session_id, .. } => Some(*session_id),
             Self::SetHostAudioEnabled { session_id, .. } => Some(*session_id),
             Self::Clipboard { session_id, .. } | Self::SetLocalCursor { session_id, .. } => {
                 Some(*session_id)

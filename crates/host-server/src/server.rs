@@ -20,7 +20,7 @@ use core_transport::{CongestionConfig, CongestionController, PacedSender};
 use host_capture::{CaptureBackend, ScreenCaptureSession};
 use host_encode::{CaptureFrame, EncodeError, FrameInfo, Output, Pipeline, Settings};
 use host_input::WindowsInputInjector;
-type FrameCallback = host_capture::OnBackendFrameCallback;
+type FrameCallback = host_capture::TimedBackendCallback;
 
 pub struct HostConfig {
     pub bind_ip: std::net::IpAddr,
@@ -176,6 +176,9 @@ pub struct ServerState {
     pub initial_bitrate_kbps: u32,
     pub target_bitrate_kbps: Arc<AtomicU32>,
     pub target_fps: Arc<AtomicU32>,
+    stream_ceiling: RwLock<StreamSize>,
+    capture_us: AtomicU32,
+    encode_us: AtomicU32,
     pub stream_size: Arc<RwLock<StreamSize>>,
     pub display_width: Arc<AtomicU32>,
     pub display_height: Arc<AtomicU32>,
@@ -226,6 +229,9 @@ impl RemoteWardHost {
             initial_bitrate_kbps: initial_bitrate,
             target_bitrate_kbps: Arc::new(AtomicU32::new(initial_bitrate)),
             target_fps: Arc::new(AtomicU32::new(config.fps)),
+            stream_ceiling: Default::default(),
+            capture_us: AtomicU32::new(0),
+            encode_us: AtomicU32::new(0),
             stream_size: Default::default(),
             display_width: Arc::new(AtomicU32::new(0)),
             display_height: Arc::new(AtomicU32::new(0)),

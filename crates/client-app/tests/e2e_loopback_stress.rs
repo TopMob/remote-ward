@@ -78,7 +78,11 @@ async fn real_host_handshake_video_refresh_and_shutdown() {
                 running: &AtomicBool::new(true),
                 cancel: &Notify::new(),
                 rate: 2500,
-                size: StreamSize::P540,
+                size: if attempt == 0 {
+                    StreamSize::P720
+                } else {
+                    StreamSize::P540
+                },
             };
             let offer = ClientHello {
                 client_token: token,
@@ -162,6 +166,86 @@ async fn real_host_handshake_video_refresh_and_shutdown() {
                             }
                         }
                     }
+                }
+            }
+            if attempt == 0 {
+                for (sequence, limit) in [(1, StreamSize::P540), (2, StreamSize::P720)] {
+                    if sequence == 2 {
+                        sleep(Duration::from_millis(3100)).await;
+                    }
+                    let request = ControlMessage::StreamProbe {
+                        session_id: sid,
+                        sequence,
+                        limit: Some(limit),
+                    };
+                    ctrl.send_to(&request.to_packet().unwrap(), addr)
+                        .await
+                        .unwrap();
+                    let expected = limit.fit((
+                        state.display_width.load(Ordering::Relaxed),
+                        state.display_height.load(Ordering::Relaxed),
+                    ));
+                    let (len, _) = timeout(Duration::from_secs(4), ctrl.recv_from(&mut buf))
+                        .await
+                        .map_err(|_| "missing stream report")?
+                        .map_err(|e| e.to_string())?;
+                    match ControlMessage::from_packet(&buf[..len]) {
+                        Ok(ControlMessage::StreamReport {
+                            session_id,
+                            sequence: ack,
+                            width,
+                            height,
+                            encode_us,
+                            ..
+                        }) if session_id == sid
+                            && ack == sequence
+                            && (width, height) == expected
+                            && encode_us > 0 => {}
+                        other => {
+                            return Err(format!(
+                                "invalid resize report {other:?}, expected {expected:?}"
+                            ))
+                        }
+                    }
+                    decoder.flush();
+                    let start = Instant::now();
+                    let mut resized = false;
+                    while start.elapsed() < Duration::from_secs(4) {
+                        let req = ControlMessage::RequestKeyframe {
+                            session_id: sid,
+                            reason: core_protocol::KeyframeReason::DecoderReset,
+                        };
+                        ctrl.send_to(&req.to_packet().unwrap(), addr).await.unwrap();
+                        let until = Instant::now() + Duration::from_millis(300);
+                        while Instant::now() < until {
+                            if let Ok((n, src)) = media.recv_from(&mut buf) {
+                                if src != video_addr {
+                                    continue;
+                                }
+                                if let Ok(Some(frame)) = r.process_packet(&buf[..n]) {
+                                    if !frame.is_keyframe {
+                                        continue;
+                                    }
+                                    if let Some(image) =
+                                        decoder.decode(&frame.data).map_err(|e| e.to_string())?
+                                    {
+                                        resized = (image.width, image.height) == expected
+                                            && !image.data.is_empty();
+                                        if resized {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if resized {
+                            break;
+                        }
+                    }
+                    if !resized {
+                        return Err(format!("no decoded frame after resize {expected:?}"));
+                    }
+                    eprintln!("live resize {expected:?} decoded");
                 }
             }
             if attempt == 1 {

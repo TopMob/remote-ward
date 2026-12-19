@@ -27,13 +27,30 @@ impl LauncherUI {
                 }
             });
             ui.add_space(12.0);
+            let target = self.parse_manual_endpoint().unwrap_or_default().to_ascii_lowercase();
+            if !target.is_empty() {
+                let mut separate = config.profiles.contains_key(&target);
+                let label = format!("Отдельные настройки видео и звука для {target}");
+                if ui.checkbox(&mut separate, label)
+                    .on_hover_text("При отключении профиль удаляется и снова действуют общие настройки.")
+                    .changed()
+                {
+                    if separate {
+                        config.profiles.insert(target.clone(), config.stream.clone());
+                    } else {
+                        config.profiles.remove(&target);
+                    }
+                    config.save();
+                }
+            }
+            let mut profile = config.profile(&target).clone();
             if two_cols {
                 ui.columns(2, |cols| {
-                    cols[0].vertical(|ui| self.draw_settings_video_card(ui, config));
+                    cols[0].vertical(|ui| self.draw_settings_video_card(ui, &mut profile));
                     cols[1].vertical(|ui| self.draw_settings_render_card(ui, config));
                 });
             } else {
-                self.draw_settings_video_card(ui, config);
+                self.draw_settings_video_card(ui, &mut profile);
                 ui.add_space(12.0);
                 self.draw_settings_render_card(ui, config);
             }
@@ -80,26 +97,16 @@ impl LauncherUI {
                 ui.set_width(ui.available_width());
                 ui.label(theme::section_title("Звук и обмен данными"));
                 ui.add_space(8.0);
-                if ui
-                    .checkbox(
-                        &mut config.audio_enabled,
+                ui.checkbox(
+                        &mut profile.audio_enabled,
                         "Слушать звук хоста на клиенте",
                     )
-                    .on_hover_text("При выключении хост прекращает отправку аудиопотока по сети.")
-                    .changed()
-                {
-                    config.save();
-                }
-                if ui
-                    .checkbox(
-                        &mut config.mic_auto_enable,
+                    .on_hover_text("При выключении хост прекращает отправку аудиопотока по сети.");
+                ui.checkbox(
+                        &mut profile.mic_auto_enable,
                         "Передавать микрофон клиента на хост при подключении",
                     )
-                    .on_hover_text("Автоматически запускать передачу микрофона с этого устройства при подключении.")
-                    .changed()
-                {
-                    config.save();
-                }
+                    .on_hover_text("Автоматически запускать передачу микрофона с этого устройства при подключении.");
                 if ui
                     .checkbox(&mut config.clipboard, "Общий буфер обмена (включите на обоих ПК)")
                     .on_hover_text("Синхронизация текста между буфером обмена клиента и хоста.")
@@ -108,32 +115,37 @@ impl LauncherUI {
                     config.save();
                 }
                 ui.add_space(6.0);
-                let overhead_mbps = if config.audio_enabled { 1.6 } else { 0.0 }
-                    + if config.mic_auto_enable { 1.6 } else { 0.0 };
-                ui.label(
-                    RichText::new(format!(
-                        "Доп. нагрузка сверх видео: ~{:.1} Мбит/с",
-                        overhead_mbps
-                    ))
-                    .size(12.0)
-                    .color(theme::TEXT_DIM),
-                );
+                let streams = profile.audio_enabled as u32 + profile.mic_auto_enable as u32;
+                let audio_kbps = streams * host_server::audio::WIRE_KBPS;
+                ui.label(theme::dim(format!("Резерв для аудио · {audio_kbps} кбит/с")));
             });
+            if config.profile(&target) != &profile {
+                *config.profile_mut(&target) = profile;
+                self.profile_dirty = true;
+            }
+            // Avoid encrypting and flushing settings on every slider movement.
+            if self.profile_dirty && !ui.input(|i| i.pointer.primary_down()) {
+                config.save();
+                self.profile_dirty = false;
+            }
         });
         action
     }
 
-    pub(super) fn draw_settings_video_card(&self, ui: &mut egui::Ui, config: &mut AppConfig) {
+    pub(super) fn draw_settings_video_card(
+        &self,
+        ui: &mut egui::Ui,
+        config: &mut crate::config::StreamProfile,
+    ) {
         theme::card(theme::CARD_PADDING)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(theme::section_title("Видео сеанса"));
                 ui.label(theme::dim("Клиент запрашивает эти параметры у хоста."))
-                    .on_hover_text("При запуске встроенного хоста кодек, битрейт и FPS задают начальные значения. Разрешение выбирает клиент.");
+                    .on_hover_text("Встроенный хост берёт начальные значения из общих настроек. Разрешение выбирает клиент.");
                 ui.spacing_mut().combo_width = ui.available_width().min(300.0);
                 ui.add_space(10.0);
 
-                let previous_preset = config.quality_preset.clone();
                 egui::ComboBox::from_id_salt("settings_preset")
                     .width((ui.available_width() - 40.0).max(120.0))
                     .selected_text(&config.quality_preset)
@@ -174,13 +186,9 @@ impl LauncherUI {
                                     }
                                     _ => {}
                                 }
-                                config.save();
                             }
                         }
                     });
-                if config.quality_preset != previous_preset {
-                    config.save();
-                }
 
                 ui.add_space(10.0);
 
@@ -198,7 +206,6 @@ impl LauncherUI {
                                 config.preferred_codec = codec;
                             }
                             Self::mark_custom_if_needed(config);
-                            config.save();
                         }
                     }
                 });
@@ -218,9 +225,6 @@ impl LauncherUI {
                     if resp.changed() {
                         Self::mark_custom_if_needed(config);
                     }
-                    if resp.drag_stopped() || resp.lost_focus() {
-                        config.save();
-                    }
                 });
 
                 ui.add_space(8.0);
@@ -235,7 +239,6 @@ impl LauncherUI {
                             && !is_active
                         {
                             Self::mark_custom_if_needed(config);
-                            config.save();
                         }
                     }
                 });
@@ -249,11 +252,11 @@ impl LauncherUI {
                         (StreamSize::P720, "720p"),
                         (StreamSize::P540, "540p"),
                     ] {
-                        if ui.selectable_value(&mut config.stream_size, size, label).changed() {
-                            config.save();
-                        }
+                        ui.selectable_value(&mut config.stream_size, size, label);
                     }
                 });
+                ui.checkbox(&mut config.adaptive_resolution, "Подстраивать разрешение под сеть")
+                    .on_hover_text("При длительных потерях снижаем разрешение до 720p или 540p. После стабилизации возвращаемся к выбранному пределу.");
             });
     }
 

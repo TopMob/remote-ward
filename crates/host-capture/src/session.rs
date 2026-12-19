@@ -5,7 +5,7 @@ use windows::core::Interface;
 
 use crate::dxgi::DxgiCapturer;
 use crate::error::CaptureError;
-use crate::wgc::{OnFrameCallback, WgcCaptureSession};
+use crate::wgc::{OnFrameCallback, TimedFrameCallback, WgcCaptureSession};
 
 /// Активный бэкенд захвата экрана
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +25,19 @@ pub type OnBackendFrameCallback = Arc<
             u32,
             u32,
             CaptureBackend,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+        + Send
+        + Sync,
+>;
+
+pub type TimedBackendCallback = Arc<
+    dyn Fn(
+            *mut std::ffi::c_void,
+            *mut std::ffi::c_void,
+            u32,
+            u32,
+            CaptureBackend,
+            crate::FrameTime,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
         + Send
         + Sync,
@@ -156,9 +169,26 @@ impl ScreenCaptureSession {
         dxgi_fps: Option<Arc<AtomicU32>>,
         cb_arc: OnBackendFrameCallback,
     ) -> Result<Self, CaptureError> {
+        Self::start_timed(
+            monitor_index,
+            with_cursor,
+            force_dxgi,
+            dxgi_fps,
+            Arc::new(move |tex, dev, w, h, backend, _| cb_arc(tex, dev, w, h, backend)),
+        )
+    }
+
+    pub fn start_timed(
+        monitor_index: usize,
+        with_cursor: bool,
+        force_dxgi: bool,
+        dxgi_fps: Option<Arc<AtomicU32>>,
+        cb_arc: TimedBackendCallback,
+    ) -> Result<Self, CaptureError> {
         if force_dxgi {
-            let cb_dxgi: OnFrameCallback =
-                Arc::new(move |tex, dev, w, h| cb_arc(tex, dev, w, h, CaptureBackend::Dxgi));
+            let cb_dxgi: TimedFrameCallback = Arc::new(move |tex, dev, w, h, time| {
+                cb_arc(tex, dev, w, h, CaptureBackend::Dxgi, time)
+            });
             return Self::start_dxgi_monitor_internal(
                 monitor_index,
                 cb_dxgi,
@@ -169,9 +199,11 @@ impl ScreenCaptureSession {
 
         // 1. Попытка запуска через основной механизм: Windows Graphics Capture (WGC)
         let cb_wgc = Arc::clone(&cb_arc);
-        match WgcCaptureSession::start_monitor(monitor_index, with_cursor, move |tex, dev, w, h| {
-            cb_wgc(tex, dev, w, h, CaptureBackend::Wgc)
-        }) {
+        match WgcCaptureSession::start_timed(
+            monitor_index,
+            with_cursor,
+            Arc::new(move |tex, dev, w, h, time| cb_wgc(tex, dev, w, h, CaptureBackend::Wgc, time)),
+        ) {
             Ok(wgc) => {
                 let width = wgc.width;
                 let height = wgc.height;
@@ -199,8 +231,9 @@ impl ScreenCaptureSession {
         }
 
         // 2. Резервный запуск через DXGI Desktop Duplication (Failover)
-        let cb_dxgi: OnFrameCallback =
-            Arc::new(move |tex, dev, w, h| cb_arc(tex, dev, w, h, CaptureBackend::Dxgi));
+        let cb_dxgi: TimedFrameCallback = Arc::new(move |tex, dev, w, h, time| {
+            cb_arc(tex, dev, w, h, CaptureBackend::Dxgi, time)
+        });
         Self::start_dxgi_monitor_internal(monitor_index, cb_dxgi, dxgi_fps, with_cursor)
     }
 
@@ -217,12 +250,17 @@ impl ScreenCaptureSession {
             + Sync
             + 'static,
     {
-        Self::start_dxgi_monitor_internal(monitor_index, Arc::new(callback), None, true)
+        Self::start_dxgi_monitor_internal(
+            monitor_index,
+            Arc::new(move |tex, dev, w, h, _| callback(tex, dev, w, h)),
+            None,
+            true,
+        )
     }
 
     fn start_dxgi_monitor_internal(
         monitor_index: usize,
-        callback: OnFrameCallback,
+        callback: TimedFrameCallback,
         fps: Option<Arc<AtomicU32>>,
         with_cursor: bool,
     ) -> Result<Self, CaptureError> {
@@ -280,7 +318,13 @@ impl ScreenCaptureSession {
                                 let dev_ptr = capturer.device.as_raw();
                                 let fw = capturer.width;
                                 let fh = capturer.height;
-                                if let Err(e) = callback(tex_ptr, dev_ptr, fw, fh) {
+                                if let Err(e) = callback(
+                                    tex_ptr,
+                                    dev_ptr,
+                                    fw,
+                                    fh,
+                                    crate::FrameTime::Dxgi(frame.info.LastPresentTime),
+                                ) {
                                     tracing::trace!("Ошибка в колбэке кадра DXGI: {:?}", e);
                                 }
                             }

@@ -17,8 +17,32 @@ pub(crate) struct NetworkSample {
     pub missing: u64,
     pub repaired: u64,
     pub jitter_ms: f64,
+    pub reported_at: Option<std::time::Instant>,
+    pub capture_us: u32,
+    pub encode_us: u32,
+    pub render_us: u32,
+    pub dimensions: (u32, u32),
 }
 impl NetworkSample {
+    fn timings(self) -> String {
+        let ms = |us| {
+            if us == 0 {
+                "—".into()
+            } else {
+                format!("{:.2} мс", f64::from(us) / 1000.)
+            }
+        };
+        let fresh = self
+            .reported_at
+            .is_some_and(|time| time.elapsed() < std::time::Duration::from_secs(2));
+        let (w, h) = self.dimensions;
+        format!(
+            "{w}×{h}  ·  Захват {}  ·  Кодирование {}  ·  Отрисовка {}",
+            ms(if fresh { self.capture_us } else { 0 }),
+            ms(if fresh { self.encode_us } else { 0 }),
+            ms(self.render_us)
+        )
+    }
     fn summary(self) -> String {
         if self.expected == 0 {
             return "За последнюю секунду нет видеоданных".into();
@@ -41,6 +65,7 @@ fn empty_video_window_does_not_report_zero_loss() {
         missing: 1,
         repaired: 2,
         jitter_ms: 0.,
+        ..Default::default()
     };
     assert!(sample.summary().contains("3.00%"));
 }
@@ -93,6 +118,7 @@ pub enum MicState {
     Off,
     Switching,
     On,
+    Waiting(String),
     Error(String),
 }
 
@@ -114,6 +140,7 @@ pub enum ShortcutAction {
 
 pub struct LauncherUI {
     speed: connect::SpeedTest,
+    profile_dirty: bool,
     pub recording: Option<ShortcutAction>,
     pub binding_error: Option<&'static str>,
     pub active_tab: LauncherTab,
@@ -150,6 +177,7 @@ impl LauncherUI {
             .unwrap_or_else(|_| vec![(0, 1920, 1080)]);
         Self {
             speed: Default::default(),
+            profile_dirty: false,
             recording: None,
             binding_error: None,
             active_tab: if config.is_host_mode {

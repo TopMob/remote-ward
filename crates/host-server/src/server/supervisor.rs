@@ -221,6 +221,10 @@ impl RemoteWardHost {
                 keyframe = unit.keyframe,
                 "encoded"
             );
+            output_state.encode_us.store(
+                unit.encode_us.clamp(1, u32::MAX as u64) as u32,
+                Ordering::Relaxed,
+            );
             output_state.frame_counter.fetch_add(1, Ordering::Relaxed);
             let old = enqueue_latest(
                 &mut outgoing.lock(),
@@ -249,76 +253,80 @@ impl RemoteWardHost {
         let state_capture = Arc::clone(&self.state);
         let injector_frame = Arc::clone(&self.input_injector);
         let output_supervisor = Arc::clone(&output);
-        let on_frame: FrameCallback = Arc::new(move |texture, device, width, height, backend| {
-            let timestamp_us = stream_start_instant.elapsed().as_micros() as u64;
-            let Some(mut slot) = encoder_clone.try_lock() else {
-                return Ok(());
-            };
-            if capture_paused_clone.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            // SAFETY: Both capture backends lend the device and texture only for this callback.
-            let frame = unsafe {
-                CaptureFrame::borrow(
-                    &texture,
-                    &device,
-                    (width, height),
-                    backend == CaptureBackend::Wgc,
-                )?
-            };
-            if slot.bind(&frame)? {
-                state_capture.display_width.store(width, Ordering::Relaxed);
-                state_capture
-                    .display_height
-                    .store(height, Ordering::Relaxed);
-                sync_injector_region(
-                    &injector_frame,
-                    state_capture.target_monitor_index.load(Ordering::Relaxed),
-                    width,
-                    height,
-                );
-                state_capture.capture_primed.store(true, Ordering::Release);
-            }
-            let session_id = state_capture.session_id.load(Ordering::Acquire);
-            if session_id == 0 {
-                capture_deferred.store(false, Ordering::Release);
-                slot.retain(&frame);
-                return Ok(());
-            }
-            let settings = Settings {
-                codec: *state_capture.selected_codec.read(),
-                fps: state_capture.target_fps.load(Ordering::Relaxed),
-                bitrate_kbps: video_budget(&state_capture),
-            };
-            if frame.reusable && !slot.admit(session_id, settings.fps, timestamp_us) {
-                slot.retain(&frame);
-                capture_deferred.store(true, Ordering::Release);
-                return Ok(());
-            }
-            capture_deferred.store(false, Ordering::Release);
-            let refresh = state_capture.force_keyframe.swap(false, Ordering::AcqRel);
-            let info = FrameInfo {
-                session_id,
-                timestamp_us,
-                refresh,
-                settings,
-            };
-            match slot.submit(&frame, info, &output) {
-                Ok(()) => {
-                    *last_capture_frame_at_cb.lock() = Instant::now();
+        let on_frame: FrameCallback =
+            Arc::new(move |texture, device, width, height, backend, frame_time| {
+                let timestamp_us = stream_start_instant.elapsed().as_micros() as u64;
+                let Some(mut slot) = encoder_clone.try_lock() else {
+                    return Ok(());
+                };
+                if capture_paused_clone.load(Ordering::Acquire) {
+                    return Ok(());
                 }
-                Err(error) => {
+                // SAFETY: Both capture backends lend the device and texture only for this callback.
+                let frame = unsafe {
+                    CaptureFrame::borrow(
+                        &texture,
+                        &device,
+                        (width, height),
+                        backend == CaptureBackend::Wgc,
+                    )?
+                };
+                if slot.bind(&frame)? {
+                    state_capture.display_width.store(width, Ordering::Relaxed);
+                    state_capture
+                        .display_height
+                        .store(height, Ordering::Relaxed);
+                    sync_injector_region(
+                        &injector_frame,
+                        state_capture.target_monitor_index.load(Ordering::Relaxed),
+                        width,
+                        height,
+                    );
+                    state_capture.capture_primed.store(true, Ordering::Release);
+                }
+                let session_id = state_capture.session_id.load(Ordering::Acquire);
+                if session_id == 0 {
+                    capture_deferred.store(false, Ordering::Release);
+                    slot.retain(&frame);
+                    return Ok(());
+                }
+                let settings = Settings {
+                    codec: *state_capture.selected_codec.read(),
+                    fps: state_capture.target_fps.load(Ordering::Relaxed),
+                    bitrate_kbps: video_budget(&state_capture),
+                };
+                if frame.reusable && !slot.admit(session_id, settings.fps, timestamp_us) {
+                    slot.retain(&frame);
                     capture_deferred.store(true, Ordering::Release);
-                    if refresh || !matches!(error, EncodeError::Busy) {
-                        state_capture.force_keyframe.store(true, Ordering::Release);
+                    return Ok(());
+                }
+                capture_deferred.store(false, Ordering::Release);
+                let refresh = state_capture.force_keyframe.swap(false, Ordering::AcqRel);
+                let info = FrameInfo {
+                    session_id,
+                    timestamp_us,
+                    refresh,
+                    settings,
+                };
+                state_capture
+                    .capture_us
+                    .store(frame_time.age_us(), Ordering::Relaxed);
+                match slot.submit(&frame, info, &output) {
+                    Ok(()) => {
+                        *last_capture_frame_at_cb.lock() = Instant::now();
                     }
-                    if !matches!(error, EncodeError::Busy) {
-                        tracing::warn!(%error,"video submission failed");
+                    Err(error) => {
+                        capture_deferred.store(true, Ordering::Release);
+                        if refresh || !matches!(error, EncodeError::Busy) {
+                            state_capture.force_keyframe.store(true, Ordering::Release);
+                        }
+                        if !matches!(error, EncodeError::Busy) {
+                            tracing::warn!(%error,"video submission failed");
+                        }
                     }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            });
 
         // Запуск начальной сессии захвата (WGC с автоматическим отказоустойчивым переключением на DXGI)
         let initial_monitor = self.state.target_monitor_index.load(Ordering::Relaxed);
@@ -1005,7 +1013,7 @@ async fn reset_video(video: &Arc<Mutex<Pipeline>>) {
     }
 }
 
-fn video_budget(state: &ServerState) -> u32 {
+pub(super) fn video_budget(state: &ServerState) -> u32 {
     let streams = state.host_audio_enabled.load(Ordering::Relaxed) as u32
         + state.virtual_mic.lock().is_some() as u32;
     state
@@ -1087,7 +1095,7 @@ async fn start_capture_blocking(
     on_frame: FrameCallback,
 ) -> Result<ScreenCaptureSession, host_capture::CaptureError> {
     tokio::task::spawn_blocking(move || {
-        ScreenCaptureSession::start_with_backend_rate(
+        ScreenCaptureSession::start_timed(
             monitor_index as usize,
             with_cursor,
             force_dxgi,

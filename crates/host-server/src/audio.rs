@@ -12,33 +12,80 @@ pub const WIRE_KBPS: u32 = KBPS + (48 + DatagramHeader::SIZE as u32 + 32) * 8 / 
 pub struct Playback {
     phase: u64,
     playing: bool,
+    extra_ms: u32,
+    starved: Option<Instant>,
+    stable_since: Option<Instant>,
     waiting: Option<Instant>,
     pub samples: VecDeque<u8>,
 }
 impl Playback {
-    pub fn render(&mut self, q: &mut VecDeque<u8>, available: u32, rate: u32, now: Instant) -> u32 {
+    pub fn render(
+        &mut self,
+        q: &mut VecDeque<u8>,
+        available: u32,
+        padding: u32,
+        rate: u32,
+        now: Instant,
+    ) -> u32 {
         self.samples.clear();
         let frames = q.len() / 4;
-        if frames == 0 || rate == 0 {
-            self.waiting = None;
-            self.playing = false;
-            self.phase = 0;
+        if rate == 0 {
             return 0;
         }
-        if !self.playing {
+        // Free WASAPI capacity is not an underrun. Hardware can still hold audio.
+        if self.playing && padding == 0 {
+            self.playing = false;
+            self.starved = Some(now);
+            self.stable_since = None;
+            self.phase = 0;
+        }
+        if frames == 0 {
+            self.waiting = None;
+            return 0;
+        }
+        let starting = !self.playing;
+        if starting {
+            if let Some(at) = self.starved.take() {
+                if now.duration_since(at) <= Duration::from_millis(100) {
+                    self.extra_ms = (self.extra_ms + 10).min(40);
+                } else {
+                    self.extra_ms = 0;
+                }
+            }
             let since = *self.waiting.get_or_insert(now);
-            if frames < 960 && now.duration_since(since) < Duration::from_millis(15) {
+            if frames < 48 * (20 + self.extra_ms as usize)
+                && now.duration_since(since) < Duration::from_millis(15 + u64::from(self.extra_ms))
+            {
                 return 0;
             }
             self.playing = true;
             self.waiting = None;
+            self.stable_since = Some(now);
+        }
+        if self
+            .stable_since
+            .is_some_and(|at| now.duration_since(at) >= Duration::from_secs(10))
+        {
+            self.extra_ms = self.extra_ms.saturating_sub(10);
+            self.stable_since = Some(now);
         }
         let rate = rate as u64;
+        // Include both queues. Drain accumulated delay gently after the link recovers.
+        let buffered = frames as u64 + u64::from(padding) * 48_000 / rate;
+        let step = if !starting && buffered > 48 * (25 + u64::from(self.extra_ms)) {
+            48_240 // +0.5%, about two seconds per 10 ms of excess audio
+        } else {
+            48_000
+        };
         let count = ((frames as u64 * rate).saturating_sub(self.phase))
-            .div_ceil(48000)
+            .div_ceil(step)
             .min(available as u64);
-        let underrun = count < available as u64;
-        let fade = (rate / 500).max(1);
+        // Fade only when both queues are low, never just because WASAPI has space.
+        let fade = if buffered <= 480 && count < u64::from(available) {
+            (rate / 500).max(1)
+        } else {
+            0
+        };
         for n in 0..count {
             let i = (self.phase / rate) as usize;
             let f = (self.phase % rate) as i64;
@@ -46,20 +93,16 @@ impl Playback {
                 let read = |k: usize| i16::from_le_bytes([q[k * 4 + ch], q[k * 4 + ch + 1]]) as i64;
                 let x = read(i);
                 let mut sample = x + (read((i + 1).min(frames - 1)) - x) * f / rate as i64;
-                if underrun && count - n <= fade {
+                if count - n <= fade {
                     sample = sample * (count - n - 1) as i64 / fade as i64;
                 }
                 self.samples.extend((sample as i16).to_le_bytes());
             }
-            self.phase += 48000;
+            self.phase += step;
         }
         let consumed = (self.phase / rate).min(frames as u64);
         q.drain(..consumed as usize * 4);
         self.phase -= consumed * rate;
-        if underrun {
-            self.playing = false;
-            self.phase = 0;
-        }
         count as u32
     }
 }
@@ -73,6 +116,12 @@ pub struct AudioTx {
     last_us: u64,
 }
 impl AudioTx {
+    /// Discard pre-mute samples while preserving the session's packet sequence.
+    pub fn restart(&mut self) {
+        self.pcm.clear();
+        self.encoder = None;
+    }
+
     pub fn send(
         &mut self,
         sid: u64,
@@ -85,8 +134,7 @@ impl AudioTx {
             return;
         }
         if sid != self.sid || ts.saturating_sub(self.last_us) > 50_000 {
-            self.pcm.clear();
-            self.encoder = None;
+            self.restart();
             self.sid = sid;
         }
         self.last_us = ts;
@@ -196,11 +244,75 @@ mod tests {
             let mut b = Playback::default();
             let now = Instant::now();
             let mut q = VecDeque::from(vec![1; 1920]);
-            assert_eq!(b.render(&mut q, 3000, rate, now), 0);
+            assert_eq!(b.render(&mut q, 3000, 0, rate, now), 0);
             q.extend([1; 1920]);
-            assert_eq!(b.render(&mut q, 3000, rate, now), rate / 50);
+            assert_eq!(b.render(&mut q, 3000, 0, rate, now), rate / 50);
             assert!(q.is_empty());
-            assert_eq!(b.samples.back(), Some(&0));
+            assert_eq!(b.samples.back(), Some(&1));
         }
+    }
+
+    #[test]
+    fn short_starvation_adds_bounded_reserve_and_stability_reduces_it() {
+        let mut b = Playback::default();
+        let mut now = Instant::now();
+        for _ in 0..8 {
+            let mut q = VecDeque::from(vec![1; 1920 * 6]);
+            assert_eq!(b.render(&mut q, 3000, 0, 48000, now), 2880);
+            now += Duration::from_millis(65);
+        }
+        assert_eq!(b.extra_ms, 40);
+        let mut q = VecDeque::from(vec![1; 1920]);
+        assert_eq!(
+            b.render(&mut q, 3000, 100, 48000, now + Duration::from_secs(10)),
+            480
+        );
+        assert_eq!(b.extra_ms, 30);
+        assert_eq!(
+            b.render(&mut q, 3000, 0, 48000, now + Duration::from_secs(11)),
+            0
+        );
+        q.extend([1; 3840]);
+        assert_eq!(
+            b.render(&mut q, 3000, 0, 48000, now + Duration::from_secs(12)),
+            960
+        );
+        assert_eq!(b.extra_ms, 0);
+    }
+
+    #[test]
+    fn fade_only_near_starvation_and_drain_excess_delay() {
+        let now = Instant::now();
+        let mut b = Playback::default();
+        let mut q = VecDeque::from(vec![1; 3840]);
+        b.render(&mut q, 3000, 0, 48000, now);
+        assert_eq!(b.samples.back(), Some(&1));
+        q.extend([1; 960]);
+        b.render(&mut q, 3000, 48, 48000, now);
+        assert_eq!(b.samples.back(), Some(&0));
+        q.extend([1; 9600]);
+        assert!(b.render(&mut q, 3000, 480, 48000, now) < 2400);
+    }
+
+    #[test]
+    fn microphone_restart_keeps_sequence_and_discards_partial_pcm() {
+        let mut tx = AudioTx::default();
+        let mut rx = AudioRx::default();
+        let mut played = 0;
+        for seq in 1..=3 {
+            tx.restart();
+            tx.send(
+                7,
+                ChannelId::AudioClientToHost,
+                0,
+                &[1; 1920 + 960],
+                |packet| {
+                    let (h, data) = DatagramHeader::parse(packet).unwrap();
+                    assert_eq!(h.get_frame_id(), seq);
+                    rx.receive(h, data, |_| played += 1);
+                },
+            );
+        }
+        assert_eq!(played, 3);
     }
 }

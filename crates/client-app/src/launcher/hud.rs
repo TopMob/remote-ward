@@ -141,6 +141,11 @@ impl LauncherUI {
                                     theme::ACCENT,
                                     "Передача микрофона с этого устройства на виртуальный аудиовход хоста активна (нажмите, чтобы выключить)",
                                 ),
+                                MicState::Waiting(_) => (
+                                    "Микрофон · ожидание",
+                                    theme::SURFACE_HI,
+                                    "Ожидаем восстановления устройства. Нажмите, чтобы выключить микрофон.",
+                                ),
                                 MicState::Switching => (
                                     "Микрофон...",
                                     theme::SURFACE_HI,
@@ -187,6 +192,8 @@ impl LauncherUI {
                             }
                         });
                         ui.separator();
+                        ui.label(RichText::new(network.timings()).size(12.).color(theme::TEXT_DIM))
+                            .on_hover_text("Последние замеры за секунду. Захват от метки Windows до передачи кадра кодеру. RTT измеряется в обе стороны. Прочерк означает отсутствие замера.");
                         ui.label(RichText::new(network.summary()).size(12.).color(theme::TEXT_DIM));
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut self.relative_mouse, "Игровая мышь (Raw Input)")
@@ -199,7 +206,7 @@ impl LauncherUI {
                                         .color(theme::DANGER),
                                 );
                             }
-                            if let MicState::Error(ref err) = self.mic_state {
+                            if let MicState::Error(ref err) | MicState::Waiting(ref err) = self.mic_state {
                                 ui.add_space(12.0);
                                 ui.label(
                                     RichText::new(err)

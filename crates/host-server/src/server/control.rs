@@ -38,6 +38,8 @@ impl RemoteWardHost {
                 let mut probe = tokio::task::JoinSet::new();
                 let mut next_probe = Instant::now();
                 let mut input_sequence = None;
+                let mut last_probe = (0, 0);
+                let mut next_resize = Instant::now();
                 while state.is_running.load(Ordering::Relaxed) {
                     let recv_res = tokio::select! {
                         res = socket.raw.recv_from(&mut buf) => res,
@@ -401,6 +403,57 @@ impl RemoteWardHost {
                                         );
                                     }
 
+                                    ControlMessage::StreamProbe {
+                                        sequence, limit, ..
+                                    } if is_authorized_session => {
+                                        if last_probe.0 != active_sid {
+                                            last_probe = (active_sid, 0);
+                                            next_resize = Instant::now();
+                                        }
+                                        if sequence <= last_probe.1 {
+                                            continue;
+                                        }
+                                        last_probe.1 = sequence;
+                                        if let Some(size) = limit.filter(|size| {
+                                            *size != *state.stream_size.read()
+                                                && Instant::now() >= next_resize
+                                        }) {
+                                            let peer = state.clone();
+                                            let video = control_video.clone();
+                                            next_resize = Instant::now() + Duration::from_secs(3);
+                                            if let Err(error) =
+                                                tokio::task::spawn_blocking(move || {
+                                                    resize(&peer, &video, active_sid, size);
+                                                })
+                                                .await
+                                            {
+                                                tracing::warn!(%error, "stream resize failed");
+                                            }
+                                        }
+                                        if state.session_id.load(Ordering::Acquire) != active_sid {
+                                            continue;
+                                        }
+                                        let (width, height) = state.stream_size.read().fit((
+                                            state.display_width.load(Ordering::Relaxed),
+                                            state.display_height.load(Ordering::Relaxed),
+                                        ));
+                                        let report = ControlMessage::StreamReport {
+                                            session_id: active_sid,
+                                            sequence,
+                                            width,
+                                            height,
+                                            capture_us: state.capture_us.swap(0, Ordering::Relaxed),
+                                            encode_us: state.encode_us.swap(0, Ordering::Relaxed),
+                                            mic_ready: state
+                                                .virtual_mic
+                                                .lock()
+                                                .as_ref()
+                                                .map(|mic| mic.ready()),
+                                        };
+                                        if let Ok(bytes) = report.to_packet() {
+                                            let _ = socket.send_to(&bytes, src).await;
+                                        }
+                                    }
                                     ControlMessage::ClientStats {
                                         rtt_us,
                                         packet_loss_rate,
@@ -523,6 +576,13 @@ impl RemoteWardHost {
                                                             "Виртуальный микрофон хоста активирован ({})",
                                                             player.device_name()
                                                         );
+                                                        let _guard =
+                                                            state.session_lifecycle_lock.lock();
+                                                        if state.session_id.load(Ordering::Acquire)
+                                                            != active_sid
+                                                        {
+                                                            continue;
+                                                        }
                                                         *state.virtual_mic.lock() = Some(player);
                                                         (true, None)
                                                     }
@@ -668,4 +728,45 @@ impl RemoteWardHost {
 
         (control_task, watchdog_task)
     }
+}
+
+fn resize(state: &ServerState, video: &Mutex<Pipeline>, sid: u64, size: StreamSize) {
+    let _guard = state.session_lifecycle_lock.lock();
+    if state.session_id.load(Ordering::Acquire) != sid || !state.is_running.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let mut slot = video.lock();
+    let Some(source) = slot.dimensions() else {
+        return;
+    };
+    let dst = size.fit(source);
+    if !matches!(
+        (*state.stream_ceiling.read(), size),
+        (StreamSize::Native, _) | (StreamSize::P720, StreamSize::P720) | (_, StreamSize::P540)
+    ) {
+        return;
+    }
+    let settings = Settings {
+        codec: *state.selected_codec.read(),
+        fps: state.target_fps.load(Ordering::Relaxed),
+        bitrate_kbps: supervisor::video_budget(state),
+    };
+    let previous = slot.limit();
+    slot.set_limit(size);
+    match slot.prepare(settings) {
+        Ok(()) => {
+            *state.stream_size.write() = size;
+            tracing::info!(?size, ?dst, "stream resolution changed");
+        }
+        Err(error) => {
+            tracing::warn!(%error, ?size, ?previous, "restoring stream resolution");
+            slot.set_limit(previous);
+            if let Err(error) = slot.prepare(settings) {
+                tracing::warn!(%error, "encoder recovery deferred to next frame");
+            }
+        }
+    }
+    state.force_keyframe.store(true, Ordering::Release);
+    state.keyframe_notify.notify_one();
 }

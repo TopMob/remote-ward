@@ -76,6 +76,49 @@ fn default_cas() -> f32 {
     0.55
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct StreamProfile {
+    pub quality_preset: String,
+    #[serde(default)]
+    pub stream_size: core_protocol::StreamSize,
+    pub target_fps: u32,
+    pub bitrate_mbps: u32,
+    // Existing profiles keep the user's explicit codec selection.
+    #[serde(default)]
+    pub auto_codec: bool,
+    pub preferred_codec: VideoCodec,
+    #[serde(default = "default_true")]
+    pub audio_enabled: bool,
+    #[serde(default)]
+    pub mic_auto_enable: bool,
+    #[serde(default)]
+    pub adaptive_resolution: bool,
+}
+
+impl Default for StreamProfile {
+    fn default() -> Self {
+        Self {
+            quality_preset: "Ultra (45 Mbps, 60 FPS)".to_string(),
+            stream_size: core_protocol::StreamSize::Native,
+            target_fps: 60,
+            bitrate_mbps: 45,
+            auto_codec: true,
+            preferred_codec: VideoCodec::H264,
+            audio_enabled: true,
+            mic_auto_enable: false,
+            adaptive_resolution: false,
+        }
+    }
+}
+impl StreamProfile {
+    fn sanitize(&mut self) {
+        self.bitrate_mbps = core_protocol::video_kbps(self.bitrate_mbps) / 1000;
+        self.target_fps = self
+            .target_fps
+            .clamp(core_protocol::MIN_FPS, core_protocol::MAX_FPS);
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AppConfig {
     #[serde(default)]
@@ -90,15 +133,10 @@ pub struct AppConfig {
     pub monitor_key: usize,
     pub last_host_ip: String,
     pub recent_ips: Vec<String>,
-    pub quality_preset: String,
+    #[serde(flatten)]
+    pub stream: StreamProfile,
     #[serde(default)]
-    pub stream_size: core_protocol::StreamSize,
-    pub target_fps: u32,
-    pub bitrate_mbps: u32,
-    // Existing profiles keep the user's explicit codec selection.
-    #[serde(default)]
-    pub auto_codec: bool,
-    pub preferred_codec: VideoCodec,
+    pub profiles: std::collections::BTreeMap<String, StreamProfile>,
     pub is_host_mode: bool,
     #[serde(default)]
     pub autostart_host: bool,
@@ -108,10 +146,6 @@ pub struct AppConfig {
     pub fastsync_tearing: bool,
     #[serde(default)]
     pub selected_monitor: u32,
-    #[serde(default = "default_true")]
-    pub audio_enabled: bool,
-    #[serde(default)]
-    pub mic_auto_enable: bool,
     #[serde(default)]
     #[serde(alias = "auth_token", with = "host_server::credentials")]
     pub host_auth_token: u64,
@@ -133,19 +167,13 @@ impl Default for AppConfig {
         Self {
             last_host_ip: String::new(),
             recent_ips: vec![],
-            quality_preset: "Ultra (45 Mbps, 60 FPS)".to_string(),
-            stream_size: core_protocol::StreamSize::Native,
-            target_fps: 60,
-            bitrate_mbps: 45,
-            auto_codec: true,
-            preferred_codec: VideoCodec::H264,
+            stream: StreamProfile::default(),
+            profiles: Default::default(),
             is_host_mode: false,
             autostart_host: false,
             cas_sharpening: default_cas(),
             fastsync_tearing: true,
             selected_monitor: 0,
-            audio_enabled: true,
-            mic_auto_enable: false,
             clipboard: false,
             menu_binding: None,
             monitor_binding: None,
@@ -162,6 +190,17 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn profile(&self, endpoint: &str) -> &StreamProfile {
+        self.profiles
+            .get(&endpoint.to_ascii_lowercase())
+            .unwrap_or(&self.stream)
+    }
+    pub fn profile_mut(&mut self, endpoint: &str) -> &mut StreamProfile {
+        self.profiles
+            .get_mut(&endpoint.to_ascii_lowercase())
+            .unwrap_or(&mut self.stream)
+    }
+
     pub const MONITOR_KEYS: &[winit::keyboard::KeyCode] = &[
         winit::keyboard::KeyCode::F8,
         winit::keyboard::KeyCode::F1,
@@ -230,10 +269,10 @@ impl AppConfig {
 
     /// Приводит числовые параметры конфигурации к допустимым безопасным диапазонам.
     pub fn sanitize(&mut self) {
-        self.bitrate_mbps = core_protocol::video_kbps(self.bitrate_mbps) / 1000;
-        self.target_fps = self
-            .target_fps
-            .clamp(core_protocol::MIN_FPS, core_protocol::MAX_FPS);
+        self.stream.sanitize();
+        for profile in self.profiles.values_mut() {
+            profile.sanitize();
+        }
         self.cas_sharpening = if self.cas_sharpening.is_finite() {
             self.cas_sharpening.clamp(0.0, 1.0)
         } else {
@@ -352,25 +391,31 @@ mod tests {
     #[test]
     fn sanitize_clamps_extreme_values() {
         let mut cfg = AppConfig {
-            bitrate_mbps: 0,
-            target_fps: 5,
+            stream: StreamProfile {
+                bitrate_mbps: 0,
+                target_fps: 5,
+                ..Default::default()
+            },
             cas_sharpening: -1.5,
             ..Default::default()
         };
         cfg.sanitize();
-        assert_eq!(cfg.bitrate_mbps, 1);
-        assert_eq!(cfg.target_fps, 15);
+        assert_eq!(cfg.stream.bitrate_mbps, 1);
+        assert_eq!(cfg.stream.target_fps, 15);
         assert_eq!(cfg.cas_sharpening, 0.0);
 
         let mut cfg_high = AppConfig {
-            bitrate_mbps: u32::MAX,
-            target_fps: 999,
+            stream: StreamProfile {
+                bitrate_mbps: u32::MAX,
+                target_fps: 999,
+                ..Default::default()
+            },
             cas_sharpening: 4.2,
             ..Default::default()
         };
         cfg_high.sanitize();
-        assert_eq!(cfg_high.bitrate_mbps, 100);
-        assert_eq!(cfg_high.target_fps, 144);
+        assert_eq!(cfg_high.stream.bitrate_mbps, 100);
+        assert_eq!(cfg_high.stream.target_fps, 144);
         assert_eq!(cfg_high.cas_sharpening, 1.0);
 
         let mut cfg_non_finite = AppConfig {
@@ -386,6 +431,27 @@ mod tests {
         };
         cfg_inf.sanitize();
         assert_eq!(cfg_inf.cas_sharpening, 0.55);
+    }
+
+    #[test]
+    fn profile_isolated_by_endpoint_and_sanitized() {
+        let mut cfg = AppConfig::default();
+        cfg.profiles.insert(
+            "laptop:48001".into(),
+            StreamProfile {
+                mic_auto_enable: true,
+                adaptive_resolution: true,
+                target_fps: 999,
+                ..Default::default()
+            },
+        );
+        let mut restored: AppConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        restored.sanitize();
+        assert_eq!(restored.profile("LAPTOP:48001").target_fps, 144);
+        assert!(restored.profile("laptop:48001").adaptive_resolution);
+        assert!(!restored.profile("laptop:49000").mic_auto_enable);
+        assert!(!restored.stream.adaptive_resolution);
     }
 
     #[test]
@@ -442,14 +508,14 @@ mod tests {
         fs::write(&cfg_path, raw_json).unwrap();
 
         let mut loaded = AppConfig::load_from_path(&cfg_path).unwrap();
-        assert!(AppConfig::default().auto_codec);
-        assert!(!loaded.auto_codec);
-        assert_eq!(loaded.preferred_codec, VideoCodec::H264);
-        loaded.auto_codec = true;
-        assert_eq!(loaded.stream_size, core_protocol::StreamSize::Native);
-        loaded.stream_size = core_protocol::StreamSize::P540;
-        assert_eq!(loaded.bitrate_mbps, 100);
-        assert_eq!(loaded.target_fps, 144);
+        assert!(AppConfig::default().stream.auto_codec);
+        assert!(!loaded.stream.auto_codec);
+        assert_eq!(loaded.stream.preferred_codec, VideoCodec::H264);
+        loaded.stream.auto_codec = true;
+        assert_eq!(loaded.stream.stream_size, core_protocol::StreamSize::Native);
+        loaded.stream.stream_size = core_protocol::StreamSize::P540;
+        assert_eq!(loaded.stream.bitrate_mbps, 100);
+        assert_eq!(loaded.stream.target_fps, 144);
         assert_eq!(loaded.cas_sharpening, 1.0);
 
         loaded.save_to_path(&cfg_path).unwrap();
@@ -457,10 +523,10 @@ mod tests {
         assert!(!tmp_path.exists());
 
         let reloaded = AppConfig::load_from_path(&cfg_path).unwrap();
-        assert!(reloaded.auto_codec);
-        assert_eq!(reloaded.stream_size, core_protocol::StreamSize::P540);
-        assert_eq!(reloaded.bitrate_mbps, 100);
-        assert_eq!(reloaded.target_fps, 144);
+        assert!(reloaded.stream.auto_codec);
+        assert_eq!(reloaded.stream.stream_size, core_protocol::StreamSize::P540);
+        assert_eq!(reloaded.stream.bitrate_mbps, 100);
+        assert_eq!(reloaded.stream.target_fps, 144);
         assert_eq!(reloaded.cas_sharpening, 1.0);
         assert_eq!(reloaded.host_auth_token, 42);
 

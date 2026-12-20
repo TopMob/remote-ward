@@ -103,16 +103,19 @@ impl Default for Pipeline {
             Box::new(crate::nvenc::NvencFactory),
             std::env::var("REMOTE_WARD_ENCODE_WORKER").as_deref() != Ok("0"),
         );
-        let hardware = crate::mft::Factory { hardware: true };
-        let software = crate::mft::Factory { hardware: false };
-        match std::env::var("REMOTE_WARD_ENCODER").as_deref() {
-            Ok("software") => pipeline.factories = vec![Arc::new(software)],
-            Ok("mft") => pipeline.factories = vec![Arc::new(hardware), Arc::new(software)],
-            Ok("nvenc") => {}
-            _ => {
-                pipeline.add_fallback(Box::new(hardware));
-                pipeline.add_fallback(Box::new(software));
+        use crate::MftFactory;
+        let mode = std::env::var("REMOTE_WARD_ENCODER");
+        if matches!(mode.as_deref(), Ok("mft" | "software")) {
+            pipeline.factories.clear();
+        }
+        if mode.as_deref() != Ok("nvenc") {
+            if mode.as_deref() != Ok("software") {
+                if std::env::var("REMOTE_WARD_MFT_D3D11").as_deref() == Ok("1") {
+                    pipeline.add_fallback(Box::new(MftFactory::Dxgi));
+                }
+                pipeline.add_fallback(Box::new(MftFactory::Hardware));
             }
+            pipeline.add_fallback(Box::new(MftFactory::Software));
         }
         pipeline.native_nv12 = true;
         pipeline

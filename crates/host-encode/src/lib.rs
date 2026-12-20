@@ -3,6 +3,7 @@ mod mft;
 pub mod nvenc;
 
 pub use error::EncodeError;
+pub use mft::Factory as MftFactory;
 pub use nvenc::{EncodedFrame, NvencEncoder};
 
 mod pipeline;

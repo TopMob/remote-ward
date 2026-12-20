@@ -201,7 +201,9 @@
 
   Код · [supervisor.rs#281](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/supervisor.rs#L281) · [supervisor.rs#295](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/supervisor.rs#L295) · [supervisor.rs#305](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/supervisor.rs#L305) · [pipeline.rs#225](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-encode/src/pipeline.rs#L225) · [pipeline.rs#237](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-encode/src/pipeline.rs#L237) · [pipeline.rs#365](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-encode/src/pipeline.rs#L365)
 
-- [ ] **16 · Оптимизация · Измерить стоимость чтения видеопамяти в Media Foundation и проверить прямую передачу текстур**
+- [x] **16 · Оптимизация · Измерить стоимость чтения видеопамяти в Media Foundation и проверить прямую передачу текстур**
+
+  **Результат.** Intel UHD 620, 1080p60 H.264, 8 Мбит/с, синтетическая NV12, два устройства последовательно, на каждом 60 кадров прогрева и 60 замера. В `profile_mft_surfaces` через память p95 Map 3,40/5,19 мс, копирование 1,87/1,84 мс, остальная обработка 8,37/9,84 мс. Суммарный p95 кодирования 12,92/14,87 мс, через DXGI 6,56/7,80 мс. Время CPU процесса за 60 кадров 141/250 и 47/109 мс соответственно. Первый IDR после пересоздания устройства 240 и 251 мс. Проверены Y, U и V после декодирования, повторный IDR и loopback с включённым DXGI. Реальный сбой драйвера не вызывался. NVENC недоступен. Путь DXGI включается явно, остаётся резерв через память.
 
   **По коду.** Для аппаратного и программного MFT перед кодированием данные NV12 копируются в промежуточную текстуру. Затем сразу вызывается Map для чтения и выполняется копирование в память образца. На 1080p60 один проход по NV12 соответствует примерно 187 МБ/с полезных данных. Продолжительность ожидания GPU на конкретном адаптере неизвестна.
 

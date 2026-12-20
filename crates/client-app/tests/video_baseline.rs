@@ -145,3 +145,152 @@ route!(wgc_avc, Wgc, H264);
 route!(wgc_hevc, Wgc, HEVC);
 route!(dxgi_avc, Dxgi, H264);
 route!(dxgi_hevc, Dxgi, HEVC);
+
+fn process_cpu_us() -> u64 {
+    use windows::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: All four output arguments point to separate writable FILETIME values.
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut FILETIME::default(),
+            &mut FILETIME::default(),
+            &mut kernel,
+            &mut user,
+        )
+        .unwrap();
+    }
+    let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+    (ticks(kernel) + ticks(user)) / 10
+}
+
+#[test]
+#[ignore = "requires Intel or other D3D11-aware hardware H.264 MFT"]
+fn profile_mft_surfaces() {
+    use host_encode::{EncoderFactory, InputFormat, MftFactory};
+    use windows::{
+        core::Interface,
+        Win32::Graphics::{
+            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0},
+            Direct3D11::*,
+            Dxgi::Common::*,
+        },
+    };
+    let _ = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .try_init();
+    let (w, h) = (1920u32, 1080u32);
+    let settings = Settings {
+        codec: VideoCodec::H264,
+        bitrate_kbps: 8000,
+        fps: 60,
+    };
+    let mut pixels = vec![96u8; (w * h * 3 / 2) as usize];
+    for uv in pixels[(w * h) as usize..].chunks_exact_mut(2) {
+        uv.copy_from_slice(&[80, 180]);
+    }
+    for mode in [MftFactory::Hardware, MftFactory::Dxgi] {
+        for cycle in 0..2 {
+            let startup = Instant::now();
+            let mut device = None;
+            let mut texture = None;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                Format: DXGI_FORMAT_NV12,
+                ArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr().cast(),
+                SysMemPitch: w,
+                ..Default::default()
+            };
+            // SAFETY: Both NV12 planes are fully initialized with matching pitch and size.
+            let device = unsafe {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                    Some(&[D3D_FEATURE_LEVEL_11_0]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    None,
+                )
+                .unwrap();
+                let device = device.unwrap();
+                let _ = device
+                    .GetImmediateContext()
+                    .unwrap()
+                    .cast::<ID3D11Multithread>()
+                    .unwrap()
+                    .SetMultithreadProtected(true);
+                device
+                    .CreateTexture2D(&desc, Some(&init), Some(&mut texture))
+                    .unwrap();
+                device
+            };
+            let texture = texture.unwrap();
+            let mut encoder = mode
+                .open(&device, (w, h), InputFormat::Nv12, settings)
+                .unwrap();
+            let mut bytes = vec![];
+            let mut times = vec![];
+            let mut units = vec![];
+            let mut first = 0;
+            let mut cpu = 0;
+            for i in 0..120 {
+                let refresh = i % 30 == 0;
+                let (idr, us) = encoder
+                    .encode(&texture, refresh, true, &mut bytes)
+                    .unwrap_or_else(|e| panic!("{mode:?} cycle={cycle} frame={i} {e:?}"));
+                assert!(!refresh || idr);
+                if i == 0 {
+                    first = startup.elapsed().as_millis();
+                }
+                if i < 6 {
+                    units.push(bytes.clone());
+                }
+                if i == 59 {
+                    cpu = process_cpu_us();
+                }
+                if i >= 60 {
+                    times.push(us);
+                }
+            }
+            println!(
+                "{mode:?} cycle={cycle} first_ms={first} cpu_us={} encode_us={:?}",
+                process_cpu_us() - cpu,
+                percentiles(&mut times)
+            );
+            drop(encoder);
+            let mut decoder = MftVideoDecoder::new(w, h, VideoCodec::H264).unwrap();
+            let frame = units
+                .iter()
+                .find_map(|data| decoder.decode(data).unwrap())
+                .unwrap();
+            assert_eq!((frame.width, frame.height), (w, h));
+            let uv = (w * h) as usize;
+            for (index, want) in [(0, 96), (uv, 80), (uv + 1, 180)] {
+                assert!(
+                    frame.data[index].abs_diff(want) <= 6,
+                    "channel {index}: {}",
+                    frame.data[index]
+                );
+            }
+        }
+    }
+}

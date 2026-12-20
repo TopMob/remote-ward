@@ -17,8 +17,11 @@ use windows::{
     },
 };
 
-pub(crate) struct Factory {
-    pub hardware: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Factory {
+    Hardware,
+    Software,
+    Dxgi,
 }
 type Result<T> = std::result::Result<T, EncodeError>;
 type Answer = Result<(Vec<u8>, bool)>;
@@ -53,7 +56,9 @@ struct Handle {
 }
 impl Drop for Handle {
     fn drop(&mut self) {
-        self.tx.take();
+        if self.tx.take().is_some() {
+            let _ = self.rx.recv_timeout(Duration::from_millis(100));
+        }
         if let Some(t) = self.worker.take().filter(|t| t.is_finished()) {
             let _ = t.join();
         }
@@ -73,7 +78,8 @@ impl EncoderFactory for Factory {
         let (tx, requests) = mpsc::sync_channel::<Request>(1);
         let (answers, rx) = mpsc::channel();
         let device = device.clone();
-        let hardware = self.hardware;
+        let mode = *self;
+        let hardware = mode != Factory::Software;
         let permit = WorkerPermit::acquire()?;
         let worker = thread::Builder::new()
             .name("mft-h264".into())
@@ -81,7 +87,11 @@ impl EncoderFactory for Factory {
                 let _permit = permit;
                 let run = || -> Result<()> {
                     let _mf = Runtime::new()?;
-                    let mut codec = Transform::open(hardware, size, settings)?;
+                    let dxgi = (mode == Factory::Dxgi).then_some(&device);
+                    let mut codec = Transform::open(hardware, size, settings, dxgi)?;
+                    let mut profile = std::env::var("REMOTE_WARD_MFT_PROFILE")
+                        .is_ok_and(|v| v == "1")
+                        .then(|| Vec::with_capacity(60));
                     let mut staging = None;
                     let desc = D3D11_TEXTURE2D_DESC {
                         Width: size.0,
@@ -97,10 +107,12 @@ impl EncoderFactory for Factory {
                         CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
                         ..Default::default()
                     };
-                    unsafe {
-                        device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+                    if dxgi.is_none() {
+                        // SAFETY: A read-only staging resource matching the NV12 input.
+                        unsafe {
+                            device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+                        }
                     }
-                    let staging = staging.ok_or(EncodeError::DeviceLost)?;
                     let ctx = unsafe { device.GetImmediateContext()? };
                     let mut current = settings;
                     for job in requests {
@@ -109,13 +121,17 @@ impl EncoderFactory for Factory {
                             || (job.settings.bitrate_kbps != current.bitrate_kbps
                                 && codec.rate(job.settings).is_err())
                         {
-                            codec = Transform::open(hardware, size, job.settings)?;
+                            codec = Transform::open(hardware, size, job.settings, dxgi)?;
                             refresh = true;
                         }
                         current = job.settings;
                         // Copy the mapped NV12 planes straight into the MFT sample,
                         // respecting pitch. Unmap before ProcessInput or any event wait.
-                        let out = codec.frame(refresh, job.scratch, |dst, len| unsafe {
+                        let started = Instant::now();
+                        let mut map_us = 0u64;
+                        let mut copy_us = 0u64;
+                        // SAFETY: The job retains its texture until the transform has consumed the input.
+                        unsafe {
                             let mut input_desc = D3D11_TEXTURE2D_DESC::default();
                             job.input.GetDesc(&mut input_desc);
                             if input_desc.Format != DXGI_FORMAT_NV12
@@ -124,30 +140,59 @@ impl EncoderFactory for Factory {
                             {
                                 return Err(EncodeError::DeviceLost);
                             }
-                            ctx.CopyResource(&staging, &job.input);
-                            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-                            ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
-                            if map.RowPitch < size.0 || map.pData.is_null() {
-                                ctx.Unmap(&staging, 0);
-                                return Err(EncodeError::DeviceLost);
-                            }
-                            let pitch = map.RowPitch as usize;
-                            let width = size.0 as usize;
-                            let src = map.pData.cast::<u8>();
-                            if pitch == width {
-                                std::ptr::copy_nonoverlapping(src, dst, len);
-                            } else {
-                                for row in 0..len / width {
-                                    std::ptr::copy_nonoverlapping(
-                                        src.add(row * pitch),
-                                        dst.add(row * width),
-                                        width,
-                                    );
+                        }
+                        let surface = dxgi.map(|_| &job.input);
+                        let out =
+                            codec.frame(refresh, job.scratch, surface, |dst, len| unsafe {
+                                let staging = staging.as_ref().ok_or(EncodeError::DeviceLost)?;
+                                ctx.CopyResource(staging, &job.input);
+                                let before_map = Instant::now();
+                                let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+                                ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+                                let before_copy = Instant::now();
+                                map_us = before_copy.duration_since(before_map).as_micros() as u64;
+                                if map.RowPitch < size.0 || map.pData.is_null() {
+                                    ctx.Unmap(staging, 0);
+                                    return Err(EncodeError::DeviceLost);
                                 }
+                                let pitch = map.RowPitch as usize;
+                                let width = size.0 as usize;
+                                let src = map.pData.cast::<u8>();
+                                if pitch == width {
+                                    std::ptr::copy_nonoverlapping(src, dst, len);
+                                } else {
+                                    for row in 0..len / width {
+                                        std::ptr::copy_nonoverlapping(
+                                            src.add(row * pitch),
+                                            dst.add(row * width),
+                                            width,
+                                        );
+                                    }
+                                }
+                                copy_us = before_copy.elapsed().as_micros() as u64;
+                                ctx.Unmap(staging, 0);
+                                Ok(())
+                            })?;
+                        if let Some(samples) = profile.as_mut() {
+                            let other = (started.elapsed().as_micros() as u64)
+                                .saturating_sub(map_us + copy_us);
+                            samples.push([map_us, copy_us, other]);
+                            if samples.len() == 60 {
+                                let mut p95 = [0; 3];
+                                for i in 0..3 {
+                                    samples.sort_unstable_by_key(|s| s[i]);
+                                    p95[i] = samples[56][i];
+                                }
+                                tracing::info!(
+                                    ?mode,
+                                    map_us = p95[0],
+                                    copy_us = p95[1],
+                                    processing_us = p95[2],
+                                    "MFT p95 (60 frames)"
+                                );
+                                samples.clear();
                             }
-                            ctx.Unmap(&staging, 0);
-                            Ok(())
-                        })?;
+                        }
                         if answers.send(Ok(out)).is_err() {
                             break;
                         }
@@ -180,7 +225,8 @@ impl Encoder<ID3D11Texture2D> for Handle {
         bytes: &mut Vec<u8>,
     ) -> Result<(bool, u64)> {
         let now = Instant::now();
-        self.tx
+        let sent = self
+            .tx
             .as_ref()
             .ok_or(EncodeError::WorkerStopped)?
             .try_send(Request {
@@ -188,12 +234,18 @@ impl Encoder<ID3D11Texture2D> for Handle {
                 input: input.clone(),
                 settings: self.settings,
                 refresh,
-            })
-            .map_err(|_| EncodeError::WorkerStopped)?;
-        let (mut output, key) = self
-            .rx
-            .recv_timeout(Duration::from_secs(2))
-            .map_err(|_| EncodeError::WorkerStopped)??;
+            });
+        if matches!(sent, Err(mpsc::TrySendError::Full(_))) {
+            return Err(EncodeError::Busy);
+        }
+        let (mut output, key) = match self.rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(reply) => reply?,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(EncodeError::WorkerStopped),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.tx.take();
+                return Err(EncodeError::Unsupported("MFT worker response timeout"));
+            }
+        };
         std::mem::swap(bytes, &mut output);
         Ok((key, now.elapsed().as_micros() as u64))
     }
@@ -253,6 +305,7 @@ fn hardware_transforms() -> Result<Vec<IMFActivate>> {
 }
 struct Transform {
     transform: IMFTransform,
+    _manager: Option<IMFDXGIDeviceManager>,
     api: ICodecAPI,
     events: Option<IMFMediaEventGenerator>,
     input: u32,
@@ -267,13 +320,18 @@ struct Transform {
     reusable: Option<(IMFSample, IMFMediaBuffer)>,
 }
 impl Transform {
-    fn open(hardware: bool, size: (u32, u32), settings: Settings) -> Result<Self> {
+    fn open(
+        hardware: bool,
+        size: (u32, u32),
+        settings: Settings,
+        device: Option<&ID3D11Device>,
+    ) -> Result<Self> {
         if hardware {
             for activation in hardware_transforms()? {
                 unsafe {
                     if let Ok(transform) = activation.ActivateObject::<IMFTransform>() {
                         let _ = activation.DetachObject();
-                        if let Ok(codec) = Self::configure(transform, size, settings) {
+                        if let Ok(codec) = Self::configure(transform, size, settings, device) {
                             return Ok(codec);
                         }
                     }
@@ -283,9 +341,14 @@ impl Transform {
         }
         let transform =
             unsafe { CoCreateInstance(&CLSID_MSH264EncoderMFT, None, CLSCTX_INPROC_SERVER)? };
-        Self::configure(transform, size, settings)
+        Self::configure(transform, size, settings, None)
     }
-    fn configure(t: IMFTransform, size: (u32, u32), s: Settings) -> Result<Self> {
+    fn configure(
+        t: IMFTransform,
+        size: (u32, u32),
+        s: Settings,
+        device: Option<&ID3D11Device>,
+    ) -> Result<Self> {
         unsafe {
             let events = if let Ok(attrs) = t.GetAttributes() {
                 let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
@@ -298,6 +361,18 @@ impl Transform {
             } else {
                 None
             };
+            let mut manager = None;
+            if let Some(dev) = device {
+                if t.GetAttributes()?.GetUINT32(&MF_SA_D3D11_AWARE)? == 0 {
+                    return Err(EncodeError::Unsupported("MFT is not D3D11 aware"));
+                }
+                // SAFETY: The transform and manager share the MTA and the capture device.
+                let mut token = 0;
+                MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+                let mgr = manager.as_ref().ok_or(EncodeError::DeviceLost)?;
+                mgr.ResetDevice(dev, token)?;
+                t.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)?;
+            }
             let api: ICodecAPI = t.cast()?;
             let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
             let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
@@ -334,6 +409,7 @@ impl Transform {
                 input_info,
                 reusable: None,
                 transform: t,
+                _manager: manager,
                 api,
                 events,
                 input: input[0],
@@ -405,6 +481,7 @@ impl Transform {
         &mut self,
         refresh: bool,
         mut bytes: Vec<u8>,
+        surface: Option<&ID3D11Texture2D>,
         fill: impl FnOnce(*mut u8, usize) -> Result<()>,
     ) -> Answer {
         self.wait(true)?;
@@ -413,31 +490,61 @@ impl Transform {
                 self.api
                     .SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32))?;
             }
-            let (sample, buffer) = match self.reusable.take() {
-                Some(pair) => pair,
-                None => {
-                    let sample = MFCreateSample()?;
-                    let buffer = MFCreateAlignedMemoryBuffer(
-                        self.input_size.max(self.input_info.cbSize),
-                        self.input_info.cbAlignment,
-                    )?;
-                    sample.AddBuffer(&buffer)?;
-                    (sample, buffer)
-                }
-            };
             let mut ptr = std::ptr::null_mut();
-            buffer.Lock(&mut ptr, None, None)?;
-            let result = fill(ptr, self.input_size as usize);
-            buffer.Unlock()?;
-            result?;
-            buffer.SetCurrentLength(self.input_size)?;
+            let (sample, buffer) = if let Some(texture) = surface {
+                // SAFETY: Both resources belong to this transform's manager device. An
+                // asynchronous MFT may outlive the caller's slot, so give it its own surface.
+                let mut owned = None;
+                if self.input_info.dwFlags & MFT_INPUT_STREAM_DOES_NOT_ADDREF.0 as u32 == 0 {
+                    let device = texture.GetDevice()?;
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    texture.GetDesc(&mut desc);
+                    desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+                    desc.MiscFlags = 0;
+                    device.CreateTexture2D(&desc, None, Some(&mut owned))?;
+                    device
+                        .GetImmediateContext()?
+                        .CopyResource(owned.as_ref().ok_or(EncodeError::DeviceLost)?, texture);
+                }
+                let buffer = MFCreateDXGISurfaceBuffer(
+                    &ID3D11Texture2D::IID,
+                    owned.as_ref().unwrap_or(texture),
+                    0,
+                    false,
+                )?;
+                buffer.SetCurrentLength(self.input_size)?;
+                let sample = MFCreateSample()?;
+                sample.AddBuffer(&buffer)?;
+                (sample, buffer)
+            } else {
+                let (sample, buffer) = match self.reusable.take() {
+                    Some(pair) => pair,
+                    None => {
+                        let sample = MFCreateSample()?;
+                        let buffer = MFCreateAlignedMemoryBuffer(
+                            self.input_size.max(self.input_info.cbSize),
+                            self.input_info.cbAlignment,
+                        )?;
+                        sample.AddBuffer(&buffer)?;
+                        (sample, buffer)
+                    }
+                };
+                buffer.Lock(&mut ptr, None, None)?;
+                let result = fill(ptr, self.input_size as usize);
+                buffer.Unlock()?;
+                result?;
+                buffer.SetCurrentLength(self.input_size)?;
+                (sample, buffer)
+            };
             sample.SetSampleTime(self.pts)?;
             sample.SetSampleDuration(self.duration)?;
             self.pts += self.duration;
             self.transform.ProcessInput(self.input, &sample, 0)?;
             // Some asynchronous transforms keep the sample. Only reuse a slot
             // when the transform explicitly guarantees synchronous consumption.
-            if self.input_info.dwFlags & MFT_INPUT_STREAM_DOES_NOT_ADDREF.0 as u32 != 0 {
+            if surface.is_none()
+                && self.input_info.dwFlags & MFT_INPUT_STREAM_DOES_NOT_ADDREF.0 as u32 != 0
+            {
                 self.reusable = Some((sample, buffer));
             }
             let mut changed = false;
@@ -536,10 +643,10 @@ mod tests {
                 fps: 30,
                 bitrate_kbps: 1500,
             };
-            let mut codec = Transform::open(hardware, (1280, 720), s).unwrap();
+            let mut codec = Transform::open(hardware, (1280, 720), s, None).unwrap();
             for refresh in [true, false, true] {
                 let (data, key) = codec
-                    .frame(refresh, Vec::new(), |ptr, len| {
+                    .frame(refresh, Vec::new(), None, |ptr, len| {
                         assert_eq!(len, 1280 * 720 * 3 / 2);
                         unsafe { ptr.write_bytes(128, len) };
                         Ok(())

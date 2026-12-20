@@ -453,30 +453,36 @@ impl D3D11Renderer {
 
     /// Обновление размеров SwapChain при изменении размера окна
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), windows::core::Error> {
-        if width == 0 || height == 0 || (width == self.width && height == self.height) {
+        rebuild_target(
+            &mut self.render_target,
+            (self.width, self.height),
+            (width, height),
+            || {
+                // SAFETY: Снимаем текущий RTV, вызываем ResizeBuffers и пересоздаём RTV на новом back buffer.
+                unsafe {
+                    self.context.OMSetRenderTargets(None, None);
+                    self.context.ClearState();
+                    self.swap_chain.ResizeBuffers(
+                        2,
+                        width,
+                        height,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        if self.tearing_supported {
+                            DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+                        } else {
+                            windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0)
+                        },
+                    )?;
+                    let back_buffer: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
+                    let mut rtv = None;
+                    self.device
+                        .CreateRenderTargetView(&back_buffer, None, Some(&mut rtv))?;
+                    rtv.ok_or_else(windows::core::Error::from_win32)
+                }
+            },
+        )?;
+        if width == 0 || height == 0 {
             return Ok(());
-        }
-        self.render_target = None;
-        // SAFETY: Снимаем текущий RTV, вызываем ResizeBuffers и пересоздаём RTV на новом back buffer.
-        unsafe {
-            self.context.OMSetRenderTargets(None, None);
-            self.context.ClearState();
-            self.swap_chain.ResizeBuffers(
-                2,
-                width,
-                height,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                if self.tearing_supported {
-                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
-                } else {
-                    windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0)
-                },
-            )?;
-            let back_buffer: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
-            let mut rtv = None;
-            self.device
-                .CreateRenderTargetView(&back_buffer, None, Some(&mut rtv))?;
-            self.render_target = Some(rtv.ok_or_else(windows::core::Error::from_win32)?);
         }
         self.width = width;
         self.height = height;
@@ -533,7 +539,10 @@ impl D3D11Renderer {
     }
 
     /// Аппаратный вывод содержимого буфера на экран (Flip Model, FastSync / VSync)
-    pub fn present(&self) -> Result<(), windows::core::Error> {
+    pub fn present(&self) -> Result<bool, windows::core::Error> {
+        if self.render_target.is_none() {
+            return Ok(false);
+        }
         let use_tearing = self.tearing_supported && self.fastsync_enabled;
         let (sync_interval, present_flags) = if use_tearing {
             (0, DXGI_PRESENT_ALLOW_TEARING)
@@ -542,9 +551,10 @@ impl D3D11Renderer {
         };
         // SAFETY: self.swap_chain — валидный COM-указатель IDXGISwapChain1, созданный для окна HWND
         unsafe {
-            self.swap_chain.Present(sync_interval, present_flags).ok()?;
+            let status = self.swap_chain.Present(sync_interval, present_flags);
+            status.ok()?;
+            Ok(status.0 == 0)
         }
-        Ok(())
     }
 
     /// Подготовка и отрисовка видеокадра NV12 (без вызова Present)
@@ -553,11 +563,14 @@ impl D3D11Renderer {
         nv12_data: &[u8],
         frame_w: u32,
         frame_h: u32,
-    ) -> Result<(), windows::core::Error> {
+    ) -> Result<bool, windows::core::Error> {
+        if !core_protocol::valid_stream_size(frame_w, frame_h) {
+            return Ok(false);
+        }
         let y_size = (frame_w * frame_h) as usize;
         let uv_size = y_size / 2;
         if nv12_data.len() < y_size + uv_size {
-            return Ok(());
+            return Ok(false);
         }
 
         let (y_plane, uv_plane) = nv12_data.split_at(y_size);
@@ -632,8 +645,7 @@ impl D3D11Renderer {
 
         // Рендерим через NV12 пиксельный шейдер
         self.last_frame_source = LastFrameSource::Cpu;
-        self.draw_quad()?;
-        Ok(())
+        self.draw_quad()
     }
 
     /// Zero-Copy GPU-to-GPU копирование декодированного D3D11VA NV12-кадра и отрисовка CAS-квада.
@@ -644,9 +656,9 @@ impl D3D11Renderer {
         crop: (u32, u32),
         frame_w: u32,
         frame_h: u32,
-    ) -> Result<(), windows::core::Error> {
+    ) -> Result<bool, windows::core::Error> {
         if frame_w == 0 || frame_h == 0 {
-            return Ok(());
+            return Ok(false);
         }
 
         if self.gpu_nv12_tex.is_none() || self.gpu_tex_w != frame_w || self.gpu_tex_h != frame_h {
@@ -673,20 +685,20 @@ impl D3D11Renderer {
     }
 
     /// Перерисовать последний загруженный/скопированный NV12-кадр в текущий back buffer (без повторного аплоада).
-    pub fn redraw_last_frame(&mut self) -> Result<(), windows::core::Error> {
+    pub fn redraw_last_frame(&mut self) -> Result<bool, windows::core::Error> {
         match self.last_frame_source {
             LastFrameSource::None => {
                 self.clear([0.0, 0.0, 0.0, 1.0]);
-                Ok(())
+                Ok(false)
             }
             LastFrameSource::Cpu | LastFrameSource::Gpu => self.draw_quad(),
         }
     }
 
-    fn draw_quad(&self) -> Result<(), windows::core::Error> {
+    fn draw_quad(&self) -> Result<bool, windows::core::Error> {
         let rtv = match self.render_target.as_ref() {
             Some(r) => r,
-            None => return Ok(()),
+            None => return Ok(false),
         };
 
         let (tex_w, tex_h, srv_y, srv_uv) = match self.last_frame_source {
@@ -703,7 +715,7 @@ impl D3D11Renderer {
                     self.context
                         .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
                 }
-                return Ok(());
+                return Ok(false);
             }
         };
 
@@ -713,7 +725,7 @@ impl D3D11Renderer {
                 self.context
                     .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
             }
-            return Ok(());
+            return Ok(false);
         }
 
         unsafe {
@@ -787,7 +799,7 @@ impl D3D11Renderer {
             self.context.PSSetShaderResources(0, Some(&null_srvs));
         }
 
-        Ok(())
+        Ok(true)
     }
 
     fn create_gpu_nv12_texture(&mut self, w: u32, h: u32) -> Result<(), windows::core::Error> {
@@ -895,4 +907,38 @@ fn compile_pixel_shader(
         )?;
     }
     ps.ok_or_else(windows::core::Error::from_win32)
+}
+
+fn rebuild_target<T, E>(
+    target: &mut Option<T>,
+    current: (u32, u32),
+    next: (u32, u32),
+    create: impl FnOnce() -> Result<T, E>,
+) -> Result<(), E> {
+    if next.0 == 0 || next.1 == 0 || (current == next && target.is_some()) {
+        return Ok(());
+    }
+    *target = None;
+    *target = Some(create()?);
+    Ok(())
+}
+
+#[test]
+fn failed_resize_retries_old_size_after_each_surface_error() {
+    for fail in 0..3 {
+        let mut target = Some(1);
+        let old = (800, 600);
+        let result = rebuild_target(&mut target, old, (1024, 768), || {
+            for stage in 0..3 {
+                if fail == stage {
+                    return Err(stage);
+                }
+            }
+            Ok(2)
+        });
+        assert_eq!(result, Err(fail));
+        assert!(target.is_none());
+        rebuild_target(&mut target, old, old, || Ok::<_, ()>(3)).unwrap();
+        assert_eq!(target, Some(3));
+    }
 }

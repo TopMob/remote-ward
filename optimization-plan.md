@@ -42,7 +42,9 @@
 
   Код · [control.rs#55](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/control.rs#L55) · [control.rs#510](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/control.rs#L510) · [control.rs#849](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/control.rs#L849) · [session.rs#59](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/session.rs#L59) · [pipeline.rs#277](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-encode/src/pipeline.rs#L277) · [mft.rs#170](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-encode/src/mft.rs#L170) · [supervisor.rs#266](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/supervisor.rs#L266) · [supervisor.rs#461](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/supervisor.rs#L461)
 
-- [ ] **4 · P1 · Разрешать ввод только после успешной отрисовки и показа кадра**
+- [x] **4 · P1 · Разрешать ввод только после успешной отрисовки и показа кадра**
+
+  **Результат.** Пропуск отрисовки и ненулевой статус Present больше не подтверждают показ. Проверены три имитированных отказа при изменении размера, возврат к старому размеру и восемь тестов восстановления. Ошибки живой swap chain не инъецировались.
 
   **По коду.** Перед изменением размера рендерер сбрасывает целевую поверхность. При ошибке ResizeBuffers, GetBuffer или создания RTV без потери всего устройства клиент только пишет сообщение в журнал. Повтор со старым размером может завершиться досрочно. Без RTV метод `draw_quad` возвращает успех. Если Present также успешен, клиент засчитывает кадр, завершает восстановление и может разрешить ввод.
 

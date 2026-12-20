@@ -415,7 +415,9 @@ impl StreamingSession {
     }
 
     fn accepts_input(&self) -> bool {
-        self.is_running.load(Ordering::Acquire) && self.recovery.status() == Status::Live
+        self.is_running.load(Ordering::Acquire)
+            && !self.input_suspended.load(Ordering::Acquire)
+            && self.recovery.status() == Status::Live
     }
 
     fn reset_decoder(&self, probe: &Arc<DecoderProbe>) {

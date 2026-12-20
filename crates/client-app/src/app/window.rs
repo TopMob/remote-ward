@@ -213,11 +213,21 @@ impl RemoteWardClientApp {
         tokio::task::spawn_blocking(move || probe.routes());
     }
 
+    fn suspend_video_input(&mut self) {
+        if let Some(session) = &self.session {
+            if !session.input_suspended.swap(true, Ordering::AcqRel) {
+                session.request_refresh();
+                self.release_held_inputs();
+            }
+        }
+    }
+
     pub(super) fn handle_renderer_error(
         &mut self,
         context: &str,
         err: &windows::core::Error,
     ) -> bool {
+        self.suspend_video_input();
         let is_lost = self.renderer.as_ref().is_some_and(|r| r.is_device_lost());
         if is_lost {
             tracing::warn!(
@@ -266,11 +276,13 @@ impl RemoteWardClientApp {
             Some(d3d11) => d3d11.present(),
             None => return false,
         };
-        if let Err(e) = present_res {
-            let _ = self.handle_renderer_error(context, &e);
-            return false;
+        match present_res {
+            Ok(presented) => presented,
+            Err(e) => {
+                self.handle_renderer_error(context, &e);
+                false
+            }
         }
-        true
     }
 }
 impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
@@ -821,6 +833,16 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
             return;
         }
 
+        if screen_w == 0 || screen_h == 0 {
+            self.suspend_video_input();
+            return;
+        }
+        if let Some(renderer) = self.renderer.as_mut() {
+            if let Err(e) = renderer.resize(screen_w, screen_h) {
+                self.handle_renderer_error("resize retry", &e);
+                return;
+            }
+        }
         if self.session.is_some() || self.auto_reconnect.is_some() {
             // #28: Повторная инициализация рендерера с кулдауном 500 мс, если устройство было потеряно
             if self.renderer.is_none() {
@@ -934,7 +956,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                 let cas_strength = self.app_config.cas_sharpening;
                 let fastsync_tearing = self.app_config.fastsync_tearing;
                 let render_start = Instant::now();
-                let mut draw_res: Option<Result<(), windows::core::Error>> = None;
+                let mut draw_res = None;
 
                 if let Some(ref mut d3d11) = self.renderer {
                     d3d11.set_cas_strength(cas_strength);
@@ -969,13 +991,16 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                     }
                 }
 
-                let drew_frame = matches!(draw_res, Some(Ok(())));
+                let drew_frame = matches!(draw_res, Some(Ok(true)));
                 if let Some(Err(e)) = draw_res {
                     if self.handle_renderer_error("video draw", &e) {
                         return;
                     }
                 }
 
+                if !drew_frame {
+                    self.suspend_video_input();
+                }
                 if self.renderer.is_some()
                     && self.paint_egui_and_present(
                         screen_w,
@@ -1003,7 +1028,8 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                             session
                                 .recovery
                                 .present(frame.recovery_epoch, Instant::now());
-                            let live = session.accepts_input();
+                            let live = session.recovery.status() == Status::Live
+                                && session.is_running.load(Ordering::Acquire);
                             if live {
                                 self.auto_reconnect = None;
                             }
@@ -1026,6 +1052,8 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                             );
                         }
                     }
+                } else {
+                    self.suspend_video_input();
                 }
             } else if self.clear_stream_notice
                 || ((self.launcher_ui.show_overlay || self.stream_notice().is_some())

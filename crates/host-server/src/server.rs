@@ -176,7 +176,7 @@ pub struct ServerState {
     pub client_endpoint: Arc<RwLock<Option<SocketAddr>>>,
     pub client_control_endpoint: Arc<RwLock<Option<SocketAddr>>>,
     pub public_endpoint: Arc<RwLock<Option<SocketAddr>>>,
-    last_held_input: Mutex<Instant>,
+    last_held_input: Mutex<Option<Instant>>,
     pub last_client_activity: Arc<parking_lot::Mutex<Instant>>,
     pub session_lifecycle_lock: Arc<Mutex<()>>,
     pub session_id: Arc<AtomicU64>,
@@ -233,7 +233,7 @@ impl RemoteWardHost {
             client_endpoint: Arc::new(RwLock::new(None)),
             client_control_endpoint: Arc::new(RwLock::new(None)),
             public_endpoint: Arc::new(RwLock::new(None)),
-            last_held_input: Mutex::new(Instant::now()),
+            last_held_input: Mutex::new(None),
             last_client_activity: Arc::new(Mutex::new(Instant::now())),
             session_lifecycle_lock: Arc::new(Mutex::new(())),
             session_id: Arc::new(AtomicU64::new(0)),
@@ -954,10 +954,11 @@ mod tests {
         }
 
         // Watchdog со старым снимком 111 НЕ должен сбросить свежую сессию 222
-        assert!(!try_expire_session_atomic(
+        assert!(!retire_session(
             &state,
             stale_snapshot,
-            Duration::from_millis(2000)
+            Some(Duration::from_millis(2000)),
+            || panic!("stale timeout released current inputs"),
         ));
         assert_eq!(state.session_id.load(Ordering::SeqCst), 222);
         assert_eq!(*state.client_endpoint.read(), Some(ep_new));
@@ -965,19 +966,21 @@ mod tests {
 
         // Даже если last_client_activity снова устареет, снимок 111 не пройдёт compare_exchange против 222
         *state.last_client_activity.lock() = Instant::now() - Duration::from_millis(2500);
-        assert!(!try_expire_session_atomic(
+        assert!(!retire_session(
             &state,
             stale_snapshot,
-            Duration::from_millis(2000)
+            Some(Duration::from_millis(2000)),
+            || panic!("stale timeout released current inputs"),
         ));
         assert_eq!(state.session_id.load(Ordering::SeqCst), 222);
 
         // А с актуальным снимком 222 и истекшей активностью сессия корректно завершается
         let current_snapshot = state.session_id.load(Ordering::Acquire);
-        assert!(try_expire_session_atomic(
+        assert!(retire_session(
             &state,
             current_snapshot,
-            Duration::from_millis(2000)
+            Some(Duration::from_millis(2000)),
+            || assert!(state.session_lifecycle_lock.try_lock().is_none()),
         ));
         assert_eq!(state.session_id.load(Ordering::SeqCst), 0);
         assert_eq!(*state.client_endpoint.read(), None);

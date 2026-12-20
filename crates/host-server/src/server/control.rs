@@ -18,6 +18,36 @@ fn accept_input(last: &mut Option<(u64, u32)>, session: u64, packet: &InputPacke
     true
 }
 
+fn release_expired_input(state: &ServerState, now: Instant, release: impl FnOnce()) {
+    let _guard = state.session_lifecycle_lock.lock();
+    let mut last = state.last_held_input.lock();
+    if last.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(2)) {
+        *last = None;
+        drop(last);
+        release();
+    }
+}
+
+#[test]
+fn idle_release_is_atomic_and_rearms_between_watchdog_ticks() {
+    let state = RemoteWardHost::new(HostConfig::default()).state();
+    let at = Instant::now();
+    for offset in [0, 5] {
+        let start = at + Duration::from_secs(offset);
+        *state.last_held_input.lock() = Some(start);
+        release_expired_input(&state, at, || panic!("released fresh input"));
+        let mut released = false;
+        release_expired_input(&state, start + Duration::from_secs(3), || {
+            assert!(state.session_lifecycle_lock.try_lock().is_none());
+            released = true;
+        });
+        assert!(released);
+        release_expired_input(&state, start + Duration::from_secs(4), || {
+            panic!("duplicate release")
+        });
+    }
+}
+
 #[test]
 fn input_snapshots_survive_loss_reordering_and_pings() {
     use core_protocol::{ButtonState, HeldInput, InputEvent as Event, MouseButton};
@@ -264,7 +294,8 @@ impl RemoteWardHost {
                                                         | core_protocol::InputEvent::Keyboard { .. }
                                                         | core_protocol::InputEvent::MouseButton { .. }
                                                 ) {
-                                                    *state.last_held_input.lock() = Instant::now();
+                                                    *state.last_held_input.lock() =
+                                                        Some(Instant::now());
                                                 }
                                                 if let Err(e) = injector.inject(&input_pkt.event) {
                                                     tracing::trace!(
@@ -915,30 +946,9 @@ impl RemoteWardHost {
                                         if is_authorized_session =>
                                     {
                                         tracing::info!("Клиент отключился: {}", reason);
-                                        let disconnected = {
-                                            let _session_guard =
-                                                state.session_lifecycle_lock.lock();
-                                            if state
-                                                .session_id
-                                                .compare_exchange(
-                                                    active_sid,
-                                                    0,
-                                                    Ordering::SeqCst,
-                                                    Ordering::Acquire,
-                                                )
-                                                .is_ok()
-                                            {
-                                                *state.client_endpoint.write() = None;
-                                                *state.client_control_endpoint.write() = None;
-                                                true
-                                            } else {
-                                                false
-                                            }
-                                        };
-                                        if disconnected {
-                                            reset_session_congestion(&state);
-                                            injector.release_all();
-                                            *state.virtual_mic.lock() = None;
+                                        if retire_session(&state, active_sid, None, || {
+                                            injector.release_all()
+                                        }) {
                                             state.privacy_notify.notify_one();
                                         }
                                     }
@@ -961,11 +971,9 @@ impl RemoteWardHost {
             let injector_wd = Arc::clone(&self.input_injector);
             let socket_wd = Arc::clone(control_socket);
             tokio::spawn(async move {
-                const STUCK_KEYS_TIMEOUT: Duration = Duration::from_millis(2000);
                 const SESSION_EXPIRE_TIMEOUT: Duration =
                     Duration::from_millis(core_protocol::HOST_SESSION_EXPIRE_MS);
                 let mut interval = tokio::time::interval(Duration::from_millis(250));
-                let mut keys_released_for_idle = false;
                 while state_wd.is_running.load(Ordering::Relaxed) {
                     interval.tick().await;
                     let ctrl_addr = *state_wd.client_control_endpoint.read();
@@ -973,27 +981,22 @@ impl RemoteWardHost {
                         ctrl_addr.is_some() || state_wd.client_endpoint.read().is_some();
                     if has_client {
                         let idle = state_wd.last_client_activity.lock().elapsed();
-                        if state_wd.last_held_input.lock().elapsed() > STUCK_KEYS_TIMEOUT {
-                            if !keys_released_for_idle {
-                                injector_wd.release_all();
-                                keys_released_for_idle = true;
-                            }
-                        } else {
-                            keys_released_for_idle = false;
-                        }
+                        release_expired_input(&state_wd, Instant::now(), || {
+                            injector_wd.release_all()
+                        });
                         if idle > SESSION_EXPIRE_TIMEOUT {
                             let timed_out_sid = state_wd.session_id.load(Ordering::Acquire);
-                            if try_expire_session_atomic(
+                            if retire_session(
                                 &state_wd,
                                 timed_out_sid,
-                                SESSION_EXPIRE_TIMEOUT,
+                                Some(SESSION_EXPIRE_TIMEOUT),
+                                || injector_wd.release_all(),
                             ) {
                                 tracing::warn!(
                                     "Таймаут сессии клиента (>{} мс без активности, sid={}). Сброс состояния клавиш и сессии.",
                                     SESSION_EXPIRE_TIMEOUT.as_millis(),
                                     timed_out_sid
                                 );
-                                injector_wd.release_all();
                                 if let Some(addr) = ctrl_addr {
                                     let disc = ControlMessage::Disconnect {
                                         session_id: timed_out_sid,
@@ -1004,11 +1007,8 @@ impl RemoteWardHost {
                                     }
                                 }
                                 state_wd.privacy_notify.notify_one();
-                                keys_released_for_idle = false;
                             }
                         }
-                    } else {
-                        keys_released_for_idle = false;
                     }
                 }
             })

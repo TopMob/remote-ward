@@ -131,6 +131,7 @@ pub(super) fn prepare_session(
     );
     // A replacement session needs its own explicit microphone request.
     *state.virtual_mic.lock() = None;
+    *state.last_held_input.lock() = None;
     *state.stream_ceiling.write() = size;
     state.capture_us.store(0, Ordering::Relaxed);
     state.encode_us.store(0, Ordering::Relaxed);
@@ -265,21 +266,21 @@ pub(super) fn should_accept_client_hello(
     Ok(())
 }
 
-/// Атомарно завершает устаревшую сессию клиента по таймауту (защита от TOCTOU-гонки с новым `ClientHello`).
-pub(super) fn try_expire_session_atomic(
+pub(super) fn retire_session(
     state: &ServerState,
-    timed_out_sid: u64,
-    timeout: Duration,
+    expected_sid: u64,
+    timeout: Option<Duration>,
+    release: impl FnOnce(),
 ) -> bool {
     let _session_guard = state.session_lifecycle_lock.lock();
-    if state.last_client_activity.lock().elapsed() <= timeout {
+    if timeout.is_some_and(|limit| state.last_client_activity.lock().elapsed() <= limit) {
         return false;
     }
 
-    if timed_out_sid != 0 {
+    if expected_sid != 0 {
         if state
             .session_id
-            .compare_exchange(timed_out_sid, 0, Ordering::SeqCst, Ordering::Acquire)
+            .compare_exchange(expected_sid, 0, Ordering::SeqCst, Ordering::Acquire)
             .is_err()
         {
             return false;
@@ -292,6 +293,8 @@ pub(super) fn try_expire_session_atomic(
     *state.client_control_endpoint.write() = None;
     *state.virtual_mic.lock() = None;
     reset_session_congestion(state);
+    *state.last_held_input.lock() = None;
+    release();
     true
 }
 

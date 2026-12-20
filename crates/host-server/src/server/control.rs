@@ -478,6 +478,7 @@ impl RemoteWardHost {
                                             clip_sid = active_sid;
                                             let owner = state.clone();
                                             let congested = slow.clone();
+                                            let budget = state.clone();
                                             clip = Some(crate::clipboard::SharedExchange::start(
                                                 socket.clone(),
                                                 src,
@@ -488,7 +489,23 @@ impl RemoteWardHost {
                                                         && owner.session_id.load(Ordering::Acquire)
                                                             == active_sid
                                                 },
-                                                move || congested.load(Ordering::Relaxed),
+                                                move |sending| {
+                                                    let slow = congested.load(Ordering::Relaxed);
+                                                    let rate = crate::clipboard::transfer_kbps(
+                                                        supervisor::media_budget(&budget),
+                                                        slow,
+                                                    );
+                                                    let mut slot = budget.clipboard_rate.lock();
+                                                    if budget.session_id.load(Ordering::Acquire)
+                                                        == active_sid
+                                                    {
+                                                        *slot = (
+                                                            active_sid,
+                                                            if sending { rate } else { 0 },
+                                                        );
+                                                    }
+                                                    (rate, slow)
+                                                },
                                             ));
                                         }
                                         if let Some(exchange) = &clip {

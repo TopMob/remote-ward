@@ -614,7 +614,13 @@ pub(super) async fn spawn_streaming_pipeline(
             move || {
                 running.load(Ordering::Acquire) && !input_suspended_ctrl.load(Ordering::Acquire)
             },
-            move || rtt.load(Ordering::Relaxed) > 80_000 || stats.network.lock().missing > 0,
+            move |_| {
+                let slow = rtt.load(Ordering::Relaxed) > 80_000 || stats.network.lock().missing > 0;
+                let available = target_bitrate
+                    .min(3_000)
+                    .saturating_sub(host_server::audio::MIC_WIRE_KBPS);
+                (host_server::clipboard::transfer_kbps(available, slow), slow)
+            },
         )
     });
     let clipboard = clip.as_ref().map(|exchange| exchange.progress.clone());

@@ -1078,6 +1078,17 @@ async fn reset_video(video: &Arc<Mutex<Pipeline>>) {
 }
 
 pub(super) fn video_budget(state: &ServerState) -> u32 {
+    let (sid, kbps) = *state.clipboard_rate.lock();
+    media_budget(state)
+        .saturating_sub(if sid == state.session_id.load(Ordering::Acquire) {
+            kbps
+        } else {
+            0
+        })
+        .max(1)
+}
+
+pub(super) fn media_budget(state: &ServerState) -> u32 {
     let audio = crate::audio::reserve_kbps(
         state.host_audio_enabled.load(Ordering::Relaxed),
         state.virtual_mic.lock().is_some(),

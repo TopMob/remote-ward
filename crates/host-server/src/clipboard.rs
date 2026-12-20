@@ -84,6 +84,10 @@ impl Drop for SharedExchange {
     }
 }
 
+pub fn transfer_kbps(available: u32, congested: bool) -> u32 {
+    (available / if congested { 50 } else { 10 }).clamp(16, 8_000)
+}
+
 impl SharedExchange {
     pub fn start(
         socket: Arc<Control>,
@@ -91,7 +95,7 @@ impl SharedExchange {
         session_id: u64,
         files: bool,
         active: impl Fn() -> bool + Send + 'static,
-        congested: impl Fn() -> bool + Send + 'static,
+        budget: impl Fn(bool) -> (u32, bool) + Send + 'static,
     ) -> Self {
         let runtime = tokio::runtime::Handle::current();
         let (tx, rx) = mpsc::sync_channel(128);
@@ -243,12 +247,14 @@ impl SharedExchange {
                         state.abort(&send);
                         worker.set(Status::Failed);
                     }
+                    let (kbps, slow) = budget(state.tx.is_some());
                     if !worker.cancel.load(Ordering::Acquire) {
                         if let Some(tx) = &mut state.tx {
-                            tx.burst(Instant::now(), congested(), &send);
+                            tx.burst(Instant::now(), kbps, slow, &send);
                         }
                     }
                 }
+                budget(false);
             });
         if result.is_err() {
             progress.set(Status::Failed);

@@ -176,6 +176,49 @@ impl Default for ServerHello {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ClipboardPacket {
+    Hello {
+        files: bool,
+        revision: u64,
+    },
+    Data {
+        meta: ClipboardMeta,
+        index: u32,
+        bytes: Vec<u8>,
+    },
+    Ack {
+        id: u64,
+        next: u32,
+        mask: u64,
+    },
+    Done {
+        id: u64,
+        accepted: bool,
+    },
+    Cancel {
+        id: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipboardKind {
+    Text,
+    Dib,
+    DibV5,
+    Files,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardMeta {
+    pub id: u64,
+    pub base: u64,
+    pub kind: ClipboardKind,
+    pub raw: u32,
+    pub size: u32,
+    pub crc: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlMessage {
     ClientHello(ClientHello),
     ServerHello(ServerHello),
@@ -325,6 +368,10 @@ pub enum ControlMessage {
         session_id: u64,
         enabled: bool,
     },
+    ClipboardSync {
+        session_id: u64,
+        packet: ClipboardPacket,
+    },
 }
 
 impl ControlMessage {
@@ -423,9 +470,9 @@ impl ControlMessage {
             | Self::MicStatusAck { session_id, .. } => Some(*session_id),
             Self::HostAudioAck { session_id, .. }
             | Self::SetHostAudioEnabled { session_id, .. } => Some(*session_id),
-            Self::Clipboard { session_id, .. } | Self::SetLocalCursor { session_id, .. } => {
-                Some(*session_id)
-            }
+            Self::ClipboardSync { session_id, .. }
+            | Self::Clipboard { session_id, .. }
+            | Self::SetLocalCursor { session_id, .. } => Some(*session_id),
         }
     }
 }

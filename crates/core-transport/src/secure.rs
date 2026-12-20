@@ -217,6 +217,28 @@ impl Control {
             active: self.active.clone(),
         })
     }
+    pub async fn send_session(
+        &self,
+        session_id: u64,
+        data: &[u8],
+        target: SocketAddr,
+    ) -> io::Result<usize> {
+        let peer = self
+            .active
+            .read()
+            .clone()
+            .filter(|p| {
+                p.addr == target
+                    && session_id != 0
+                    && p.media_session.load(Ordering::Acquire) == session_id
+            })
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let mut buf = [0; MAX + 24];
+        self.raw
+            .send_to(peer.seal(0, data, &mut buf)?, target)
+            .await?;
+        Ok(data.len())
+    }
     pub async fn send_to(&self, data: &[u8], target: SocketAddr) -> io::Result<usize> {
         let peer = self
             .active
@@ -328,7 +350,8 @@ mod tests {
                         media.send_to(stale.as_bytes(), from).unwrap_err().kind(),
                         io::ErrorKind::InvalidData
                     );
-                    host.send_to(b"ready", from).await.unwrap();
+                    assert!(host.send_session(41, b"stale", from).await.is_err());
+                    host.send_session(42, b"ready", from).await.unwrap();
                     break;
                 }
             }

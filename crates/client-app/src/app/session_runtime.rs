@@ -542,6 +542,7 @@ pub(super) async fn spawn_streaming_pipeline(
     } = channels;
     let _ = frame_queue.proxy.set(proxy);
     let session_id = server_hello.session_id;
+    control_socket.activate(host_ctrl_addr, session_id);
     tracing::info!(session_id,codec=?server_hello.selected_codec,width=server_hello.width,height=server_hello.height,fps=server_hello.target_fps,"decoder ready");
     let host_video_addr = SocketAddr::new(host_ctrl_addr.ip(), server_hello.video_port);
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
@@ -587,13 +588,25 @@ pub(super) async fn spawn_streaming_pipeline(
     report_metrics.network.lock().dimensions = dimensions;
     let mut last_report = 0;
     let mut probe_sequence = 0u64;
-    let share = config.clipboard;
+    let clip = config.clipboard.then(|| {
+        let running = is_running.clone();
+        let rtt = current_rtt_us.clone();
+        let stats = metrics.clone();
+        host_server::clipboard::SharedExchange::start(
+            control_socket.clone(),
+            host_ctrl_addr,
+            session_id,
+            config.clipboard_files,
+            move || {
+                running.load(Ordering::Acquire) && !input_suspended_ctrl.load(Ordering::Acquire)
+            },
+            move || rtt.load(Ordering::Relaxed) > 80_000 || stats.network.lock().missing > 0,
+        )
+    });
+    let clipboard = clip.as_ref().map(|exchange| exchange.progress.clone());
     let current_rtt_rx = Arc::clone(&current_rtt_us);
     tasks.push(tokio::spawn(async move {
         let mut buf = [0u8; 2048];
-        let clip = share.then(host_server::clipboard::SharedExchange::default);
-        let mut poll = tokio::time::interval(Duration::from_millis(120));
-        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let stopped = cancel_ctrl_rx.notified();
             if !is_running_ctrl_rx.load(Ordering::Acquire) {
@@ -601,17 +614,6 @@ pub(super) async fn spawn_streaming_pipeline(
             }
             let recv_res = tokio::select! {
                 _ = stopped => break,
-                _ = poll.tick(), if share => {
-                    if input_suspended_ctrl.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    if let Some(exchange) = clip.as_ref() {
-                        if let Ok(bytes) = exchange.packet(session_id).await.to_packet() {
-                            let _ = ctrl_socket_rx.send_to(&bytes, host_ctrl_addr).await;
-                        }
-                    }
-                    continue;
-                }
                 res = ctrl_socket_rx.recv_from(&mut buf) => res,
             };
             match recv_res {
@@ -624,11 +626,9 @@ pub(super) async fn spawn_streaming_pipeline(
                             continue;
                         }
                         match msg {
-                            ControlMessage::Clipboard {
-                                serial, ack, text, ..
-                            } if !input_suspended_ctrl.load(Ordering::Acquire) => {
-                                if let Some(exchange) = clip.as_ref() {
-                                    exchange.receive(serial, ack, text).await;
+                            ControlMessage::ClipboardSync { packet, .. } => {
+                                if let Some(exchange) = &clip {
+                                    exchange.receive(packet);
                                 }
                             }
                             ControlMessage::SwitchMonitorAck {
@@ -853,9 +853,12 @@ pub(super) async fn spawn_streaming_pipeline(
     let cancel_input = Arc::clone(&cancel_notify);
     let ctrl_socket_input = Arc::clone(&control_socket);
     let input_suspended_task = Arc::clone(&input_suspended);
+    let input_clip = clipboard.clone();
     tasks.push(tokio::spawn(async move {
         let mut input_buf = [0u8; 96];
         let mut input_seq = 0u32;
+        let mut controls = [false; 2];
+        let mut skip_paste = false;
         loop {
             let event = if !is_running_input.load(Ordering::Acquire) {
                 // Releases were queued before cancellation. Drain them without
@@ -892,6 +895,28 @@ pub(super) async fn spawn_streaming_pipeline(
                 )
             {
                 continue;
+            }
+            if let InputEvent::Keyboard {
+                scan_code,
+                is_extended,
+                is_down,
+            } = &event
+            {
+                if *scan_code == 0x1d {
+                    controls[*is_extended as usize] = *is_down;
+                }
+                if *scan_code == 0x2f && !is_extended {
+                    if *is_down
+                        && controls.contains(&true)
+                        && input_clip.as_ref().is_some_and(|p| p.pending_copy())
+                    {
+                        skip_paste = true;
+                    }
+                    if skip_paste {
+                        skip_paste = *is_down;
+                        continue;
+                    }
+                }
             }
             input_seq = input_seq.wrapping_add(1);
             let pkt = InputPacket::new(session_id, input_seq, event);
@@ -1214,6 +1239,7 @@ pub(super) async fn spawn_streaming_pipeline(
         privacy_display_state,
         microphone,
         sound,
+        clipboard,
         disconnect_reason,
     };
 

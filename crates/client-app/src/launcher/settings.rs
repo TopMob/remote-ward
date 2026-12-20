@@ -109,11 +109,14 @@ impl LauncherUI {
                     .on_hover_text("Автоматически запускать передачу микрофона с этого устройства при подключении.");
                 if ui
                     .checkbox(&mut config.clipboard, "Общий буфер обмена (включите на обоих ПК)")
-                    .on_hover_text("Синхронизация текста между буфером обмена клиента и хоста.")
+                    .on_hover_text("Текст и изображения будут автоматически доступны на другом ПК. Включайте только для доверенного соединения.")
                     .changed()
                 {
                     config.save();
                 }
+                if ui.add_enabled(config.clipboard,egui::Checkbox::new(&mut config.clipboard_files,"Разрешить передачу файлов через буфер"))
+                    .on_hover_text("Включите на обоих ПК. При копировании файлы будут отправлены автоматически. До 20 МиБ при передаче, до 100 МиБ после распаковки.")
+                    .changed() {config.save();}
                 ui.add_space(6.0);
                 let audio_kbps = host_server::audio::reserve_kbps(profile.audio_enabled, profile.mic_auto_enable);
                 ui.label(theme::dim(format!("Резерв для аудио · {audio_kbps} кбит/с")));

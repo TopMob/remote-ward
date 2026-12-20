@@ -27,6 +27,8 @@ impl RemoteWardHost {
             let nack_tx_ctrl = nack_tx;
             let config_fps = self.config.fps;
             let share = self.config.clipboard;
+            let files = self.config.clipboard_files;
+            let slow = Arc::new(AtomicBool::new(false));
             let mut clip = None;
             let mut clip_sid = 0;
             let mic_opening = Arc::new(AtomicU64::new(0));
@@ -44,6 +46,10 @@ impl RemoteWardHost {
                 let mut last_probe = (0, 0);
                 let mut next_resize = Instant::now();
                 while state.is_running.load(Ordering::Relaxed) {
+                    if clip.is_some() && state.session_id.load(Ordering::Acquire) != clip_sid {
+                        clip = None;
+                        clip_sid = 0;
+                    }
                     let recv_res = tokio::select! {
                         res = socket.raw.recv_from(&mut buf) => res,
                         _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
@@ -344,21 +350,34 @@ impl RemoteWardHost {
                                         }
                                     }
 
-                                    ControlMessage::Clipboard {
-                                        serial, ack, text, ..
-                                    } if share && is_authorized_session => {
+                                    ControlMessage::ClipboardSync { packet, .. }
+                                        if share && is_authorized_session =>
+                                    {
                                         if clip_sid != active_sid {
-                                            clip_sid = active_sid;
-                                            clip =
-                                                Some(crate::clipboard::SharedExchange::default());
-                                        }
-                                        if let Some(exchange) = clip.as_mut() {
-                                            exchange.receive(serial, ack, text).await;
-                                            if let Ok(bytes) =
-                                                exchange.packet(active_sid).await.to_packet()
-                                            {
-                                                let _ = socket.send_to(&bytes, src).await;
+                                            if !matches!(
+                                                packet,
+                                                core_protocol::ClipboardPacket::Hello { .. }
+                                            ) {
+                                                continue;
                                             }
+                                            clip_sid = active_sid;
+                                            let owner = state.clone();
+                                            let congested = slow.clone();
+                                            clip = Some(crate::clipboard::SharedExchange::start(
+                                                socket.clone(),
+                                                src,
+                                                active_sid,
+                                                files,
+                                                move || {
+                                                    owner.is_running.load(Ordering::Acquire)
+                                                        && owner.session_id.load(Ordering::Acquire)
+                                                            == active_sid
+                                                },
+                                                move || congested.load(Ordering::Relaxed),
+                                            ));
+                                        }
+                                        if let Some(exchange) = &clip {
+                                            exchange.receive(packet);
                                         }
                                     }
                                     ControlMessage::Ping {
@@ -471,6 +490,12 @@ impl RemoteWardHost {
                                             .video_packets_sent_window
                                             .swap(0, Ordering::Relaxed);
                                         let (new_bitrate, want_keyframe) = {
+                                            slow.store(
+                                                rtt_us > 80_000
+                                                    || packet_loss_rate > 0.01
+                                                    || nack_sent_count > 2,
+                                                Ordering::Relaxed,
+                                            );
                                             let mut cc = state.congestion.write();
                                             let rate = cc.update_feedback_with_packet_stats(
                                                 rtt_us,

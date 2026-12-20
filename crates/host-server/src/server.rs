@@ -27,6 +27,7 @@ pub struct HostConfig {
     pub stun: bool,
     pub lan_discovery: bool,
     pub clipboard: bool,
+    pub clipboard_files: bool,
     pub video_port: u16,
     pub control_port: u16,
     pub bitrate_kbps: u32,
@@ -146,6 +147,7 @@ impl Default for HostConfig {
             fps: 60,
             preferred_codec: VideoCodec::H264, // H.264 по умолчанию для гарантированной аппаратной совместимости
             monitor_index: 0,
+            clipboard_files: std::env::var("REMOTE_WARD_CLIPBOARD_FILES").as_deref() == Ok("1"),
             clipboard: std::env::var("REMOTE_WARD_CLIPBOARD").as_deref() == Ok("1"),
             auth_token: Self::resolve_auth_token(),
         }

@@ -128,6 +128,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub clipboard: bool,
     #[serde(default)]
+    pub clipboard_files: bool,
+    #[serde(default)]
     pub menu_key: usize,
     #[serde(default)]
     pub monitor_key: usize,
@@ -175,6 +177,7 @@ impl Default for AppConfig {
             fastsync_tearing: true,
             selected_monitor: 0,
             clipboard: false,
+            clipboard_files: false,
             menu_binding: None,
             monitor_binding: None,
             menu_key: 0,

@@ -380,6 +380,7 @@ pub struct StreamingSession {
     pub privacy_display_state: Arc<parking_lot::Mutex<(PrivacyDisplayState, Option<Instant>)>>,
     microphone: Arc<parking_lot::Mutex<Microphone>>,
     sound: Arc<crate::audio_player::Sound>,
+    clipboard: Option<Arc<host_server::clipboard::Progress>>,
     pub disconnect_reason: Arc<parking_lot::Mutex<Option<String>>>,
 }
 
@@ -474,6 +475,9 @@ impl StreamingSession {
 
 impl Drop for StreamingSession {
     fn drop(&mut self) {
+        if let Some(progress) = &self.clipboard {
+            progress.cancel();
+        }
         *self.microphone.lock() = Microphone::default();
         self.is_running.store(false, Ordering::SeqCst);
         self.cancel_notify.notify_waiters();
@@ -906,6 +910,7 @@ impl RemoteWardClientApp {
                 preferred_codec: self.app_config.stream.preferred_codec,
                 monitor_index: self.app_config.selected_monitor,
                 clipboard: self.app_config.clipboard,
+                clipboard_files: self.app_config.clipboard_files,
                 auth_token: self.app_config.active_host_token(),
                 video_port: self.app_config.host_video_port,
                 bind_ip: match self.app_config.bind_address.parse() {

@@ -450,28 +450,10 @@ impl Pipeline {
 
 fn create_snapshot_surface(
     device: &ID3D11Device,
-    (width, height): (u32, u32),
+    size: (u32, u32),
 ) -> Result<(ID3D11Texture2D, ID3D11DeviceContext), EncodeError> {
     let context = unsafe { device.GetImmediateContext()? };
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: width,
-        Height: height,
-        MipLevels: 1,
-        ArraySize: 1,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-        ..Default::default()
-    };
-    let mut texture = None;
-    // SAFETY: Valid BGRA8 texture descriptor on the bound device.
-    unsafe {
-        device.CreateTexture2D(&desc, None, Some(&mut texture))?;
-    }
-    Ok((texture.ok_or(EncodeError::DeviceLost)?, context))
+    Ok((crate::processor::video_input(device, size)?, context))
 }
 
 fn worker_surfaces(

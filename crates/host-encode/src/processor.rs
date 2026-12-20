@@ -50,6 +50,18 @@ fn texture(
     }
 }
 
+pub(crate) fn video_input(
+    device: &ID3D11Device,
+    size: (u32, u32),
+) -> Result<ID3D11Texture2D, EncodeError> {
+    texture(
+        device,
+        size,
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        D3D11_BIND_RENDER_TARGET,
+    )
+}
+
 pub(crate) fn probe_frame(
     device: &ID3D11Device,
     src: (u32, u32),
@@ -62,12 +74,7 @@ pub(crate) fn probe_frame(
             return Err(EncodeError::Unsupported("unprotected video context"));
         }
 
-        let probe = texture(
-            device,
-            src,
-            DXGI_FORMAT_B8G8R8A8_UNORM,
-            D3D11_BIND_RENDER_TARGET,
-        )?;
+        let probe = video_input(device, src)?;
         let mut target = None;
         device.CreateRenderTargetView(&probe, None, Some(&mut target))?;
         immediate.ClearRenderTargetView(&target.ok_or(EncodeError::DeviceLost)?, &[0., 0., 0., 1.]);

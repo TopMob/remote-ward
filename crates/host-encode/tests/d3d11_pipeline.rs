@@ -364,6 +364,46 @@ fn nvenc_scaled_h264_refresh() {
     }
 }
 
+#[test]
+#[ignore = "requires NVIDIA hardware with NVENC and D3D11 video processing"]
+fn nvenc_static_desktop_startup_and_repeated_refresh() {
+    let (device, texture) = sized_source(255, 2560, 1440);
+    let frame = CaptureFrame {
+        texture: &texture,
+        device: &device,
+        size: (2560, 1440),
+        reusable: true,
+    };
+    let mut pipeline = Pipeline::default();
+    pipeline.bind(&frame).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let output: Output =
+        Arc::new(move |u| tx.send((u.timestamp_us, u.keyframe, u.bytes.len())).is_ok());
+    let settings = Settings {
+        codec: VideoCodec::H264,
+        bitrate_kbps: 44_743,
+        fps: 60,
+    };
+    for limit in [
+        core_protocol::StreamSize::Native,
+        core_protocol::StreamSize::P720,
+    ] {
+        pipeline.set_limit(limit);
+        for i in 0..20 {
+            let info = FrameInfo {
+                session_id: 1,
+                timestamp_us: i * 100_000,
+                refresh: true,
+                settings,
+            };
+            pipeline.resubmit_last(info, &output).unwrap();
+            let (timestamp, refresh, bytes) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(timestamp, info.timestamp_us);
+            assert!(refresh && bytes > 0);
+        }
+    }
+}
+
 struct IncompleteRefresh(bool);
 
 impl EncoderFactory for IncompleteRefresh {

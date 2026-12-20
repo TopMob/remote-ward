@@ -137,9 +137,26 @@ impl Incoming {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clipboard::Kind;
+    use crate::{clipboard::Kind, server::video_payload_kbps};
     use core_protocol::ControlMessage;
     use std::cell::RefCell;
+
+    #[test]
+    fn video_and_clipboard_fit_after_packetization() {
+        for link in [1000u32, 3000, 10000, 100000] {
+            for fps in [30u32, 60, 120, 240] {
+                let media = link - crate::audio::WIRE_KBPS;
+                let available = media - super::super::transfer_kbps(media, false);
+                let video = video_payload_kbps(available, fps);
+                let packets = (video * 1000)
+                    .div_ceil(core_protocol::DEFAULT_MAX_PAYLOAD_SIZE as u32 * 8)
+                    + fps
+                    - 1;
+                assert!(video > 0 && video * 1000 + packets * 112 * 8 + 8000 <= available * 1000);
+            }
+        }
+        assert_eq!(video_payload_kbps(0, 240), 1);
+    }
 
     #[test]
     fn clipboard_link_model() {
@@ -253,5 +270,211 @@ mod tests {
         }
         assert!(done);
         assert_eq!(rx.bytes, bytes);
+    }
+
+    #[test]
+    #[ignore = "uses a hardware H.264 MFT on synthetic video"]
+    fn shaped_clipboard_with_video() {
+        use host_encode::{EncoderFactory, InputFormat, MftFactory, Settings};
+        use std::collections::VecDeque;
+        use windows::{
+            core::Interface,
+            Win32::Graphics::{
+                Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0},
+                Direct3D11::*,
+                Dxgi::Common::*,
+            },
+        };
+        const W: u32 = 640;
+        const H: u32 = 360;
+        let mut device = None;
+        let mut texture = None;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: W,
+            Height: H,
+            Format: DXGI_FORMAT_NV12,
+            ArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        // SAFETY: A private device with a protected immediate context is shared with the MFT worker.
+        let (device, ctx) = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .unwrap();
+            let device = device.unwrap();
+            let ctx = device.GetImmediateContext().unwrap();
+            let _ = ctx
+                .cast::<ID3D11Multithread>()
+                .unwrap()
+                .SetMultithreadProtected(true);
+            device
+                .CreateTexture2D(&desc, None, Some(&mut texture))
+                .unwrap();
+            (device, ctx)
+        };
+        let texture = texture.unwrap();
+        let mut pixels = vec![128u8; (W * H * 3 / 2) as usize];
+        let audio = crate::audio::WIRE_KBPS;
+        for link in [1000u32, 3000, 10000] {
+            let rate = super::super::transfer_kbps(link - audio, false);
+            for copy in [false, true] {
+                let start = Instant::now();
+                let bytes = vec![1; 64 * CHUNK];
+                let meta = Meta {
+                    id: 1,
+                    base: 0,
+                    size: bytes.len() as u32,
+                    raw: bytes.len() as u32,
+                    crc: 0,
+                    kind: Kind::Files,
+                };
+                let mut tx = Outgoing::new(meta, bytes, start);
+                let mut rx = Incoming::new(meta, start);
+                let mut acks = VecDeque::new();
+                let mut done = None;
+                let mut delay = Vec::new();
+                let mut queued = 0u64;
+                let mut late = 0;
+                let mut idrs = 0;
+                let mut expired = 0;
+                let mut refresh = true;
+                let mut allow_refresh = 0;
+                let pacer = core_transport::PacketPacer::default();
+                let mut packets_due = VecDeque::new();
+                let mut first_arrival = 0;
+                let mut video = Vec::new();
+                let settings = Settings {
+                    codec: core_protocol::VideoCodec::H264,
+                    bitrate_kbps: video_payload_kbps(
+                        link - audio - if copy { rate } else { 0 },
+                        30,
+                    ),
+                    fps: 30,
+                };
+                let mut encoder = MftFactory::Hardware
+                    .open(&device, (W, H), InputFormat::Nv12, settings)
+                    .unwrap();
+                let mut frame = 0;
+                for ms in 0..10000 {
+                    let now = start + Duration::from_millis(ms);
+                    while acks.front().is_some_and(|&(at, _, _)| at <= ms) {
+                        let (_, next, mask) = acks.pop_front().unwrap();
+                        tx.ack(next, mask, now);
+                    }
+                    delay.push(10 + queued.div_ceil(link as u64));
+                    if ms % 100 == 0 {
+                        queued += 800;
+                    }
+                    if ms % 10 == 0 {
+                        late += u32::from(queued > 20 * link as u64);
+                        queued += u64::from(audio) * 10;
+                    }
+                    if ms == frame * 1000 / 30 {
+                        for (i, pixel) in pixels[..(W * H) as usize].iter_mut().enumerate() {
+                            *pixel = if ((i as u64 % W as u64 + frame * 4) / 64
+                                + i as u64 / (W as u64 * 40))
+                                .is_multiple_of(2)
+                            {
+                                60
+                            } else {
+                                180
+                            };
+                        }
+                        // SAFETY: The texture is updated between synchronous submissions. Both planes are initialized.
+                        unsafe {
+                            ctx.UpdateSubresource(&texture, 0, None, pixels.as_ptr().cast(), W, 0);
+                        }
+                        let (idr, _) = encoder.encode(&texture, refresh, true, &mut video).unwrap();
+                        idrs += u32::from(idr);
+                        let payload = core_protocol::DEFAULT_MAX_PAYLOAD_SIZE;
+                        let count = video.len().div_ceil(payload);
+                        let schedule = pacer.calculate_burst_schedule(count, settings.fps);
+                        for (i, chunk) in video.chunks(payload).enumerate() {
+                            let at = ms
+                                + schedule
+                                    .deadline_offset(i / schedule.burst_size)
+                                    .as_millis() as u64;
+                            packets_due.push_back((
+                                at,
+                                (chunk.len() + 112) as u64 * 8,
+                                i == 0,
+                                i + 1 == count,
+                            ));
+                        }
+                        refresh = false;
+                        frame += 1;
+                    }
+                    while packets_due.front().is_some_and(|&(at, ..)| at <= ms) {
+                        let (_, bits, first, last) = packets_due.pop_front().unwrap();
+                        queued += bits;
+                        let arrival = ms + 5 + queued.div_ceil(link as u64);
+                        if first {
+                            first_arrival = arrival;
+                        }
+                        if last && arrival - first_arrival > 50 {
+                            expired += 1;
+                            if ms >= allow_refresh {
+                                refresh = true;
+                                allow_refresh =
+                                    ms + (2 * delay.last().unwrap() + 30).clamp(60, 200);
+                            }
+                        }
+                    }
+                    if copy && done.is_none() && ms % 4 == 0 {
+                        let packets = RefCell::new(Vec::new());
+                        tx.burst(now, rate, false, &|p| packets.borrow_mut().push(p));
+                        for packet in packets.into_inner() {
+                            let Packet::Data { index, bytes, .. } = packet else {
+                                unreachable!()
+                            };
+                            queued += WIRE_BITS;
+                            let arrival = ms + 5 + queued.div_ceil(link as u64);
+                            if rx.push(
+                                index as usize,
+                                &bytes,
+                                start + Duration::from_millis(arrival),
+                            ) {
+                                done = Some(arrival);
+                                encoder
+                                    .reconfigure(Settings {
+                                        bitrate_kbps: video_payload_kbps(link - audio, 30),
+                                        ..settings
+                                    })
+                                    .unwrap();
+                            }
+                            if let Packet::Ack { next, mask, .. } = rx.ack() {
+                                acks.push_back((arrival + 5, next as usize, mask));
+                            }
+                        }
+                    }
+                    queued = queued.saturating_sub(link as u64);
+                }
+                delay.sort();
+                println!("link={link} copy={copy} rtt95={}ms late={late}/1000 IDR={idrs}/{frame} expired={expired} completed={done:?}ms",delay[9499]);
+                assert!(delay[9499] < 130);
+                assert_eq!(frame, 300);
+                assert!(idrs >= 1);
+                assert_eq!(done.is_some(), copy);
+                if copy {
+                    assert!(done.unwrap() <= 10000);
+                    assert!(rx.bytes.iter().all(|&b| b == 1));
+                }
+            }
+        }
     }
 }

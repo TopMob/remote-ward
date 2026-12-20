@@ -1088,13 +1088,13 @@ async fn reset_video(video: &Arc<Mutex<Pipeline>>) {
 
 pub(super) fn video_budget(state: &ServerState) -> u32 {
     let (sid, kbps) = *state.clipboard_rate.lock();
-    media_budget(state)
-        .saturating_sub(if sid == state.session_id.load(Ordering::Acquire) {
+    let wire =
+        media_budget(state).saturating_sub(if sid == state.session_id.load(Ordering::Acquire) {
             kbps
         } else {
             0
-        })
-        .max(1)
+        });
+    super::video_payload_kbps(wire, state.target_fps.load(Ordering::Relaxed))
 }
 
 pub(super) fn media_budget(state: &ServerState) -> u32 {

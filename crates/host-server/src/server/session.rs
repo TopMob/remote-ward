@@ -99,7 +99,7 @@ pub(super) fn prepare_session(
         match candidate.prepare(Settings {
             codec,
             fps,
-            bitrate_kbps,
+            bitrate_kbps: super::video_payload_kbps(bitrate_kbps, fps),
         }) {
             Ok(()) => true,
             Err(error) => {

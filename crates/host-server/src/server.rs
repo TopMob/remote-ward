@@ -22,6 +22,15 @@ use host_encode::{CaptureFrame, EncodeError, FrameInfo, Output, Pipeline, Settin
 use host_input::WindowsInputInjector;
 type FrameCallback = host_capture::TimedBackendCallback;
 
+pub(crate) fn video_payload_kbps(wire_kbps: u32, fps: u32) -> u32 {
+    const PAYLOAD: u64 = core_protocol::DEFAULT_MAX_PAYLOAD_SIZE as u64;
+    const HEADER: u64 = (48 + core_protocol::DatagramHeader::SIZE + 24) as u64;
+    const CONTROL_KBPS: u64 = 8;
+    let tails = (u64::from(fps) * HEADER * 8).div_ceil(1000);
+    let remaining = u64::from(wire_kbps).saturating_sub(CONTROL_KBPS + tails);
+    (remaining * PAYLOAD / (PAYLOAD + HEADER)).max(1) as u32
+}
+
 pub struct HostConfig {
     pub bind_ip: std::net::IpAddr,
     pub stun: bool,

@@ -64,6 +64,24 @@ impl Drop for Handle {
         }
     }
 }
+fn validate_settings(settings: Settings) -> Result<()> {
+    if settings.codec != VideoCodec::H264
+        || settings.fps == 0
+        || !(1..=u32::MAX / 1000).contains(&settings.bitrate_kbps)
+    {
+        return Err(EncodeError::Unsupported("invalid H.264 rate or codec"));
+    }
+    Ok(())
+}
+
+fn matches_nv12(desc: &D3D11_TEXTURE2D_DESC, size: (u32, u32)) -> bool {
+    desc.Format == DXGI_FORMAT_NV12
+        && (desc.Width, desc.Height) == size
+        && desc.ArraySize == 1
+        && desc.MipLevels == 1
+        && desc.SampleDesc.Count == 1
+}
+
 impl EncoderFactory for Factory {
     fn open(
         &self,
@@ -75,6 +93,10 @@ impl EncoderFactory for Factory {
         if settings.codec != VideoCodec::H264 || format != InputFormat::Nv12 {
             return Err(EncodeError::EncoderNotFound(settings.codec));
         }
+        if !core_protocol::valid_stream_size(size.0, size.1) {
+            return Err(EncodeError::Unsupported("invalid NV12 dimensions"));
+        }
+        validate_settings(settings)?;
         let (tx, requests) = mpsc::sync_channel::<Request>(1);
         let (answers, rx) = mpsc::channel();
         let device = device.clone();
@@ -134,8 +156,7 @@ impl EncoderFactory for Factory {
                         unsafe {
                             let mut input_desc = D3D11_TEXTURE2D_DESC::default();
                             job.input.GetDesc(&mut input_desc);
-                            if input_desc.Format != DXGI_FORMAT_NV12
-                                || (input_desc.Width, input_desc.Height) != size
+                            if !matches_nv12(&input_desc, size)
                                 || job.input.GetDevice()?.as_raw() != device.as_raw()
                             {
                                 return Err(EncodeError::DeviceLost);
@@ -214,6 +235,7 @@ impl EncoderFactory for Factory {
 }
 impl Encoder<ID3D11Texture2D> for Handle {
     fn reconfigure(&mut self, s: Settings) -> Result<()> {
+        validate_settings(s)?;
         self.settings = s;
         Ok(())
     }
@@ -625,6 +647,55 @@ impl Drop for Transform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejects_incompatible_surfaces_and_invalid_rates() {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 640,
+            Height: 360,
+            Format: DXGI_FORMAT_NV12,
+            ArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        let size = (640, 360);
+        assert!(matches_nv12(&desc, size));
+        for other in [
+            D3D11_TEXTURE2D_DESC {
+                ArraySize: 2,
+                ..desc
+            },
+            D3D11_TEXTURE2D_DESC {
+                MipLevels: 2,
+                ..desc
+            },
+            D3D11_TEXTURE2D_DESC {
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 2,
+                    Quality: 0,
+                },
+                ..desc
+            },
+        ] {
+            assert!(!matches_nv12(&other, size));
+        }
+        let s = Settings {
+            codec: VideoCodec::H264,
+            bitrate_kbps: 650,
+            fps: 30,
+        };
+        assert!(validate_settings(s).is_ok());
+        assert!(validate_settings(Settings { fps: 0, ..s }).is_err());
+        assert!(validate_settings(Settings {
+            bitrate_kbps: u32::MAX,
+            ..s
+        })
+        .is_err());
+    }
+
     #[test]
     #[ignore = "requires Windows Media Foundation H.264 encoder"]
     fn software_refresh() {

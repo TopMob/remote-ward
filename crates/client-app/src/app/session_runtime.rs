@@ -149,6 +149,17 @@ pub(super) fn join_thread(t: std::thread::JoinHandle<()>) {
 pub(super) struct DecoderInput {
     pub(super) frame: core_transport::ReassembledFrame,
     pub(super) recovery_epoch: u64,
+    pub(super) recycle: Option<crossbeam_channel::Sender<Vec<u8>>>,
+}
+
+impl Drop for DecoderInput {
+    fn drop(&mut self) {
+        if let Some(tx) = &self.recycle {
+            if self.frame.data.capacity() <= 1024 * 1024 {
+                let _ = tx.try_send(std::mem::take(&mut self.frame.data));
+            }
+        }
+    }
 }
 
 pub(super) struct DecoderChannels {
@@ -219,7 +230,9 @@ pub(super) fn start_decoder(
             let mut active_epoch = 0;
             while is_running_dec.load(Ordering::Acquire) {
                 match raw_frame_queue_dec.pop_blocking() {
-                    Some(DecoderInput { frame: assembled_frame, recovery_epoch }) => {
+                    Some(input) => {
+                        let assembled_frame=&input.frame;
+                        let recovery_epoch=input.recovery_epoch;
                         if assembled_frame.session_id != session_id {
                             continue;
                         }
@@ -1006,6 +1019,7 @@ pub(super) async fn spawn_streaming_pipeline(
         .name("video-receiver".into())
         .spawn(move || {
             let mut audio_rx = host_server::audio::AudioRx::default();
+            let (recycle, returned) = crossbeam_channel::bounded(4);
             let mut reassembler = FrameReassembler::new(Duration::from_millis(50));
             reassembler.set_expected_session_id(Some(session_id));
 
@@ -1179,6 +1193,9 @@ pub(super) async fn spawn_streaming_pipeline(
                         let datagram = &buf[..len];
                         match reassembler.process_packet(datagram) {
                             Ok(Some(assembled_frame)) => {
+                                for data in returned.try_iter() {
+                                    reassembler.recycle_frame_buffer(data);
+                                }
                                 let fid = assembled_frame.frame_id;
                                 if previous_complete
                                     .is_none_or(|old| core_transport::is_newer_frame(fid, old))
@@ -1204,6 +1221,7 @@ pub(super) async fn spawn_streaming_pipeline(
                                 need_idr |=
                                     order.receive(assembled_frame, Instant::now(), |frame| {
                                         raw_frame_queue_rx.push(DecoderInput {
+                                            recycle: Some(recycle.clone()),
                                             frame,
                                             recovery_epoch: active_epoch,
                                         })

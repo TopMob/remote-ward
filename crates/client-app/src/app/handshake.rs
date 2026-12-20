@@ -449,6 +449,7 @@ mod tests {
                 data: bytes[start..end].to_vec(),
             };
             assert!(!worker.raw_frame_queue.push(super::super::DecoderInput {
+                recycle: None,
                 frame,
                 recovery_epoch: 0
             }));

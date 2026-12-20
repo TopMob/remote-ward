@@ -1561,6 +1561,7 @@ mod receive_tests {
         let done10 = reassembler.process_packet(&f10[0]).unwrap().unwrap();
         need_idr |= order.receive(done10, now, |frame| {
             raw_q.push(DecoderInput {
+                recycle: None,
                 frame,
                 recovery_epoch: 0,
             })
@@ -1579,6 +1580,7 @@ mod receive_tests {
             let done = reassembler.process_packet(&pkts[0]).unwrap().unwrap();
             need_idr |= order.receive(done, now, |frame| {
                 raw_q.push(DecoderInput {
+                    recycle: None,
                     frame,
                     recovery_epoch: 0,
                 })
@@ -1600,6 +1602,7 @@ mod receive_tests {
         let done11 = reassembler.process_packet(&f11[0]).unwrap().unwrap();
         need_idr |= order.receive(done11, now, |frame| {
             raw_q.push(DecoderInput {
+                recycle: None,
                 frame,
                 recovery_epoch: 0,
             })
@@ -1649,9 +1652,32 @@ mod receive_tests {
         assert!(order.expire(now + Duration::from_millis(17), wait, miss, false));
     }
     #[test]
+    fn compressed_buffers_return_on_decode_eviction_and_close() {
+        let q = RawFrameQueue::new(1);
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        let make = |key| DecoderInput {
+            frame: core_transport::ReassembledFrame {
+                is_keyframe: key,
+                data: vec![0; 100],
+                ..Default::default()
+            },
+            recovery_epoch: 0,
+            recycle: Some(tx.clone()),
+        };
+        q.push(make(true));
+        drop(q.pop_blocking());
+        q.push(make(true));
+        assert!(q.push(make(false)));
+        q.push(make(true));
+        q.close();
+        assert_eq!(rx.len(), 4);
+    }
+
+    #[test]
     fn raw_frame_queue_clears_broken_chain_before_idr() {
         let q = RawFrameQueue::new(2);
         let make = |fid: u32, keyframe: bool| DecoderInput {
+            recycle: None,
             frame: core_transport::ReassembledFrame {
                 session_id: 1,
                 frame_id: fid,

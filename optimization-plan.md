@@ -92,7 +92,9 @@
 
   Код · [supervisor.rs#12](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/supervisor.rs#L12) · [supervisor.rs#235](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/supervisor.rs#L235) · [sender.rs#359](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/core-transport/src/sender.rs#L359) · [app.rs#276](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/client-app/src/app.rs#L276) · [app.rs#1629](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/client-app/src/app.rs#L1629) · [session_runtime.rs#227](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/client-app/src/app/session_runtime.rs#L227)
 
-- [ ] **14 · Оптимизация · Возвращать буферы сжатых кадров после обработки**
+- [x] **14 · Оптимизация · Возвращать буферы сжатых кадров после обработки**
+
+  **Результат.** В `assembly_cost` после 10 прогревочных кадров чередуются 90 и 512 КиБ, два буфера остаются у потребителя. До изменений 9900 выделений, p95 965 мкс, дополнительный пик внутри сборки 798688 байт. С возвратом и пулом на 512 фрагментов получено 0 выделений, p95 205–336 мкс, дополнительный пик 0. Это не пик процесса. Пул данных и канал возврата ограничены суммарно 8 МиБ. Отдельный сплошной блок не вводился, выделения в этой серии уже устранены. Проверены возврат при вытеснении, чтении и закрытии и 6 стресс-тестов транспорта.
 
   **Измерено в изоляции.** У сборщика есть пул готовых кадров. Рабочий путь вызывает `process_packet` и передаёт владение в очередь. Возврата в `recycle_frame_buffer` в приложении нет. Стресс-тест повторного использования проверяет другой путь, через `process_packet_into`.
 

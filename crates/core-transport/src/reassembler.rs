@@ -65,13 +65,13 @@ impl FrameReassembler {
     pub const MAX_FRAME_ID_JUMP: u32 = 1024;
     /// Hard upper bound on a single UDP fragment payload to prevent jumbo-datagram memory amplification.
     pub const MAX_FRAGMENT_PAYLOAD_SIZE: usize = 2048;
-    const MAX_CHUNK_POOL_SIZE: usize = 256;
+    const MAX_CHUNK_POOL_SIZE: usize = 512;
     /// Верхний порог емкости чанка для возврата в пул (более крупные буферы освобождаются)
     const MAX_RECYCLED_CHUNK_CAPACITY: usize = Self::MAX_FRAGMENT_PAYLOAD_SIZE;
     const MAX_SLOT_VEC_POOL_SIZE: usize = 16;
     const MAX_RECYCLED_SLOT_CAPACITY: usize = core_protocol::MAX_PACKETS_PER_FRAME;
     const MAX_FRAME_DATA_POOL_SIZE: usize = 4;
-    const MAX_RECYCLED_FRAME_DATA_CAPACITY: usize = 4 * 1024 * 1024;
+    const MAX_RECYCLED_FRAME_DATA_CAPACITY: usize = 1024 * 1024;
 
     pub fn new(max_frame_age: Duration) -> Self {
         let max_pending_frames = 8; // Не более 8 неполных кадров одновременно

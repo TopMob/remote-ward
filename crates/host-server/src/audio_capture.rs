@@ -98,9 +98,112 @@ impl Drop for ComInitGuard {
     }
 }
 
-struct EventHandleGuard(HANDLE);
+pub struct EventHandleGuard(HANDLE);
+
+pub struct RenderStream {
+    pub client: IAudioClient,
+    event: Option<EventHandleGuard>,
+}
+
+impl RenderStream {
+    pub fn wait(&self) {
+        if let Some(event) = &self.event {
+            event.wait();
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub fn open<T>(
+        device: &windows::Win32::Media::Audio::IMMDevice,
+        duration: i64,
+        canonical: T,
+        parse: impl Fn(*const WAVEFORMATEX) -> windows::core::Result<T>,
+    ) -> windows::core::Result<(Self, T)> {
+        use windows::Win32::Media::Audio::{
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+        };
+        let pcm = WAVEFORMATEX {
+            wFormatTag: 1,
+            nChannels: 2,
+            nSamplesPerSec: TARGET_SAMPLE_RATE,
+            nAvgBytesPerSec: TARGET_SAMPLE_RATE * 4,
+            nBlockAlign: 4,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        // SAFETY: fresh client for each attempt, valid PCM or COM mix format, event outlives client.
+        unsafe {
+            for events in [true, false] {
+                let event = if events {
+                    let Some(ev) = EventHandleGuard::create_auto_reset() else {
+                        continue;
+                    };
+                    Some(ev)
+                } else {
+                    None
+                };
+                let flags = if events {
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                } else {
+                    0
+                };
+                for mix in [false, true] {
+                    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+                    let _guard;
+                    let (ptr, convert) = if mix {
+                        let ptr = client.GetMixFormat()?;
+                        _guard = CoTaskMemGuard(ptr.cast());
+                        (ptr as *const _, 0)
+                    } else {
+                        (
+                            &pcm as *const _,
+                            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                        )
+                    };
+                    if let Err(e) = client.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        flags | convert,
+                        duration,
+                        0,
+                        ptr,
+                        None,
+                    ) {
+                        if !events && mix {
+                            return Err(e);
+                        }
+                        continue;
+                    }
+                    if let Some(ev) = &event {
+                        if ev.attach(&client).is_err() {
+                            break;
+                        }
+                    }
+                    let fmt = if mix { parse(ptr)? } else { canonical };
+                    return Ok((Self { client, event }, fmt));
+                }
+            }
+        }
+        Err(windows::core::Error::from(
+            windows::Win32::Foundation::E_FAIL,
+        ))
+    }
+}
 
 impl EventHandleGuard {
+    pub fn wait(&self) {
+        // SAFETY: the guard owns this event for the entire wait.
+        unsafe {
+            let _ = WaitForSingleObject(self.0, 40);
+        }
+    }
+
+    fn attach(&self, client: &IAudioClient) -> windows::core::Result<()> {
+        // SAFETY: the client is initialized with EVENTCALLBACK and dropped before the guard.
+        unsafe { client.SetEventHandle(self.0) }
+    }
+
     fn create_auto_reset() -> Option<Self> {
         // Объявляем Win32 `CreateEventW` напрямую (в `windows` crate оно закрыто фичей `Win32_Security`
         // из-за типа `SECURITY_ATTRIBUTES`, хотя здесь передаётся `NULL`).
@@ -354,6 +457,7 @@ fn is_recoverable_wasapi_hresult(hr: HRESULT) -> bool {
 }
 
 enum SessionOutcome {
+    Paused,
     Stopped,
     Reinitialize { reason: String, had_audio: bool },
     Fatal(Box<dyn std::error::Error + Send + Sync>),
@@ -424,7 +528,22 @@ impl IMMNotificationClient_Impl for DeviceChanged_Impl {
         Ok(())
     }
 }
-struct Registration(IMMDeviceEnumerator, IMMNotificationClient);
+pub(crate) fn watch_output(
+    enumerator: &IMMDeviceEnumerator,
+) -> windows::core::Result<(Registration, Arc<AtomicBool>)> {
+    let changed = Arc::new(AtomicBool::new(false));
+    let sink: IMMNotificationClient = DeviceChanged {
+        source: CaptureSource::SystemLoopback,
+        changed: changed.clone(),
+    }
+    .into();
+    // SAFETY: registration owns both COM references and unregisters on drop.
+    unsafe {
+        enumerator.RegisterEndpointNotificationCallback(&sink)?;
+    }
+    Ok((Registration(enumerator.clone(), sink), changed))
+}
+pub(crate) struct Registration(IMMDeviceEnumerator, IMMNotificationClient);
 impl Drop for Registration {
     fn drop(&mut self) {
         unsafe {
@@ -464,8 +583,7 @@ impl WasapiAudioCapture {
 
     /// Запуск фонового потока захвата звука Windows с проверкой активности клиента.
     ///
-    /// Когда `is_active()` возвращает `false`, устаревшие WASAPI-пакеты сбрасываются через
-    /// `ReleaseBuffer` без декодирования/ресемплинга PCM.
+    /// Пока клиент неактивен, устройство остаётся закрытым.
     pub fn start_with_active_check<A, F>(
         is_active: A,
         callback: F,
@@ -535,6 +653,10 @@ impl WasapiAudioCapture {
         let mut backoff_ms = INITIAL_REINIT_BACKOFF_MS;
 
         while is_running.load(Ordering::Relaxed) {
+            if !is_active() {
+                std::thread::park_timeout(Duration::from_millis(80));
+                continue;
+            }
             let outcome = Self::capture_wasapi_session(
                 source,
                 is_running,
@@ -548,6 +670,7 @@ impl WasapiAudioCapture {
             ready.store(false, Ordering::Release);
             match outcome {
                 SessionOutcome::Stopped => break,
+                SessionOutcome::Paused => backoff_ms = INITIAL_REINIT_BACKOFF_MS,
                 SessionOutcome::Reinitialize { reason, had_audio } => {
                     if had_audio {
                         backoff_ms = INITIAL_REINIT_BACKOFF_MS;
@@ -771,6 +894,10 @@ impl WasapiAudioCapture {
             let ch_count = fmt.channels;
 
             while is_running.load(Ordering::Relaxed) {
+                if !is_active() {
+                    let _ = audio_client.Stop();
+                    return SessionOutcome::Paused;
+                }
                 if changed.load(Ordering::Acquire) {
                     let _ = audio_client.Stop();
                     return SessionOutcome::Reinitialize {
@@ -954,6 +1081,7 @@ impl Drop for WasapiAudioCapture {
     fn drop(&mut self) {
         self.is_running.store(false, Ordering::Relaxed);
         if let Some(handle) = self.thread_handle.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
     }

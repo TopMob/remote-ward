@@ -13,10 +13,8 @@ use parking_lot::Mutex;
 use windows::core::GUID;
 use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER};
 use windows::Win32::Media::Audio::{
-    eRender, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
-    WAVEFORMATEXTENSIBLE,
+    eConsole, eRender, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+    AUDCLNT_E_UNSUPPORTED_FORMAT, DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -141,6 +139,15 @@ fn read_device_friendly_name(device: &IMMDevice) -> Option<String> {
     }
 }
 
+fn device_id(device: &IMMDevice) -> Result<String, String> {
+    // SAFETY: GetId returns a COM-owned null-terminated string.
+    unsafe {
+        let raw = device.GetId().map_err(|e| e.to_string())?;
+        let _guard = CoTaskMemGuard(raw.as_ptr().cast());
+        raw.to_string().map_err(|e| e.to_string())
+    }
+}
+
 fn find_virtual_cable_render_device(
     enumerator: &IMMDeviceEnumerator,
 ) -> Result<(IMMDevice, String), String> {
@@ -153,7 +160,12 @@ fn find_virtual_cable_render_device(
             .GetCount()
             .map_err(|e| format!("IMMDeviceCollection::GetCount failed: {e}"))?;
 
-        let mut found_names = Vec::new();
+        let desktop = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .map_err(|e| e.to_string())?;
+        let output = device_id(&desktop)?;
+        let preferred = std::env::var("REMOTE_WARD_MIC_CABLE").ok();
+        let mut conflict = false;
         for idx in 0..count {
             let Ok(device) = collection.Item(idx) else {
                 continue;
@@ -161,13 +173,21 @@ fn find_virtual_cable_render_device(
             let Some(name) = read_device_friendly_name(&device) else {
                 continue;
             };
-            if is_virtual_cable_name(&name) {
+            if is_virtual_cable_name(&name)
+                && preferred
+                    .as_ref()
+                    .is_none_or(|value| name.eq_ignore_ascii_case(value))
+            {
+                if device_id(&device)? == output {
+                    conflict = true;
+                    continue;
+                }
                 return Ok((device, name));
             }
-            found_names.push(name);
         }
-
-        tracing::debug!("Активные аудиовыходы на хосте: {:?}", found_names);
+        if conflict {
+            return Err("Виртуальный кабель занят системным звуком. Выберите другой выход Windows на хосте.".into());
+        }
         Err(
             "На хосте не найден виртуальный аудиокабель (например, VB-Audio Virtual Cable: CABLE Input). \
              Установите его через scripts/setup_vbcable.ps1, чтобы микрофон клиента стал аудиовходом на ПК."
@@ -418,58 +438,18 @@ impl VirtualMicPlayer {
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                     .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
 
+            let (_registration, changed) =
+                crate::audio_capture::watch_output(&enumerator).map_err(|e| e.to_string())?;
             let (device, dev_name) = find_virtual_cable_render_device(&enumerator)?;
-            let audio_client: IAudioClient = device
-                .Activate(CLSCTX_ALL, None)
-                .map_err(|e| format!("Не удалось открыть '{dev_name}': {e}"))?;
-            let mix_ptr = audio_client
-                .GetMixFormat()
-                .map_err(|e| format!("GetMixFormat('{dev_name}'): {e}"))?;
-            let _mix_guard = CoTaskMemGuard(mix_ptr as *mut std::ffi::c_void);
-            let device_fmt =
-                parse_wave_format(mix_ptr).map_err(|e| format!("parse_wave_format: {e}"))?;
-
-            let canonical_wfx = WAVEFORMATEX {
-                wFormatTag: WAVE_FORMAT_PCM_TAG,
-                nChannels: CANONICAL_CHANNELS as u16,
-                nSamplesPerSec: CANONICAL_SAMPLE_RATE,
-                nAvgBytesPerSec: CANONICAL_SAMPLE_RATE * CANONICAL_BLOCK_ALIGN as u32,
-                nBlockAlign: CANONICAL_BLOCK_ALIGN as u16,
-                wBitsPerSample: 16,
-                cbSize: 0,
-            };
-
-            let buffer_duration = 250_000i64; // 25 мс
-            let mut active_fmt = AudioOutputFormat::CANONICAL;
-            let init_res = audio_client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                buffer_duration,
-                0,
-                &canonical_wfx,
-                None,
-            );
-            if let Err(e) = init_res {
-                tracing::debug!(
-                    "Initialize canonical для '{dev_name}' отклонён ({:?}), пробуем mix format",
-                    e
-                );
-                active_fmt = device_fmt;
-                audio_client
-                    .Initialize(
-                        AUDCLNT_SHAREMODE_SHARED,
-                        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                        buffer_duration,
-                        0,
-                        mix_ptr,
-                        None,
-                    )
-                    .map_err(|e2| format!("IAudioClient::Initialize('{dev_name}'): {e2}"))?;
-            }
-            drop(_mix_guard);
-
-            crate::audio::disable_session_ducking(&audio_client, "virtual-mic", false);
+            let (stream, active_fmt) = crate::audio_capture::RenderStream::open(
+                &device,
+                250_000,
+                AudioOutputFormat::CANONICAL,
+                |ptr| parse_wave_format(ptr),
+            )
+            .map_err(|e| e.to_string())?;
+            let audio_client = &stream.client;
+            crate::audio::disable_session_ducking(audio_client, "virtual-mic", false);
             let buffer_frames = audio_client
                 .GetBufferSize()
                 .map_err(|e| format!("GetBufferSize: {e}"))?;
@@ -489,6 +469,11 @@ impl VirtualMicPlayer {
             started(dev_name);
             let mut playback = crate::audio::Playback::default();
             while is_running.load(Ordering::Relaxed) {
+                stream.wait();
+                if changed.load(Ordering::Acquire) {
+                    let _ = audio_client.Stop();
+                    return Err("Изменился системный выход Windows".into());
+                }
                 let padding = audio_client
                     .GetCurrentPadding()
                     .map_err(|e| format!("GetCurrentPadding: {e}"))?;
@@ -518,7 +503,6 @@ impl VirtualMicPlayer {
                             .map_err(|e| format!("ReleaseBuffer: {e}"))?;
                     }
                 }
-                std::thread::sleep(Duration::from_millis(3));
             }
 
             let _ = audio_client.Stop();

@@ -321,6 +321,10 @@ pub enum ControlMessage {
         encode_us: u32,
         mic_ready: Option<bool>,
     },
+    HostAudioAck {
+        session_id: u64,
+        enabled: bool,
+    },
 }
 
 impl ControlMessage {
@@ -417,7 +421,8 @@ impl ControlMessage {
             Self::StreamProbe { session_id, .. }
             | Self::StreamReport { session_id, .. }
             | Self::MicStatusAck { session_id, .. } => Some(*session_id),
-            Self::SetHostAudioEnabled { session_id, .. } => Some(*session_id),
+            Self::HostAudioAck { session_id, .. }
+            | Self::SetHostAudioEnabled { session_id, .. } => Some(*session_id),
             Self::Clipboard { session_id, .. } | Self::SetLocalCursor { session_id, .. } => {
                 Some(*session_id)
             }

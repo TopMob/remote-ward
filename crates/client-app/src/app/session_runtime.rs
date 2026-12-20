@@ -553,6 +553,12 @@ pub(super) async fn spawn_streaming_pipeline(
     )));
     let privacy_display_ctrl = Arc::clone(&privacy_display_state);
     let microphone = Arc::new(parking_lot::Mutex::new(Microphone::default()));
+    let sound = Arc::new(crate::audio_player::Sound::default());
+    sound
+        .enabled
+        .store(profile.audio_enabled, Ordering::Release);
+    sound.volume.store(100, Ordering::Relaxed);
+    let sound_ctrl = sound.clone();
     let mic_ctrl = microphone.clone();
     let control_feedback = control_cmd_tx.clone();
     let mic_sender = Arc::new(parking_lot::Mutex::new(
@@ -700,7 +706,23 @@ pub(super) async fn spawn_streaming_pipeline(
                                 sample.capture_us = capture_us;
                                 sample.encode_us = encode_us;
                                 drop(sample);
-                                mic_ctrl.lock().host_ready = mic_ready.unwrap_or(false);
+                                let mut mic = mic_ctrl.lock();
+                                mic.host_ready = mic_ready.unwrap_or(false);
+                                if mic_ready.is_some()
+                                    && mic.capture.is_none()
+                                    && mic.pending.is_none()
+                                {
+                                    let _ = control_feedback.send(ControlMessage::SetMicEnabled {
+                                        session_id,
+                                        enabled: false,
+                                    });
+                                }
+                            }
+                            ControlMessage::HostAudioAck { enabled, .. } => {
+                                sound_ctrl.confirmed.store(
+                                    sound_ctrl.enabled.load(Ordering::Acquire) == enabled,
+                                    Ordering::Release,
+                                );
                             }
                             ControlMessage::MicStatusAck { enabled, error, .. } => {
                                 let mut mic = mic_ctrl.lock();
@@ -785,6 +807,9 @@ pub(super) async fn spawn_streaming_pipeline(
     let cancel_ping = Arc::clone(&cancel_notify);
     let ctrl_socket_ping = Arc::clone(&control_socket);
     let heartbeat_tx = Arc::clone(&heartbeat);
+    let mic_ping = microphone.clone();
+    let audio_ping = sound.clone();
+    let commands = control_cmd_tx.clone();
     tasks.push(tokio::spawn(async move {
         let mut ticks = tokio::time::interval(health::PING_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -797,6 +822,21 @@ pub(super) async fn spawn_streaming_pipeline(
                 break;
             }
             let (sequence, send_timestamp_us) = heartbeat_tx.lock().ping(Instant::now());
+            if !audio_ping.confirmed.load(Ordering::Acquire) || sequence % 20 == 0 {
+                let _ = commands.send(ControlMessage::SetHostAudioEnabled {
+                    session_id,
+                    enabled: audio_ping.enabled.load(Ordering::Acquire),
+                });
+            }
+            {
+                let mut mic = mic_ping.lock();
+                if let Some(enabled) = mic.retry(Instant::now()) {
+                    let _ = commands.send(ControlMessage::SetMicEnabled {
+                        session_id,
+                        enabled,
+                    });
+                }
+            }
             let ping = ControlMessage::Ping {
                 session_id,
                 sequence,
@@ -884,12 +924,8 @@ pub(super) async fn spawn_streaming_pipeline(
     let video_socket_task = Arc::clone(&video_socket);
     let control_cmd_tx_rx = control_cmd_tx.clone();
     let current_rtt_stats = Arc::clone(&current_rtt_us);
-    let audio_player = Arc::new(if profile.audio_enabled {
-        crate::audio_player::WasapiAudioPlayer::new().ok()
-    } else {
-        None
-    });
-    let audio_player_task = Arc::clone(&audio_player);
+    let audio_player_task = crate::audio_player::WasapiAudioPlayer::new(sound.clone()).ok();
+    let sound_rx = sound.clone();
     let recovery_epoch_rx = Arc::clone(&recovery_epoch);
 
     let raw_frame_queue_rx = raw_frame_queue.clone();
@@ -1038,8 +1074,15 @@ pub(super) async fn spawn_streaming_pipeline(
                             hdr.get_channel(),
                             Ok(core_protocol::ChannelId::AudioHostToClient)
                         ) {
-                            if let Some(ref player) = *audio_player_task {
+                            if !sound_rx.enabled.load(Ordering::Acquire) {
+                                audio_rx = Default::default();
+                                continue;
+                            }
+                            if let Some(ref player) = audio_player_task {
                                 audio_rx.receive(hdr, payload, |pcm| player.queue_pcm(pcm));
+                                sound_rx
+                                    .concealed
+                                    .store(audio_rx.concealed, Ordering::Relaxed);
                             }
                             continue;
                         }
@@ -1170,17 +1213,16 @@ pub(super) async fn spawn_streaming_pipeline(
         display_mode_1to1: (display.0, display.1, refresh_1to1),
         privacy_display_state,
         microphone,
+        sound,
         disconnect_reason,
     };
 
-    if !profile.audio_enabled {
-        let _ = session
-            .control_tx
-            .send(ControlMessage::SetHostAudioEnabled {
-                session_id,
-                enabled: false,
-            });
-    }
+    let _ = session
+        .control_tx
+        .send(ControlMessage::SetHostAudioEnabled {
+            session_id,
+            enabled: session.sound.enabled.load(Ordering::Acquire),
+        });
     if profile.mic_auto_enable {
         session.toggle_mic();
     }

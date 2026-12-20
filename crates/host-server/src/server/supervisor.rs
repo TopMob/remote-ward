@@ -1021,12 +1021,14 @@ async fn reset_video(video: &Arc<Mutex<Pipeline>>) {
 }
 
 pub(super) fn video_budget(state: &ServerState) -> u32 {
-    let streams = state.host_audio_enabled.load(Ordering::Relaxed) as u32
-        + state.virtual_mic.lock().is_some() as u32;
+    let audio = crate::audio::reserve_kbps(
+        state.host_audio_enabled.load(Ordering::Relaxed),
+        state.virtual_mic.lock().is_some(),
+    );
     state
         .target_bitrate_kbps
         .load(Ordering::Relaxed)
-        .saturating_sub(streams * crate::audio::WIRE_KBPS)
+        .saturating_sub(audio)
         .max(1)
 }
 

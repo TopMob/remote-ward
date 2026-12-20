@@ -5,10 +5,17 @@ use std::time::{Duration, Instant};
 
 const SAMPLES: usize = 480 * 2;
 const KBPS: u32 = 160;
+const MIC_KBPS: u32 = 64;
 const MAX_OPUS_PACKET_BYTES: usize = 1024;
 const MAX_PLC_FRAMES: u32 = 3;
 // Include IP/UDP, media header and space for authentication, at 100 packets/s.
 pub const WIRE_KBPS: u32 = KBPS + (48 + DatagramHeader::SIZE as u32 + 32) * 8 / 10 + 1;
+
+pub const MIC_WIRE_KBPS: u32 = WIRE_KBPS - KBPS + MIC_KBPS;
+
+pub fn reserve_kbps(sound: bool, microphone: bool) -> u32 {
+    sound as u32 * WIRE_KBPS + microphone as u32 * MIC_WIRE_KBPS
+}
 
 /// Отключает системное приглушение громкости (Windows Communications Ducking)
 /// для аудиосессии WASAPI и при желании логирует текущий уровень громкости/mute в микшере.
@@ -141,6 +148,10 @@ impl Playback {
         } else {
             0
         };
+        if step == rate && self.phase == 0 && fade == 0 {
+            self.samples.extend(q.drain(..count as usize * 4));
+            return count as u32;
+        }
         for n in 0..count {
             let i = (self.phase / rate) as usize;
             let f = (self.phase % rate) as i64;
@@ -169,6 +180,7 @@ pub struct AudioTx {
     seq: u32,
     pcm: Vec<i16>,
     last_us: u64,
+    mono: bool,
 }
 impl AudioTx {
     /// Discard pre-mute samples while preserving the session's packet sequence.
@@ -188,7 +200,9 @@ impl AudioTx {
         if sid == 0 {
             return;
         }
-        if sid != self.sid {
+        let mono = channel == ChannelId::AudioClientToHost;
+        if sid != self.sid || self.mono != mono {
+            self.mono = mono;
             self.restart();
             self.sid = sid;
         } else if ts.saturating_sub(self.last_us) > 50_000 {
@@ -197,13 +211,18 @@ impl AudioTx {
         }
         self.last_us = ts;
         if self.encoder.is_none() {
-            let result =
-                opus::Encoder::new(48000, opus::Channels::Stereo, opus::Application::LowDelay)
-                    .and_then(|mut e| {
-                        e.set_bitrate(opus::Bitrate::Bits(KBPS as i32 * 1000))?;
-                        e.set_vbr(true)?;
-                        Ok(e)
-                    });
+            let (channels, bitrate) = if mono {
+                (opus::Channels::Mono, MIC_KBPS)
+            } else {
+                (opus::Channels::Stereo, KBPS)
+            };
+            let result = opus::Encoder::new(48000, channels, opus::Application::LowDelay).and_then(
+                |mut e| {
+                    e.set_bitrate(opus::Bitrate::Bits(bitrate as i32 * 1000))?;
+                    e.set_vbr(true)?;
+                    Ok(e)
+                },
+            );
             match result {
                 Ok(e) => self.encoder = Some(e),
                 Err(e) => {
@@ -213,11 +232,14 @@ impl AudioTx {
             }
         }
         for pair in data.chunks_exact(4) {
-            self.pcm.extend([
-                i16::from_le_bytes([pair[0], pair[1]]),
-                i16::from_le_bytes([pair[2], pair[3]]),
-            ]);
-            if self.pcm.len() != SAMPLES {
+            let l = i16::from_le_bytes([pair[0], pair[1]]);
+            let r = i16::from_le_bytes([pair[2], pair[3]]);
+            if mono {
+                self.pcm.push(((l as i32 + r as i32) / 2) as i16);
+            } else {
+                self.pcm.extend([l, r]);
+            }
+            if self.pcm.len() != if mono { 480 } else { SAMPLES } {
                 continue;
             }
             let mut buf = [0; DatagramHeader::SIZE + MAX_OPUS_PACKET_BYTES];
@@ -242,6 +264,7 @@ pub struct AudioRx {
     decoder: Option<opus::Decoder>,
     sid: u64,
     last: Option<u32>,
+    pub concealed: u32,
 }
 impl AudioRx {
     pub fn receive(&mut self, hdr: &DatagramHeader, data: &[u8], mut play: impl FnMut(&[u8])) {
@@ -270,6 +293,7 @@ impl AudioRx {
                 if (1..=MAX_PLC_FRAMES).contains(&gap) {
                     for _ in 0..gap {
                         if matches!(decoder.decode(&[], &mut pcm, false), Ok(480)) {
+                            self.concealed = self.concealed.saturating_add(1);
                             play(bytemuck::cast_slice(&pcm));
                         }
                     }
@@ -305,6 +329,28 @@ mod tests {
             }
             assert_eq!(count, 2);
         }
+    }
+    #[test]
+    fn mic_is_mono_and_desktop_preserves_distinct_channels() {
+        for channel in [ChannelId::AudioHostToClient, ChannelId::AudioClientToHost] {
+            let mut tx = AudioTx::default();
+            let mut rx = AudioRx::default();
+            let mut decoded = Vec::new();
+            for frame in 0..10 {
+                let mut pcm = sine_pcm_10ms(frame * 480, 440., 12000.);
+                for pair in pcm.chunks_exact_mut(4) {
+                    pair[2..].fill(0);
+                }
+                tx.send(7, channel, frame as u64 * 10000, &pcm, |pkt| {
+                    let (h, data) = DatagramHeader::parse(pkt).unwrap();
+                    rx.receive(h, data, |out| decoded.extend_from_slice(out));
+                });
+            }
+            assert!(pcm_rms(&decoded) > 2500.);
+            let equal = decoded.chunks_exact(4).all(|p| p[..2] == p[2..]);
+            assert_eq!(equal, channel == ChannelId::AudioClientToHost);
+        }
+        assert_eq!(reserve_kbps(true, true), WIRE_KBPS + MIC_WIRE_KBPS);
     }
     #[test]
     fn startup_jitter_resampling_and_underrun() {

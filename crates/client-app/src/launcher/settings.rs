@@ -115,8 +115,7 @@ impl LauncherUI {
                     config.save();
                 }
                 ui.add_space(6.0);
-                let streams = profile.audio_enabled as u32 + profile.mic_auto_enable as u32;
-                let audio_kbps = streams * host_server::audio::WIRE_KBPS;
+                let audio_kbps = host_server::audio::reserve_kbps(profile.audio_enabled, profile.mic_auto_enable);
                 ui.label(theme::dim(format!("Резерв для аудио · {audio_kbps} кбит/с")));
             });
             if config.profile(&target) != &profile {

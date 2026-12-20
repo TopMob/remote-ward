@@ -326,6 +326,16 @@ impl Microphone {
         })
     }
 
+    fn retry(&mut self, now: Instant) -> Option<bool> {
+        let (desired, since) = self.pending?;
+        if now.duration_since(since) < Duration::from_secs(5) {
+            return Some(desired);
+        }
+        self.pending = None;
+        self.error = Some("Хост не подтвердил переключение микрофона".into());
+        Some(false)
+    }
+
     fn status(&self) -> MicState {
         if self.pending.is_some() {
             return MicState::Switching;
@@ -369,6 +379,7 @@ pub struct StreamingSession {
     pub display_mode_1to1: (u32, u32, u32),
     pub privacy_display_state: Arc<parking_lot::Mutex<(PrivacyDisplayState, Option<Instant>)>>,
     microphone: Arc<parking_lot::Mutex<Microphone>>,
+    sound: Arc<crate::audio_player::Sound>,
     pub disconnect_reason: Arc<parking_lot::Mutex<Option<String>>>,
 }
 
@@ -443,20 +454,7 @@ impl StreamingSession {
     }
 
     fn current_mic_state(&self) -> MicState {
-        let mut mic = self.microphone.lock();
-        if let Some((enable, since)) = mic.pending {
-            if since.elapsed() >= Duration::from_secs(5) {
-                mic.pending = None;
-                mic.error = Some("Хост не подтвердил переключение микрофона".into());
-                if enable {
-                    let _ = self.control_tx.send(ControlMessage::SetMicEnabled {
-                        session_id: self.session_id,
-                        enabled: false,
-                    });
-                }
-            }
-        }
-        mic.status()
+        self.microphone.lock().status()
     }
 
     fn toggle_mic(&self) {
@@ -1182,6 +1180,13 @@ mod tests {
     #[test]
     fn mic_rejects_late_duplicate_and_opposite_acknowledgements() {
         let mut mic = Microphone::default();
+        let now = Instant::now();
+        mic.pending = Some((true, now));
+        assert_eq!(mic.retry(now), Some(true));
+        assert_eq!(mic.retry(now + Duration::from_secs(5)), Some(false));
+        assert!(mic.pending.is_none());
+        assert!(!mic.accepts(true, false));
+        mic.error = None;
         assert!(!mic.accepts(true, false));
         mic.pending = Some((true, Instant::now()));
         assert!(mic.accepts(true, false));

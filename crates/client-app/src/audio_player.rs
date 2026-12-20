@@ -13,9 +13,8 @@ use std::time::{Duration, Instant};
 use windows::core::GUID;
 use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER};
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    eConsole, eRender, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+    AUDCLNT_E_UNSUPPORTED_FORMAT, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -283,8 +282,8 @@ fn write_pcm_frames(queue: &mut VecDeque<u8>, dst_bytes: &mut [u8], format: Audi
 }
 
 struct ActiveAudioEndpoint {
-    audio_client: IAudioClient,
     render_client: IAudioRenderClient,
+    stream: host_server::audio_capture::RenderStream,
     buffer_frame_count: u32,
     device_id: String,
     format: AudioOutputFormat,
@@ -299,82 +298,35 @@ unsafe fn init_endpoint(
     // SAFETY: id_pwstr выделен IMMDevice::GetId в куче COM и подлежит освобождению через CoTaskMemFree.
     CoTaskMemFree(Some(id_pwstr.as_ptr() as *const _));
 
-    let audio_client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-    let wfx = WAVEFORMATEX {
-        wFormatTag: WAVE_FORMAT_PCM_TAG,
-        nChannels: CANONICAL_CHANNELS as u16,
-        nSamplesPerSec: CANONICAL_SAMPLE_RATE,
-        nAvgBytesPerSec: CANONICAL_SAMPLE_RATE * CANONICAL_BLOCK_ALIGN as u32,
-        nBlockAlign: CANONICAL_BLOCK_ALIGN as u16,
-        wBitsPerSample: 16,
-        cbSize: 0,
-    };
-    let buffer_duration = 600_000i64; // 60 мс — вмещает адаптивный запас Playback (20..60 мс)
-    let autoconvert_flags =
-        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-
-    let init_res = audio_client.Initialize(
-        AUDCLNT_SHAREMODE_SHARED,
-        autoconvert_flags,
-        buffer_duration,
-        0,
-        &wfx,
-        None,
-    );
-
-    let mut format = AudioOutputFormat::CANONICAL;
-
-    if init_res.is_err() {
-        let mix_ptr = audio_client.GetMixFormat()?;
-        let parsed_format = parse_wave_format(mix_ptr);
-        let init_retry = if parsed_format.is_ok() {
-            audio_client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                0,
-                buffer_duration,
-                0,
-                mix_ptr,
-                None,
-            )
-        } else {
-            Ok(())
-        };
-        // SAFETY: Гарантированное освобождение буфера формата mix_ptr в куче COM даже при ошибке валидации/инициализации.
-        CoTaskMemFree(Some(mix_ptr as *const _ as *const _));
-        format = parsed_format?;
-        init_retry?;
-
-        if format.sample_rate != CANONICAL_SAMPLE_RATE {
-            tracing::warn!(
-                "[WASAPI] Fallback на системный MixFormat ({:?}, {} ch, {} Гц, align={}): частота отличается от 48 кГц",
-                format.sample_format,
-                format.channels,
-                format.sample_rate,
-                format.block_align
-            );
-        } else {
-            tracing::info!(
-                "[WASAPI] Fallback на системный MixFormat: {:?}, {} ch, {} Гц, align={}",
-                format.sample_format,
-                format.channels,
-                format.sample_rate,
-                format.block_align
-            );
-        }
-    }
-
-    host_server::audio::disable_session_ducking(&audio_client, "audio-player", true);
+    let (stream, format) = host_server::audio_capture::RenderStream::open(
+        &device,
+        600_000,
+        AudioOutputFormat::CANONICAL,
+        |ptr| parse_wave_format(ptr),
+    )?;
+    let audio_client = &stream.client;
+    host_server::audio::disable_session_ducking(audio_client, "audio-player", true);
     let buffer_frame_count = audio_client.GetBufferSize()?;
     let render_client: IAudioRenderClient = audio_client.GetService()?;
     audio_client.Start()?;
 
     Ok(ActiveAudioEndpoint {
-        audio_client,
+        stream,
         render_client,
         buffer_frame_count,
         device_id,
         format,
     })
+}
+
+#[derive(Default)]
+pub struct Sound {
+    pub enabled: AtomicBool,
+    pub confirmed: AtomicBool,
+    pub volume: std::sync::atomic::AtomicU32,
+    pub queue_ms: std::sync::atomic::AtomicU32,
+    pub concealed: std::sync::atomic::AtomicU32,
+    pub ready: AtomicBool,
 }
 
 pub struct WasapiAudioPlayer {
@@ -385,7 +337,7 @@ pub struct WasapiAudioPlayer {
 
 impl WasapiAudioPlayer {
     /// Инициализация и запуск фонового плеера WASAPI
-    pub fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    pub fn new(sound: Arc<Sound>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let is_running = Arc::new(AtomicBool::new(true));
         let is_running_clone = Arc::clone(&is_running);
         let audio_queue = Arc::new(Mutex::new(VecDeque::with_capacity(32768)));
@@ -399,7 +351,16 @@ impl WasapiAudioPlayer {
                 }
 
                 while is_running_clone.load(Ordering::Acquire) {
-                    if let Err(e) = Self::run_playback_loop(&is_running_clone, &audio_queue_clone) {
+                    if !sound.enabled.load(Ordering::Acquire) {
+                        std::thread::park_timeout(Duration::from_millis(50));
+                        continue;
+                    }
+                    let result =
+                        Self::run_playback_loop(&is_running_clone, &audio_queue_clone, &sound);
+                    sound.ready.store(false, Ordering::Release);
+                    sound.queue_ms.store(0, Ordering::Relaxed);
+                    audio_queue_clone.lock().clear();
+                    if let Err(e) = result {
                         tracing::warn!(%e,"Retrying WASAPI playback");
                         std::thread::sleep(Duration::from_millis(250));
                     }
@@ -429,6 +390,7 @@ impl WasapiAudioPlayer {
     fn run_playback_loop(
         is_running: &AtomicBool,
         audio_queue: &Mutex<VecDeque<u8>>,
+        sound: &Sound,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         unsafe {
             let enumerator: IMMDeviceEnumerator =
@@ -453,8 +415,9 @@ impl WasapiAudioPlayer {
 
             let mut last_check = Instant::now();
             let mut playback = host_server::audio::Playback::default();
-            while is_running.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(5));
+            sound.ready.store(true, Ordering::Release);
+            while is_running.load(Ordering::Relaxed) && sound.enabled.load(Ordering::Acquire) {
+                active.stream.wait();
 
                 // Проверяем смену стандартного аудиоустройства (например, подключили наушники) каждые 400 мс
                 let mut need_reinit = false;
@@ -478,17 +441,36 @@ impl WasapiAudioPlayer {
                 }
 
                 if !need_reinit {
-                    let pad_res = active.audio_client.GetCurrentPadding();
+                    let pad_res = active.stream.client.GetCurrentPadding();
                     match pad_res {
                         Ok(padding) => {
+                            let mut queue = audio_queue.lock();
+                            sound.queue_ms.store(
+                                (queue.len() / 192) as u32
+                                    + padding.saturating_mul(1000) / active.format.sample_rate,
+                                Ordering::Relaxed,
+                            );
                             let n = playback.render(
-                                &mut audio_queue.lock(),
+                                &mut queue,
                                 active.buffer_frame_count.saturating_sub(padding),
                                 padding,
                                 active.format.sample_rate,
                                 Instant::now(),
                             );
+                            drop(queue);
                             if n > 0 {
+                                let volume = sound.volume.load(Ordering::Relaxed).min(100) as i32;
+                                if volume != 100 {
+                                    for sample in
+                                        playback.samples.make_contiguous().chunks_exact_mut(2)
+                                    {
+                                        let value =
+                                            i16::from_le_bytes([sample[0], sample[1]]) as i32;
+                                        sample.copy_from_slice(
+                                            &((value * volume / 100) as i16).to_le_bytes(),
+                                        );
+                                    }
+                                }
                                 match active.render_client.GetBuffer(n) {
                                     Ok(ptr) if !ptr.is_null() => {
                                         let dst = std::slice::from_raw_parts_mut(
@@ -518,7 +500,7 @@ impl WasapiAudioPlayer {
                 }
 
                 if need_reinit {
-                    let _ = active.audio_client.Stop();
+                    let _ = active.stream.client.Stop();
                     if let Ok(new_ep) = init_endpoint(&enumerator) {
                         tracing::info!(
                             "[WASAPI] Звук успешно переключен на актуальное устройство: {}",
@@ -532,7 +514,7 @@ impl WasapiAudioPlayer {
                 }
             }
 
-            let _ = active.audio_client.Stop();
+            let _ = active.stream.client.Stop();
         }
 
         Ok(())
@@ -543,6 +525,7 @@ impl Drop for WasapiAudioPlayer {
     fn drop(&mut self) {
         self.is_running.store(false, Ordering::Relaxed);
         if let Some(handle) = self.thread_handle.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
     }

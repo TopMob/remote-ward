@@ -29,6 +29,9 @@ impl RemoteWardHost {
             let share = self.config.clipboard;
             let mut clip = None;
             let mut clip_sid = 0;
+            let mic_opening = Arc::new(AtomicU64::new(0));
+            let mut opening_sid = 0;
+            let mut generation = 0u64;
             const ABR_KEYFRAME_COOLDOWN: Duration = Duration::from_millis(500);
             let mut last_abr_keyframe = Instant::now() - ABR_KEYFRAME_COOLDOWN;
             let expected_token = self.config.auth_token;
@@ -555,76 +558,95 @@ impl RemoteWardHost {
                                     ControlMessage::SetHostAudioEnabled { enabled, .. }
                                         if is_authorized_session =>
                                     {
-                                        tracing::info!(
-                                            "Клиент установил отправку системного звука хоста: {}",
-                                            enabled
-                                        );
-                                        state.host_audio_enabled.store(enabled, Ordering::SeqCst);
+                                        {
+                                            let _guard = state.session_lifecycle_lock.lock();
+                                            if state.session_id.load(Ordering::Acquire)
+                                                != active_sid
+                                            {
+                                                continue;
+                                            }
+                                            state
+                                                .host_audio_enabled
+                                                .store(enabled, Ordering::Release);
+                                        }
+                                        let ack = ControlMessage::HostAudioAck {
+                                            session_id: active_sid,
+                                            enabled,
+                                        };
+                                        if let Ok(bytes) = ack.to_packet() {
+                                            let _ = socket.send_to(&bytes, src).await;
+                                        }
                                     }
 
                                     ControlMessage::SetMicEnabled { enabled, .. }
                                         if is_authorized_session =>
                                     {
-                                        let (ack_enabled, ack_err) = if enabled {
-                                            let already_active = state.virtual_mic.lock().is_some();
-                                            if already_active {
-                                                (true, None)
+                                        let start = {
+                                            let _guard = state.session_lifecycle_lock.lock();
+                                            if state.session_id.load(Ordering::Acquire)
+                                                != active_sid
+                                            {
+                                                continue;
+                                            }
+                                            if !enabled {
+                                                mic_opening.store(0, Ordering::Release);
+                                                state.virtual_mic.lock().take();
+                                                false
+                                            } else if state.virtual_mic.lock().is_some() {
+                                                false
                                             } else {
-                                                match tokio::task::spawn_blocking(
+                                                if opening_sid == active_sid
+                                                    && mic_opening.load(Ordering::Acquire) != 0
+                                                {
+                                                    continue;
+                                                }
+                                                opening_sid = active_sid;
+                                                generation = generation.wrapping_add(1).max(1);
+                                                mic_opening.store(generation, Ordering::Release);
+                                                true
+                                            }
+                                        };
+                                        let state = state.clone();
+                                        let socket = socket.clone();
+                                        let opening = mic_opening.clone();
+                                        tokio::spawn(async move {
+                                            let mut error = None;
+                                            if start {
+                                                let result = tokio::task::spawn_blocking(
                                                     crate::mic_output::VirtualMicPlayer::start,
                                                 )
-                                                .await
+                                                .await;
+                                                let _guard = state.session_lifecycle_lock.lock();
+                                                if state.session_id.load(Ordering::Acquire)
+                                                    != active_sid
+                                                    || opening
+                                                        .compare_exchange(
+                                                            generation,
+                                                            0,
+                                                            Ordering::AcqRel,
+                                                            Ordering::Acquire,
+                                                        )
+                                                        .is_err()
                                                 {
+                                                    return;
+                                                }
+                                                match result {
                                                     Ok(Ok(player)) => {
-                                                        tracing::info!(
-                                                            "Виртуальный микрофон хоста активирован ({})",
-                                                            player.device_name()
-                                                        );
-                                                        let _guard =
-                                                            state.session_lifecycle_lock.lock();
-                                                        if state.session_id.load(Ordering::Acquire)
-                                                            != active_sid
-                                                        {
-                                                            continue;
-                                                        }
-                                                        *state.virtual_mic.lock() = Some(player);
-                                                        (true, None)
+                                                        *state.virtual_mic.lock() = Some(player)
                                                     }
-                                                    Ok(Err(err)) => {
-                                                        tracing::warn!(
-                                                            "Не удалось включить виртуальный микрофон хоста: {}",
-                                                            err
-                                                        );
-                                                        (false, Some(err))
-                                                    }
-                                                    Err(e) => (
-                                                        false,
-                                                        Some(format!("spawn_blocking failed: {e}")),
-                                                    ),
+                                                    Ok(Err(err)) => error = Some(err),
+                                                    Err(e) => error = Some(e.to_string()),
                                                 }
                                             }
-                                        } else {
-                                            let prev = state.virtual_mic.lock().take();
-                                            if prev.is_some() {
-                                                let _ = tokio::task::spawn_blocking(move || {
-                                                    drop(prev);
-                                                })
-                                                .await;
-                                                tracing::info!(
-                                                    "Виртуальный микрофон хоста отключён"
-                                                );
+                                            let ack = ControlMessage::MicStatusAck {
+                                                session_id: active_sid,
+                                                enabled: enabled && error.is_none(),
+                                                error,
+                                            };
+                                            if let Ok(bytes) = ack.to_packet() {
+                                                let _ = socket.send_to(&bytes, src).await;
                                             }
-                                            (false, None)
-                                        };
-
-                                        let ack = ControlMessage::MicStatusAck {
-                                            session_id: active_sid,
-                                            enabled: ack_enabled,
-                                            error: ack_err,
-                                        };
-                                        if let Ok(pkt) = ack.to_packet() {
-                                            let _ = socket.send_to(&pkt, src).await;
-                                        }
+                                        });
                                     }
 
                                     ControlMessage::Disconnect { reason, .. }

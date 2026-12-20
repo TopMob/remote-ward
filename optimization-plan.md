@@ -159,7 +159,9 @@
 
   Код · [transfer.rs#4](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/clipboard/transfer.rs#L4) · [transfer.rs#45](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/clipboard/transfer.rs#L45) · [clipboard.rs#111](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/clipboard.rs#L111) · [clipboard.rs#234](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/clipboard.rs#L234) · [supervisor.rs#1023](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/supervisor.rs#L1023)
 
-- [ ] **10 · P2 · Восстанавливать захват WASAPI при отказе событийного режима**
+- [x] **10 · P2 · Восстанавливать захват WASAPI при отказе событийного режима**
+
+  **Результат.** Имитированы отдельные отказы Initialize и SetEventHandle. В обоих случаях повтор использует новый клиент без EVENTCALLBACK. Проверено, что флаг готовности для интерфейса устанавливается только после успешного Start. Реальные записи звука не выполнялись.
 
   **По коду и документации.** Если SetEventHandle не удался, переключается только локальный флаг. Поток остаётся инициализированным в событийном режиме. Метод [IAudioClient::Start](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-start) может вернуть AUDCLNT_E_EVENTHANDLE_NOT_SET. Этот код не входит в список временных ошибок. Ветка Fatal завершает поток захвата. Риск относится и к микрофону, и к системному звуку.
 

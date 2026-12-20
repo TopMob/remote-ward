@@ -456,6 +456,72 @@ fn is_recoverable_wasapi_hresult(hr: HRESULT) -> bool {
         || hr == HRESULT_ERROR_NOT_FOUND
 }
 
+fn start_capture_stream<E>(
+    ready: &AtomicBool,
+    start: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    ready.store(false, Ordering::Release);
+    start()?;
+    ready.store(true, Ordering::Release);
+    Ok(())
+}
+
+fn configure_capture<T, E>(
+    first: T,
+    events: bool,
+    reopen: impl FnOnce() -> Result<T, E>,
+    mut initialize: impl FnMut(&T, bool) -> Result<(), E>,
+    register: impl FnOnce(&T) -> Result<(), E>,
+) -> Result<(T, bool), E> {
+    if !events {
+        initialize(&first, false)?;
+        return Ok((first, false));
+    }
+    if initialize(&first, true)
+        .and_then(|_| register(&first))
+        .is_ok()
+    {
+        return Ok((first, true));
+    }
+    drop(first);
+    let next = reopen()?;
+    initialize(&next, false)?;
+    Ok((next, false))
+}
+
+#[test]
+fn fresh_polling_client_after_event_setup_failure() {
+    for fail_init in [true, false] {
+        let mut calls = Vec::new();
+        let (client, events) = configure_capture(
+            1,
+            true,
+            || Ok(2),
+            |client, events| {
+                calls.push((*client, events));
+                if fail_init && events {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {
+                assert!(!fail_init);
+                Err(())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, [(1, true), (2, false)]);
+        assert_eq!((client, events), (2, false));
+        let ready = AtomicBool::new(false);
+        assert!(start_capture_stream(&ready, || Err(())).is_err());
+        assert!(!ready.load(Ordering::Acquire));
+        start_capture_stream(&ready, || Ok::<_, ()>(())).unwrap();
+        assert!(ready.load(Ordering::Acquire));
+    }
+    assert!(configure_capture(1, true, || Err(()), |_, _| Ok(()), |_| Err(())).is_err());
+}
+
 enum SessionOutcome {
     Paused,
     Stopped,
@@ -850,69 +916,40 @@ impl WasapiAudioCapture {
                 CaptureSource::SystemLoopback => AUDCLNT_STREAMFLAGS_LOOPBACK,
                 CaptureSource::Microphone => 0,
             };
-            let mut event_enabled = event_guard.is_some();
-            let stream_flags = if event_enabled {
-                base_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-            } else {
-                base_flags
-            };
-
-            if let Err(e) = audio_client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                stream_flags,
-                buffer_duration,
-                0,
-                pwfx_ptr,
-                None,
-            ) {
-                if is_recoverable_wasapi_hresult(e.code()) {
-                    return SessionOutcome::Reinitialize {
-                        reason: format!("audio_client.Initialize: {:?}", e.code()),
-                        had_audio: false,
+            let (audio_client, event_enabled) = match configure_capture(
+                audio_client,
+                event_guard.is_some(),
+                || device.Activate(CLSCTX_ALL, None),
+                |client, events| {
+                    let flags = if events {
+                        base_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                    } else {
+                        base_flags
                     };
-                }
-                if event_enabled {
-                    tracing::debug!(
-                        "{} Initialize с AUDCLNT_STREAMFLAGS_EVENTCALLBACK отклонён ({:?}), откат на polling",
-                        source.label(),
-                        e.code()
-                    );
-                    event_enabled = false;
-                    if let Err(e2) = audio_client.Initialize(
+                    client.Initialize(
                         AUDCLNT_SHAREMODE_SHARED,
-                        base_flags,
+                        flags,
                         buffer_duration,
                         0,
                         pwfx_ptr,
                         None,
-                    ) {
-                        if is_recoverable_wasapi_hresult(e2.code()) {
-                            return SessionOutcome::Reinitialize {
-                                reason: format!("audio_client.Initialize: {:?}", e2.code()),
-                                had_audio: false,
-                            };
-                        }
-                        return SessionOutcome::Fatal(Box::new(e2));
+                    )
+                },
+                |client| match &event_guard {
+                    Some(ev) => client.SetEventHandle(ev.0),
+                    None => Ok(()),
+                },
+            ) {
+                Ok(pair) => pair,
+                Err(e) if is_recoverable_wasapi_hresult(e.code()) => {
+                    return SessionOutcome::Reinitialize {
+                        reason: format!("audio_client.Initialize: {:?}", e.code()),
+                        had_audio: false,
                     }
-                } else {
-                    return SessionOutcome::Fatal(Box::new(e));
                 }
-            }
+                Err(e) => return SessionOutcome::Fatal(Box::new(e)),
+            };
             drop(_wfx_guard);
-
-            if event_enabled {
-                if let Some(ref ev) = event_guard {
-                    if let Err(e) = audio_client.SetEventHandle(ev.0) {
-                        tracing::warn!(
-                            "WASAPI SetEventHandle не удался ({:?}), переходим на sleep polling",
-                            e
-                        );
-                        event_enabled = false;
-                    }
-                } else {
-                    event_enabled = false;
-                }
-            }
 
             let capture_client: IAudioCaptureClient = match audio_client.GetService() {
                 Ok(c) => c,
@@ -925,7 +962,7 @@ impl WasapiAudioCapture {
                 Err(e) => return SessionOutcome::Fatal(Box::new(e)),
             };
 
-            if let Err(e) = audio_client.Start() {
+            if let Err(e) = start_capture_stream(ready, || audio_client.Start()) {
                 if is_recoverable_wasapi_hresult(e.code()) {
                     return SessionOutcome::Reinitialize {
                         reason: format!("audio_client.Start: {:?}", e.code()),
@@ -940,7 +977,6 @@ impl WasapiAudioCapture {
                 event_enabled
             );
 
-            ready.store(true, Ordering::Release);
             let mut resampler = LinearStereoResampler::new(fmt.sample_rate);
             let mut had_audio = false;
             let ch_count = fmt.channels;

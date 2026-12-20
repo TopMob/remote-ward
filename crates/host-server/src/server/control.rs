@@ -144,6 +144,7 @@ impl RemoteWardHost {
                 let mut next_resize = Instant::now();
                 let mut setup = tokio::task::JoinSet::new();
                 let mut pending = None;
+                let mut report_after_setup = None;
                 let mut desired = None;
                 let revision = Arc::new(AtomicU64::new(0));
                 let mut next_hud = Instant::now();
@@ -170,6 +171,9 @@ impl RemoteWardHost {
                     let recv_res = tokio::select! {
                         result = setup.join_next(), if !setup.is_empty() => {
                             if let Some(Err(error)) = result {tracing::warn!(%error,"encoder setup failed");}
+                            if let Some((sid,sequence,src))=report_after_setup.take() {
+                                stream_report(&socket,&state,&mic_command,sid,sequence,src).await;
+                            }
                             continue;
                         }
                         res = socket.raw.recv_from(&mut buf) => res,
@@ -683,30 +687,21 @@ impl RemoteWardHost {
                                         if state.session_id.load(Ordering::Acquire) != active_sid {
                                             continue;
                                         }
-                                        let (width, height) = state.stream_size.read().fit((
-                                            state.display_width.load(Ordering::Relaxed),
-                                            state.display_height.load(Ordering::Relaxed),
-                                        ));
-                                        let report = ControlMessage::StreamReport {
-                                            mic_generation: if mic_command.session == active_sid {
-                                                mic_command.generation
-                                            } else {
-                                                0
-                                            },
-                                            session_id: active_sid,
-                                            sequence,
-                                            width,
-                                            height,
-                                            capture_us: state.capture_us.swap(0, Ordering::Relaxed),
-                                            encode_us: state.encode_us.swap(0, Ordering::Relaxed),
-                                            mic_ready: state
-                                                .virtual_mic
-                                                .lock()
-                                                .as_ref()
-                                                .map(|mic| mic.ready()),
-                                        };
-                                        if let Ok(bytes) = report.to_packet() {
-                                            let _ = socket.send_to(&bytes, src).await;
+                                        if pending.is_some()
+                                            && setup.is_empty()
+                                            && Instant::now() >= next_resize
+                                        {
+                                            report_after_setup = Some((active_sid, sequence, src));
+                                        } else {
+                                            stream_report(
+                                                &socket,
+                                                &state,
+                                                &mic_command,
+                                                active_sid,
+                                                sequence,
+                                                src,
+                                            )
+                                            .await;
                                         }
                                     }
                                     ControlMessage::ClientStats {
@@ -1102,4 +1097,38 @@ async fn delayed_probe_does_not_hold_session() {
     state.session_id.store(0, Ordering::Release);
     assert!(setup.try_join_next().is_none());
     setup.join_next().await.unwrap().unwrap();
+}
+
+async fn stream_report(
+    socket: &core_transport::secure::Control,
+    state: &ServerState,
+    mic_command: &MicCommand,
+    active_sid: u64,
+    sequence: u64,
+    src: SocketAddr,
+) {
+    if state.session_id.load(Ordering::Acquire) != active_sid {
+        return;
+    }
+    let (width, height) = state.stream_size.read().fit((
+        state.display_width.load(Ordering::Relaxed),
+        state.display_height.load(Ordering::Relaxed),
+    ));
+    let report = ControlMessage::StreamReport {
+        mic_generation: if mic_command.session == active_sid {
+            mic_command.generation
+        } else {
+            0
+        },
+        session_id: active_sid,
+        sequence,
+        width,
+        height,
+        capture_us: state.capture_us.swap(0, Ordering::Relaxed),
+        encode_us: state.encode_us.swap(0, Ordering::Relaxed),
+        mic_ready: state.virtual_mic.lock().as_ref().map(|mic| mic.ready()),
+    };
+    if let Ok(bytes) = report.to_packet() {
+        let _ = socket.send_session(active_sid, &bytes, src).await;
+    }
 }

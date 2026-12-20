@@ -133,6 +133,10 @@ async fn real_host_handshake_video_refresh_and_shutdown() {
             let mut r = FrameReassembler::new(Duration::from_millis(100));
             r.set_expected_session_id(Some(sid));
             let mut buf = [0; 2048];
+            let (len,_) = timeout(Duration::from_secs(4),ctrl.recv_from(&mut buf)).await.map_err(|_|"missing host audio acknowledgement")?.map_err(|e|e.to_string())?;
+            if !matches!(ControlMessage::from_packet(&buf[..len]), Ok(ControlMessage::HostAudioAck{session_id,enabled:false}) if session_id==sid) {
+                return Err("invalid host audio acknowledgement".into());
+            }
             let mut ids = Vec::new();
             let mut decoded = false;
             for _ in 0..2 {

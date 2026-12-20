@@ -443,6 +443,7 @@ impl RemoteWardHost {
             }
         };
         let mut retry = RestoreRetry::default();
+        let mut desktop = desktop::Desktop::default();
         let mut timer = None;
         loop {
             let should_stop = tokio::select! {
@@ -563,12 +564,33 @@ impl RemoteWardHost {
             }
 
             // 0. Приватный виртуальный дисплей: запрос от клиента или авто-восстановление при отключении/таймауте
-            let pending_privacy = supervisor_state.privacy_request.lock().take();
-            let need_auto_restore = retry.due(
-                Instant::now(),
-                active_sid_now,
-                virtual_display.lock().is_virtual_active(),
-            );
+            let (active_sid_now, lost, mut pending_privacy) = {
+                let _guard = supervisor_state.session_lifecycle_lock.lock();
+                let sid = supervisor_state.session_id.load(Ordering::Acquire);
+                let pending = supervisor_state
+                    .privacy_request
+                    .lock()
+                    .take()
+                    .filter(|req| req.session_id == sid);
+                (
+                    sid,
+                    supervisor_state.session_lost.load(Ordering::Acquire),
+                    pending,
+                )
+            };
+            let virtual_active = virtual_display.lock().is_virtual_active();
+            if pending_privacy.is_none() {
+                if let Some(req) = desktop.reconnect(active_sid_now) {
+                    if !virtual_active {
+                        pending_privacy = Some(req);
+                    } else if !supervisor_state.restore_failed.load(Ordering::Acquire) {
+                        desktop
+                            .restore(supervisor_state.clone(), active_sid_now)
+                            .await;
+                    }
+                }
+            }
+            let need_auto_restore = retry.due(Instant::now(), active_sid_now, virtual_active);
 
             if need_auto_restore {
                 tracing::info!(
@@ -579,6 +601,9 @@ impl RemoteWardHost {
                 stop_capture_blocking(capture_session.take()).await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
 
+                if lost && self.config.minimize_on_privacy_loss {
+                    desktop.hide(supervisor_state.clone()).await;
+                }
                 let vd_clone = Arc::clone(&virtual_display);
                 let peer = supervisor_state.clone();
                 let result = tokio::task::spawn_blocking(move || {
@@ -674,6 +699,12 @@ impl RemoteWardHost {
                     .unwrap_or_else(|e| Err(format!("spawn_blocking failed: {e}")));
 
                     if switch_res.is_ok() {
+                        desktop.switched(req);
+                        if req.enabled {
+                            desktop
+                                .restore(supervisor_state.clone(), req.session_id)
+                                .await;
+                        }
                         supervisor_state
                             .restore_failed
                             .store(false, Ordering::Release);

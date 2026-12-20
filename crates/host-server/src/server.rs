@@ -1,4 +1,5 @@
 mod control;
+mod desktop;
 mod discovery;
 mod session;
 pub(crate) mod supervisor;
@@ -35,6 +36,7 @@ pub struct HostConfig {
     pub bind_ip: std::net::IpAddr,
     pub stun: bool,
     pub lan_discovery: bool,
+    pub minimize_on_privacy_loss: bool,
     pub clipboard: bool,
     pub clipboard_files: bool,
     pub video_port: u16,
@@ -140,6 +142,9 @@ impl HostConfig {
         if let Some(lan) = fields.remove("lan_discovery") {
             self.lan_discovery = serde_json::from_value(lan)?;
         }
+        if let Some(value) = fields.remove("minimize_on_privacy_loss") {
+            self.minimize_on_privacy_loss = serde_json::from_value(value)?;
+        }
         Ok(())
     }
 }
@@ -150,6 +155,7 @@ impl Default for HostConfig {
             bind_ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
             stun: false,
             lan_discovery: true,
+            minimize_on_privacy_loss: false,
             video_port: core_protocol::default_video_port(),
             control_port: 48001,
             bitrate_kbps: 45_000, // 45 Мбит/с для кристальной четкости в динамике без "мыла"
@@ -199,6 +205,7 @@ pub struct ServerState {
     pub local_cursor_enabled: Arc<AtomicBool>,
     pub host_audio_enabled: Arc<AtomicBool>,
     pub restore_failed: AtomicBool,
+    session_lost: AtomicBool,
     pub privacy_display_enabled: Arc<AtomicBool>,
     pub privacy_request: Arc<Mutex<Option<PrivacyDisplayRequest>>>,
     pub privacy_notify: Arc<tokio::sync::Notify>,
@@ -256,6 +263,7 @@ impl RemoteWardHost {
             local_cursor_enabled: Arc::new(AtomicBool::new(false)),
             host_audio_enabled: Arc::new(AtomicBool::new(true)),
             restore_failed: AtomicBool::new(false),
+            session_lost: AtomicBool::new(false),
             privacy_display_enabled: Arc::new(AtomicBool::new(false)),
             privacy_request: Arc::new(Mutex::new(None)),
             privacy_notify: Arc::new(tokio::sync::Notify::new()),
@@ -768,9 +776,10 @@ mod tests {
         let mut config = HostConfig::default();
         config
             .read_network_settings(
-                r#"{"bind_address":"127.0.0.1","stun":true,"lan_discovery":false}"#,
+                r#"{"bind_address":"127.0.0.1","stun":true,"lan_discovery":false,"minimize_on_privacy_loss":true}"#,
             )
             .unwrap();
+        assert!(config.minimize_on_privacy_loss);
         assert!(config.bind_ip.is_loopback() && config.stun && !config.lan_discovery);
         assert!(config
             .read_network_settings(r#"{"bind_address":"invalid"}"#)
@@ -975,6 +984,7 @@ mod tests {
         assert_eq!(state.session_id.load(Ordering::SeqCst), 222);
 
         // А с актуальным снимком 222 и истекшей активностью сессия корректно завершается
+        assert!(!state.session_lost.load(Ordering::Acquire));
         let current_snapshot = state.session_id.load(Ordering::Acquire);
         assert!(retire_session(
             &state,
@@ -983,6 +993,7 @@ mod tests {
             || assert!(state.session_lifecycle_lock.try_lock().is_none()),
         ));
         assert_eq!(state.session_id.load(Ordering::SeqCst), 0);
+        assert!(state.session_lost.load(Ordering::Acquire));
         assert_eq!(*state.client_endpoint.read(), None);
         assert_eq!(*state.client_control_endpoint.read(), None);
     }

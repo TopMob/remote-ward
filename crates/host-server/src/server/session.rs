@@ -291,6 +291,9 @@ pub(super) fn retire_session(
 
     *state.client_endpoint.write() = None;
     *state.client_control_endpoint.write() = None;
+    if timeout.is_some() {
+        state.session_lost.store(true, Ordering::Release);
+    }
     *state.virtual_mic.lock() = None;
     reset_session_congestion(state);
     *state.last_held_input.lock() = None;

@@ -873,12 +873,16 @@ impl RemoteWardClientApp {
     }
 
     fn begin_auto_reconnect(&mut self, fallback_error: String) {
+        self.start_reconnect("client_auto_reconnect", fallback_error);
+    }
+
+    fn start_reconnect(&mut self, reason: &'static str, fallback_error: String) {
         let Some(target) = self.last_connection_target.clone() else {
             self.failed_session(fallback_error);
             return;
         };
         tracing::info!(%target, "starting bounded fullscreen auto-reconnect");
-        self.teardown_session_keep_fullscreen("client_auto_reconnect", true);
+        self.teardown_session_keep_fullscreen(reason, true);
         let now = Instant::now();
         if let Some((_, ar)) = &mut self.auto_reconnect {
             if !ar.on_failure(now, fallback_error.clone()) {
@@ -1005,6 +1009,7 @@ impl RemoteWardClientApp {
                 },
                 stun: self.app_config.stun,
                 lan_discovery: self.app_config.lan_discovery,
+                minimize_on_privacy_loss: self.app_config.minimize_on_privacy_loss,
                 ..Default::default()
             };
             let host = Arc::new(host_server::RemoteWardHost::new(host_cfg));
@@ -1097,7 +1102,10 @@ impl RemoteWardClientApp {
             return;
         }
         if self.session.is_some() {
-            self.begin_auto_reconnect("Не удалось переподключиться к хосту.".into());
+            self.start_reconnect(
+                "client_manual_reconnect",
+                "Не удалось переподключиться к хосту.".into(),
+            );
             return;
         }
         let target = self.last_connection_target.clone();

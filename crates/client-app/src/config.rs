@@ -162,6 +162,8 @@ pub struct AppConfig {
     pub stun: bool,
     #[serde(default = "default_true")]
     pub lan_discovery: bool,
+    #[serde(default)]
+    pub minimize_on_privacy_loss: bool,
 }
 
 impl Default for AppConfig {
@@ -188,6 +190,7 @@ impl Default for AppConfig {
             host_video_port: core_protocol::default_video_port(),
             stun: false,
             lan_discovery: true,
+            minimize_on_privacy_loss: false,
         }
     }
 }
@@ -478,8 +481,13 @@ mod tests {
     fn legacy_config_does_not_enable_host_autostart() {
         let mut saved = serde_json::to_value(AppConfig::default()).unwrap();
         saved.as_object_mut().unwrap().remove("autostart_host");
+        saved
+            .as_object_mut()
+            .unwrap()
+            .remove("minimize_on_privacy_loss");
         let loaded: AppConfig = serde_json::from_value(saved).unwrap();
         assert!(!loaded.autostart_host);
+        assert!(!loaded.minimize_on_privacy_loss);
     }
 
     #[test]

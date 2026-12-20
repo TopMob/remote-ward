@@ -947,6 +947,13 @@ impl RemoteWardHost {
                                     {
                                         tracing::info!("Клиент отключился: {}", reason);
                                         if retire_session(&state, active_sid, None, || {
+                                            state.session_lost.store(
+                                                matches!(
+                                                    reason.as_str(),
+                                                    "client_auto_reconnect" | "client_session_lost"
+                                                ),
+                                                Ordering::Release,
+                                            );
                                             injector.release_all()
                                         }) {
                                             state.privacy_notify.notify_one();

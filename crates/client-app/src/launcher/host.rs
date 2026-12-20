@@ -177,6 +177,12 @@ impl LauncherUI {
                                 config.save();
                             }
                         });
+                        if ui.checkbox(&mut config.minimize_on_privacy_loss,
+                            "Сворачивать окна при обрыве связи с погашенными мониторами")
+                            .on_hover_text("При переподключении хост снова погасит мониторы и вернёт окна. При обычном отключении окна останутся открытыми.")
+                            .changed() {
+                            config.save();
+                        }
                     });
                     let active_token = self
                         .host_server_info

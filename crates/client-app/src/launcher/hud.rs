@@ -423,13 +423,7 @@ impl Hud {
                 sound.refreshing.store(false, Release);
             }
         }
-        let narrow = ui.available_width() < 360.;
-        let flow = if narrow {
-            egui::Layout::top_down(egui::Align::Min)
-        } else {
-            egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true)
-        };
-        ui.with_layout(flow, |ui| {
+        audio_row(ui, |ui| {
             if ui
                 .button(if enabled {
                     "Выключить звук"
@@ -458,7 +452,7 @@ impl Hud {
         device_menu(ui, "Выход", &devices.outputs, &sound.output);
         ui.separator();
         let on = matches!(mic, MicState::On | MicState::Waiting(_));
-        ui.with_layout(flow, |ui| {
+        audio_row(ui, |ui| {
             ui.label("Микрофон · моно · 48 кГц");
             ui.add(
                 egui::ProgressBar::new(if on { self.level.sqrt() } else { 0. })
@@ -580,6 +574,14 @@ impl Hud {
     }
 }
 
+fn audio_row(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    if ui.available_width() < 360. {
+        ui.vertical(contents);
+    } else {
+        ui.horizontal_wrapped(contents);
+    }
+}
+
 fn device_menu(
     ui: &mut Ui,
     label: &str,
@@ -594,17 +596,19 @@ fn device_menu(
             .find(|(key, _)| key == id)
             .map_or("Не подключено", |(_, s)| s.as_str())
     });
-    ui.label(theme::dim(label));
-    egui::ComboBox::from_id_salt(label)
-        .width(ui.available_width())
-        .truncate()
-        .selected_text(name)
-        .show_ui(ui, |ui| {
-            ui.selectable_value(&mut choice, None, default);
-            for (id, name) in devices {
-                ui.selectable_value(&mut choice, Some(id.clone()), name);
-            }
-        });
+    audio_row(ui, |ui| {
+        ui.add_sized([48., 32.], egui::Label::new(theme::dim(label)));
+        egui::ComboBox::from_id_salt(label)
+            .width(ui.available_size_before_wrap().x)
+            .truncate()
+            .selected_text(name)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut choice, None, default);
+                for (id, name) in devices {
+                    ui.selectable_value(&mut choice, Some(id.clone()), name);
+                }
+            });
+    });
     *state.lock() = choice;
 }
 
@@ -713,6 +717,49 @@ mod tests {
                     assert!(rect.height() > 275., "{rect:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn sound_panel_height_tracks_controls_on_tall_displays() {
+        for (width, height, dpi) in [
+            (1920., 1080., 1.),
+            (2560., 1440., 1.),
+            (1280., 720., 1.5),
+            (960., 540., 2.),
+        ] {
+            let ctx = Context::default();
+            LauncherUI::setup_theme(&ctx);
+            let mut hud = Hud {
+                panel: Some(Panel::Sound),
+                last_devices: Some(Instant::now()),
+                ..Default::default()
+            };
+            hud.sound.confirmed.store(true, Release);
+            hud.sound.ready.store(true, Release);
+            hud.sound.enabled.store(true, Release);
+            hud.details.cable = Some("CABLE Input (VB-Audio Virtual Cable)".into());
+            for _ in 0..4 {
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(dpi);
+                let _ = ctx.run(input, |ctx| {
+                    hud.draw(ctx, &PrivacyDisplayState::Off, &MicState::On, &mut false);
+                });
+            }
+            let rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new("in_stream_hud")))
+                .unwrap();
+            assert!(
+                rect.width() <= 679. && (240.0..=355.0).contains(&rect.height()),
+                "{width} {height} {dpi} {rect:?}"
+            );
         }
     }
 

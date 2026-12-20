@@ -49,6 +49,7 @@ pub(super) fn prepare_session(
     if expected_token == 0 || !constant_time_eq_u64(expected_token, hello.client_token) {
         return Err("invalid token");
     }
+    let slot = video.lock();
     let _guard = state.session_lifecycle_lock.lock();
     if !state.is_running.load(Ordering::Acquire) {
         return Err("host stopping");
@@ -56,7 +57,6 @@ pub(super) fn prepare_session(
     let endpoint = *state.client_control_endpoint.read();
     let elapsed = state.last_client_activity.lock().elapsed();
     should_accept_client_hello(expected_token, hello.client_token, endpoint, src, elapsed)?;
-    let mut slot = video.lock();
     let (w, h) = slot.dimensions().ok_or("waiting for capture device")?;
     if !core_protocol::valid_stream_size(w, h) {
         return Err("invalid capture dimensions");
@@ -88,10 +88,12 @@ pub(super) fn prepare_session(
         return Ok((active, slot.codec().ok_or("no common encoder")?, w, h));
     }
     let sid = generate_nonzero_random_u64().map_err(|_| "session ID unavailable")?;
-    let previous = slot.limit();
-    slot.set_limit(size);
+    let mut candidate = slot.candidate(size);
+    drop(slot);
+    drop(_guard);
+    let started = Instant::now();
     let codec = select_codec(hello, |codec| {
-        match slot.prepare(Settings {
+        match candidate.prepare(Settings {
             codec,
             fps,
             bitrate_kbps,
@@ -104,10 +106,16 @@ pub(super) fn prepare_session(
             }
         }
     })
-    .ok_or_else(|| {
-        slot.set_limit(previous);
-        "no common encoder"
-    })?;
+    .ok_or("no common encoder")?;
+    let mut slot = video.lock();
+    let _guard = state.session_lifecycle_lock.lock();
+    if state.session_id.load(Ordering::Acquire) != active
+        || !state.is_running.load(Ordering::Acquire)
+        || started.elapsed() > Duration::from_secs(5)
+        || !slot.install(&mut candidate)
+    {
+        return Err("expired encoder probe");
+    }
     tracing::info!(
         stage = "encoder_prepare",
         ?codec,

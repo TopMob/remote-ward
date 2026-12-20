@@ -68,6 +68,11 @@ impl<T: Send + 'static> Worker<T> {
         })
     }
 
+    pub fn retire(&self) {
+        self.generation.retire();
+        self.live.store(false, Ordering::Release);
+    }
+
     pub fn submit(
         &mut self,
         mut info: FrameInfo,

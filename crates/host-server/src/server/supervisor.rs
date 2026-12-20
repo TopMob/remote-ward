@@ -263,9 +263,7 @@ impl RemoteWardHost {
         let on_frame: FrameCallback =
             Arc::new(move |texture, device, width, height, backend, frame_time| {
                 let timestamp_us = stream_start_instant.elapsed().as_micros() as u64;
-                let Some(mut slot) = encoder_clone.try_lock() else {
-                    return Ok(());
-                };
+                let mut slot = encoder_clone.lock();
                 if capture_paused_clone.load(Ordering::Acquire) {
                     return Ok(());
                 }

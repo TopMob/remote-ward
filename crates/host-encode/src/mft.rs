@@ -28,6 +28,23 @@ struct Request {
     settings: Settings,
     refresh: bool,
 }
+struct WorkerPermit;
+static WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+impl WorkerPermit {
+    fn acquire() -> Result<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if WORKERS.fetch_add(1, Relaxed) >= 4 {
+            WORKERS.fetch_sub(1, Relaxed);
+            return Err(EncodeError::Busy);
+        }
+        Ok(Self)
+    }
+}
+impl Drop for WorkerPermit {
+    fn drop(&mut self) {
+        WORKERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 struct Handle {
     tx: Option<mpsc::SyncSender<Request>>,
     rx: mpsc::Receiver<Answer>,
@@ -37,7 +54,7 @@ struct Handle {
 impl Drop for Handle {
     fn drop(&mut self) {
         self.tx.take();
-        if let Some(t) = self.worker.take() {
+        if let Some(t) = self.worker.take().filter(|t| t.is_finished()) {
             let _ = t.join();
         }
     }
@@ -57,9 +74,11 @@ impl EncoderFactory for Factory {
         let (answers, rx) = mpsc::channel();
         let device = device.clone();
         let hardware = self.hardware;
+        let permit = WorkerPermit::acquire()?;
         let worker = thread::Builder::new()
             .name("mft-h264".into())
             .spawn(move || {
+                let _permit = permit;
                 let run = || -> Result<()> {
                     let _mf = Runtime::new()?;
                     let mut codec = Transform::open(hardware, size, settings)?;
@@ -161,13 +180,20 @@ impl Encoder<ID3D11Texture2D> for Handle {
         bytes: &mut Vec<u8>,
     ) -> Result<(bool, u64)> {
         let now = Instant::now();
-        let _ = self.tx.as_ref().unwrap().send(Request {
-            scratch: std::mem::take(bytes),
-            input: input.clone(),
-            settings: self.settings,
-            refresh,
-        });
-        let (mut output, key) = self.rx.recv().map_err(|_| EncodeError::WorkerStopped)??;
+        self.tx
+            .as_ref()
+            .ok_or(EncodeError::WorkerStopped)?
+            .try_send(Request {
+                scratch: std::mem::take(bytes),
+                input: input.clone(),
+                settings: self.settings,
+                refresh,
+            })
+            .map_err(|_| EncodeError::WorkerStopped)?;
+        let (mut output, key) = self
+            .rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| EncodeError::WorkerStopped)??;
         std::mem::swap(bytes, &mut output);
         Ok((key, now.elapsed().as_micros() as u64))
     }

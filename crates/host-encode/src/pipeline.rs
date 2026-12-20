@@ -3,6 +3,7 @@ use crate::{
     session::Session, worker::Worker, EncodeError, EncoderFactory, FrameInfo, Output, Settings,
 };
 use core_protocol::{StreamSize, VideoCodec};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Graphics::{
@@ -84,7 +85,8 @@ impl Cadence {
 pub struct Pipeline {
     cadence: Cadence,
     limit: StreamSize,
-    factories: Vec<Box<dyn EncoderFactory>>,
+    source_epoch: u64,
+    factories: Vec<Arc<dyn EncoderFactory>>,
     // Field drop order is significant: `active` drops first so NVENC unregisters
     // all cached surfaces while `last_frame` and `source` (device) remain live.
     active: Option<(VideoCodec, Execution)>,
@@ -104,8 +106,8 @@ impl Default for Pipeline {
         let hardware = crate::mft::Factory { hardware: true };
         let software = crate::mft::Factory { hardware: false };
         match std::env::var("REMOTE_WARD_ENCODER").as_deref() {
-            Ok("software") => pipeline.factories = vec![Box::new(software)],
-            Ok("mft") => pipeline.factories = vec![Box::new(hardware), Box::new(software)],
+            Ok("software") => pipeline.factories = vec![Arc::new(software)],
+            Ok("mft") => pipeline.factories = vec![Arc::new(hardware), Arc::new(software)],
             Ok("nvenc") => {}
             _ => {
                 pipeline.add_fallback(Box::new(hardware));
@@ -122,7 +124,8 @@ impl Pipeline {
         Self {
             cadence: Cadence::default(),
             limit: StreamSize::Native,
-            factories: vec![factory],
+            source_epoch: 0,
+            factories: vec![factory.into()],
             active: None,
             last_frame: None,
             source: None,
@@ -132,7 +135,7 @@ impl Pipeline {
         }
     }
     pub fn add_fallback(&mut self, factory: Box<dyn EncoderFactory>) {
-        self.factories.push(factory);
+        self.factories.push(factory.into());
     }
     pub fn is_threaded(&self) -> bool {
         self.threaded
@@ -158,9 +161,44 @@ impl Pipeline {
     }
     pub fn reset(&mut self) {
         self.idle();
+        self.source_epoch = self.source_epoch.wrapping_add(1);
         self.last_frame = None;
         self.source = None;
     }
+    pub fn candidate(&self, limit: StreamSize) -> Self {
+        Self {
+            cadence: Cadence::default(),
+            source_epoch: self.source_epoch,
+            factories: self.factories.clone(),
+            source: self.source.clone(),
+            limit,
+            active: None,
+            last_frame: None,
+            retry: None,
+            threaded: self.threaded,
+            native_nv12: self.native_nv12,
+        }
+    }
+
+    pub fn install(&mut self, candidate: &mut Self) -> bool {
+        if self.source_epoch != candidate.source_epoch
+            || self.source != candidate.source
+            || candidate.active.is_none()
+        {
+            return false;
+        }
+        if let Some((_, Execution::Worker(worker, _) | Execution::ScaledWorker(worker, _))) =
+            &self.active
+        {
+            worker.retire();
+        }
+        std::mem::swap(&mut self.active, &mut candidate.active);
+        self.limit = candidate.limit;
+        self.retry = None;
+        self.cadence = Cadence::default();
+        true
+    }
+
     pub fn limit(&self) -> StreamSize {
         self.limit
     }
@@ -530,7 +568,7 @@ mod cadence_tests {
         use crate::{
             EncodeError, Encoder, EncoderFactory, FrameInfo, InputFormat, Output, Settings,
         };
-        use core_protocol::VideoCodec;
+        use core_protocol::{StreamSize, VideoCodec};
         use std::sync::{mpsc, Arc};
         use std::time::Duration;
         use windows::core::Interface;
@@ -684,11 +722,18 @@ mod cadence_tests {
         assert!(pipeline.admit(7, 15, 0));
         assert!(!pipeline.admit(7, 15, 16_666));
         let ctx = ctx.unwrap();
+        let mut failed = pipeline.candidate(StreamSize::Native);
+        failed.factories.clear();
+        let probe = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(failed.prepare(info.settings).is_err());
+        });
         let change = vec![0x3Cu8; pixels.len()];
         unsafe {
             ctx.UpdateSubresource(&tex, 0, None, change.as_ptr().cast(), w * 4, 0);
         }
         pipeline.retain(&frame);
+        probe.join().unwrap();
         unsafe {
             ctx.UpdateSubresource(&tex, 0, None, pixels.as_ptr().cast(), w * 4, 0);
         }
@@ -705,5 +750,10 @@ mod cadence_tests {
         let (keyframe, bytes) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(!keyframe);
         assert_eq!(bytes, vec![0x3C; 4]);
+        let mut stale = pipeline.candidate(StreamSize::Native);
+        stale.prepare(info.settings).unwrap();
+        pipeline.reset();
+        pipeline.bind(&frame).unwrap();
+        assert!(!pipeline.install(&mut stale));
     }
 }

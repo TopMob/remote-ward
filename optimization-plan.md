@@ -28,7 +28,9 @@
 
   Код · [session_runtime.rs#965](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/client-app/src/app/session_runtime.rs#L965) · [input.rs#52](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/core-protocol/src/input.rs#L52) · [control.rs#112](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/control.rs#L112) · [control.rs#157](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/control.rs#L157) · [control.rs#791](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/control.rs#L791) · [lib.rs#19](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/core-protocol/src/lib.rs#L19)
 
-- [ ] **2 · P1 · Сохранить отзывчивость управления и последний кадр при смене разрешения**
+- [x] **2 · P1 · Сохранить отзывчивость управления и последний кадр при смене разрешения**
+
+  **Результат.** До правки блокировалось чтение команд на всю пробу. Проверены отложенная на 500 мс ошибка и сохранение B на D3D11 WARP, отдельно Ping, отпускание и отмена по сеансу и поколению. Проба вне блокировок, результат старше 5 с отклоняется. Ожидание MFT ограничено 2 с. Зависший нативный вызов принудительно не прерывается. Сквозная проверка между ПК не проводилась.
 
   **По коду.** Обработчик StreamProbe ждёт завершения `spawn_blocking(resize)` внутри единственного цикла чтения управляющего сокета. В это время новые команды, отпускания, Ping и Disconnect остаются в сокете. При смене лимита кодировщик открывается и кодирует пробный кадр под блокировками сеанса и видео. При неудаче возможна ещё одна проба для отката. На пути MFT есть ожидание ответа без собственного срока. Похожая блокировка видео есть при первом согласовании.
 

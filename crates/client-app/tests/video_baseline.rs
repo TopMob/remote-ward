@@ -294,3 +294,152 @@ fn profile_mft_surfaces() {
         }
     }
 }
+
+#[test]
+#[ignore = "uses D3D11 and a hidden local swap chain"]
+fn idle_to_first_present() {
+    use windows::{
+        core::{w, Interface},
+        Win32::{
+            Graphics::{
+                Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0},
+                Direct3D11::*,
+                Dxgi::Common::*,
+            },
+            UI::WindowsAndMessaging::*,
+        },
+    };
+    let (w, h) = (1920u32, 1080u32);
+    let mut device = None;
+    let mut texture = None;
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        ArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        ..Default::default()
+    };
+    let pixels = vec![200u8; (w * h * 4) as usize];
+    let init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: pixels.as_ptr().cast(),
+        SysMemPitch: w * 4,
+        ..Default::default()
+    };
+    // SAFETY: This test creates its own hidden window and fully initialized BGRA surface.
+    let (hwnd, device) = unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            None,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+        .unwrap();
+        let device = device.unwrap();
+        let _ = device
+            .GetImmediateContext()
+            .unwrap()
+            .cast::<ID3D11Multithread>()
+            .unwrap()
+            .SetMultithreadProtected(true);
+        device
+            .CreateTexture2D(&desc, Some(&init), Some(&mut texture))
+            .unwrap();
+        let hwnd = CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        (hwnd, device)
+    };
+    let texture = texture.unwrap();
+    let frame = CaptureFrame {
+        texture: &texture,
+        device: &device,
+        size: (w, h),
+        reusable: false,
+    };
+    let mut renderer = client_app::D3D11Renderer::new(hwnd, w, h).unwrap();
+    let mut timings = [Vec::new(), Vec::new()];
+    let mut cpu = [0u64; 2];
+    let (tx, rx) = mpsc::sync_channel(1);
+    let output: Output = Arc::new(move |u| tx.try_send(u.bytes.to_vec()).is_ok());
+    let info = FrameInfo {
+        session_id: 1,
+        refresh: true,
+        timestamp_us: 0,
+        settings: Settings {
+            fps: 60,
+            codec: VideoCodec::H264,
+            bitrate_kbps: 8000,
+        },
+    };
+    for run in 0..8 {
+        for idx in [run % 2, 1 - run % 2] {
+            let fps = [60, 15][idx];
+            let mut pipe = Pipeline::default();
+            let start = Instant::now();
+            let before = process_cpu_us();
+            for n in 0..fps {
+                if idx == 0 {
+                    pipe.bind(&frame).unwrap();
+                } else {
+                    pipe.ensure_source(&frame).unwrap();
+                }
+                pipe.retain(&frame);
+                std::thread::sleep(
+                    (Duration::from_secs(1) * (n + 1) / fps).saturating_sub(start.elapsed()),
+                );
+            }
+            cpu[idx] += process_cpu_us() - before;
+            let start = Instant::now();
+            let mut decoder = MftVideoDecoder::new(w, h, VideoCodec::H264).unwrap();
+            let image = (0..4)
+                .find_map(|_| {
+                    pipe.resubmit_last(info, &output).unwrap();
+                    decoder
+                        .decode(&rx.recv_timeout(Duration::from_secs(2)).unwrap())
+                        .unwrap()
+                })
+                .unwrap();
+            assert!(image.data[0] > 150);
+            assert!(renderer
+                .draw_nv12(&image.data, image.width, image.height)
+                .unwrap());
+            assert!(renderer.present().unwrap());
+            timings[idx].push(start.elapsed().as_micros() as u64);
+        }
+    }
+    drop(renderer);
+    // SAFETY: The creating thread owns this HWND and has released the swap chain.
+    unsafe {
+        DestroyWindow(hwnd).unwrap();
+    }
+    for (idx, rate) in [60, 15].into_iter().enumerate() {
+        println!(
+            "idle_fps={rate} idle_cpu_us={} first_present_us={:?}",
+            cpu[idx],
+            percentiles(&mut timings[idx])
+        );
+    }
+}

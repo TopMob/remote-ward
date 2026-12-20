@@ -565,7 +565,9 @@ fn idle_snapshot_profile() {
     }
 }
 
-fn read_query<T: Default>(ctx: &ID3D11DeviceContext, query: &ID3D11Query) -> T {
+/// # Safety
+/// T must be the exact payload type of the completed D3D11 query.
+unsafe fn read_query<T: Default>(ctx: &ID3D11DeviceContext, query: &ID3D11Query) -> T {
     let mut value = T::default();
     assert_eq!(
         unsafe { query.GetDataSize() } as usize,

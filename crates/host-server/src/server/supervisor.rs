@@ -37,6 +37,22 @@ pub(super) struct Runtime {
     pub tasks: [tokio::task::JoinHandle<()>; 4],
     pub threads: [std::thread::JoinHandle<()>; 2],
 }
+fn dxgi_retry_deadline(started: Instant, now: Instant) -> Option<Instant> {
+    let deadline = started + Duration::from_secs(1);
+    (now < deadline).then_some(deadline)
+}
+
+#[test]
+fn rapid_dxgi_closures_cannot_spin_after_successful_open() {
+    let start = Instant::now();
+    let mut at = start;
+    for _ in 0..10 {
+        at = dxgi_retry_deadline(at, at + Duration::from_millis(50)).unwrap();
+    }
+    assert_eq!(at - start, Duration::from_secs(10));
+    assert_eq!(dxgi_retry_deadline(start, at), None);
+}
+
 fn take_snapshot_request(keyframe: &AtomicBool, deferred: &AtomicBool) -> Option<bool> {
     let refresh = keyframe.swap(false, Ordering::AcqRel);
     let pending = deferred.swap(false, Ordering::AcqRel);
@@ -304,6 +320,10 @@ impl RemoteWardHost {
                         width,
                         height,
                     );
+                    let _guard = state_capture.session_lifecycle_lock.lock();
+                    if capture_paused_clone.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
                     state_capture.capture_primed.store(true, Ordering::Release);
                 }
                 let session_id = state_capture.session_id.load(Ordering::Acquire);
@@ -412,6 +432,16 @@ impl RemoteWardHost {
         let control_socket_ack = Arc::clone(&control_socket);
         let virtual_display = Arc::new(parking_lot::Mutex::new(VirtualDisplayManager::default()));
 
+        let pause_capture = || {
+            let _guard = supervisor_state.session_lifecycle_lock.lock();
+            capture_paused.store(true, Ordering::Release);
+            if supervisor_state
+                .capture_primed
+                .swap(false, Ordering::AcqRel)
+            {
+                supervisor_injector.release_all();
+            }
+        };
         let mut retry = RestoreRetry::default();
         let mut timer = None;
         loop {
@@ -441,11 +471,7 @@ impl RemoteWardHost {
                 .as_ref()
                 .is_some_and(ScreenCaptureSession::is_closed);
             if closed {
-                let _guard = supervisor_state.session_lifecycle_lock.lock();
-                supervisor_state
-                    .capture_primed
-                    .store(false, Ordering::Release);
-                supervisor_injector.release_all();
+                pause_capture();
             }
             if active_sid_now != 0
                 && !closed
@@ -548,7 +574,7 @@ impl RemoteWardHost {
                 tracing::info!(
                     "Сессия клиента завершена при активном виртуальном дисплее — восстанавливаем физические мониторы..."
                 );
-                capture_paused.store(true, Ordering::SeqCst);
+                pause_capture();
                 reset_video(&video).await;
                 stop_capture_blocking(capture_session.take()).await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -629,7 +655,7 @@ impl RemoteWardHost {
                         saved_physical_monitor = current_monitor;
                     }
 
-                    capture_paused.store(true, Ordering::SeqCst);
+                    pause_capture();
                     reset_video(&video).await;
                     stop_capture_blocking(capture_session.take()).await;
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -773,12 +799,21 @@ impl RemoteWardHost {
                     force_dxgi
                 );
 
-                capture_paused.store(true, Ordering::SeqCst);
+                pause_capture();
                 reset_video(&video).await;
                 stop_capture_blocking(capture_session.take()).await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 capture_paused.store(false, Ordering::SeqCst);
 
+                if !was_wgc {
+                    if let Some(deadline) =
+                        dxgi_retry_deadline(last_capture_started_at, Instant::now())
+                    {
+                        capture_dead = true;
+                        next_capture_retry = deadline;
+                        continue;
+                    }
+                }
                 current_monitor = resolve_physical_monitor_index(current_monitor).await;
                 supervisor_state
                     .target_monitor_index
@@ -846,7 +881,7 @@ impl RemoteWardHost {
                 );
                 // Сначала приостанавливаем обработку кадров и сбрасываем кодировщик, пока D3D11 устройство и
                 // текстуры активной сессии захвата ещё живы (иначе nvEncUnregisterResource попадёт на освобождённые ресурсы)
-                capture_paused.store(true, Ordering::SeqCst);
+                pause_capture();
                 reset_video(&video).await;
                 stop_capture_blocking(capture_session.take()).await;
 

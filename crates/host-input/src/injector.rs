@@ -150,11 +150,31 @@ impl WindowsInputInjector {
         self.inject_with_sender(event, |inputs| self.send(inputs))
     }
 
-    fn inject_with_sender<F>(&self, event: &InputEvent, send_fn: F) -> Result<(), InputError>
+    fn inject_with_sender<F>(&self, event: &InputEvent, mut send_fn: F) -> Result<(), InputError>
     where
-        F: FnOnce(&[INPUT]) -> Result<(), InputError>,
+        F: FnMut(&[INPUT]) -> Result<(), InputError>,
     {
         match event {
+            InputEvent::Snapshot(desired) => {
+                let mut held = core_protocol::HeldInput::default();
+                for &(scan, ext) in self.pressed_keys.lock().iter() {
+                    held.apply(&InputEvent::keyboard(scan, true, ext));
+                }
+                for &button in self.pressed_mouse_buttons.lock().iter() {
+                    held.apply(&InputEvent::MouseButton {
+                        button,
+                        state: ButtonState::Pressed,
+                    });
+                }
+                let sender: &mut dyn FnMut(&[INPUT]) -> Result<(), InputError> = &mut send_fn;
+                let mut result = Ok(());
+                held.changes(desired, |event| {
+                    if let Err(error) = self.inject_with_sender(&event, &mut *sender) {
+                        result = Err(error);
+                    }
+                });
+                result
+            }
             InputEvent::MouseMoveRelative { dx, dy } => {
                 let input = INPUT {
                     r#type: INPUT_MOUSE,
@@ -486,6 +506,28 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn snapshot_only_sends_differences() {
+        let injector = WindowsInputInjector::with_dimensions(1920, 1080);
+        let mut held = core_protocol::HeldInput::default();
+        held.apply(&InputEvent::keyboard(29, true, true));
+        held.apply(&InputEvent::MouseButton {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+        });
+        let mut sent = 0;
+        for state in [held.clone(), held, Default::default()] {
+            injector
+                .inject_with_sender(&InputEvent::Snapshot(state), |_| {
+                    sent += 1;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(sent, 4);
+        assert!(injector.pressed_keys().is_empty() && injector.pressed_mouse_buttons().is_empty());
     }
 
     #[test]

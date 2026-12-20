@@ -5,7 +5,7 @@ use thiserror::Error;
 pub const PROTOCOL_MAGIC: u16 = 0x5257;
 
 /// Текущая версия бинарного протокола Remote-Ward
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 
 /// MTU-1280 safe default video payload size (leaves room for IPv4/IPv6 + UDP + DatagramHeader + AEAD overhead)
 pub const DEFAULT_MAX_PAYLOAD_SIZE: usize = 1160;
@@ -68,7 +68,7 @@ pub mod flags {
 pub struct DatagramHeader {
     /// Сигнатура PROTOCOL_MAGIC (в Big-Endian: 0x5257)
     pub magic: [u8; 2],
-    /// Версия протокола (PROTOCOL_VERSION = 1)
+    /// Версия протокола (PROTOCOL_VERSION)
     pub version: u8,
     /// Канал данных (ChannelId)
     pub channel: u8,

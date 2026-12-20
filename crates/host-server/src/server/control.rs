@@ -5,6 +5,66 @@ pub(super) struct NackRequest {
     pub(super) missing_indices: Vec<u16>,
     pub(super) target_addr: SocketAddr,
 }
+fn accept_input(last: &mut Option<(u64, u32)>, session: u64, packet: &InputPacket) -> bool {
+    if session == 0
+        || packet.session_id != session
+        || last.is_some_and(|(sid, seq)| {
+            sid == session && !core_transport::is_newer_frame(packet.sequence, seq)
+        })
+    {
+        return false;
+    }
+    *last = Some((session, packet.sequence));
+    true
+}
+
+#[test]
+fn input_snapshots_survive_loss_reordering_and_pings() {
+    use core_protocol::{ButtonState, HeldInput, InputEvent as Event, MouseButton};
+    let mut last = None;
+    let mut held = HeldInput::default();
+    let mut pressed = HeldInput::default();
+    let key = Event::keyboard(29, true, false);
+    let button = Event::MouseButton {
+        button: MouseButton::Left,
+        state: ButtonState::Pressed,
+    };
+    pressed.apply(&key);
+    pressed.apply(&button);
+    let mut receive = |sid, seq, event, expected: &HeldInput| {
+        let pkt = InputPacket::new(sid, seq, event);
+        let mut buf = [0; 96];
+        let n = pkt.write_to_slice(&mut buf).unwrap();
+        let pkt = InputPacket::from_packet(&buf[..n]).unwrap();
+        if accept_input(&mut last, sid, &pkt) {
+            if let Event::Snapshot(desired) = &pkt.event {
+                held.clone().changes(desired, |event| held.apply(&event));
+            } else {
+                held.apply(&pkt.event);
+            }
+        }
+        assert_eq!(&held, expected);
+    };
+    receive(1, 9, key, &{
+        let mut h = HeldInput::default();
+        h.apply(&Event::keyboard(29, true, false));
+        h
+    });
+    receive(1, 10, button, &pressed);
+    receive(1, 12, Event::MouseMoveRelative { dx: 1, dy: 2 }, &pressed);
+    receive(1, 11, Event::keyboard(29, false, false), &pressed);
+    let empty = HeldInput::default();
+    receive(1, 14, Event::Snapshot(empty.clone()), &empty);
+    receive(1, 16, Event::Snapshot(pressed.clone()), &pressed);
+    receive(1, 15, Event::Snapshot(empty.clone()), &pressed);
+    let state = RemoteWardHost::new(HostConfig::default()).state();
+    for seq in 17..47 {
+        *state.last_client_activity.lock() = Instant::now();
+        receive(1, seq, Event::Snapshot(pressed.clone()), &pressed);
+    }
+    receive(2, 1, Event::Snapshot(empty.clone()), &empty);
+}
+
 impl RemoteWardHost {
     pub(super) fn start_control(
         &self,
@@ -109,17 +169,13 @@ impl RemoteWardHost {
                                     if active_sid != 0 {
                                         if let Ok(mut input_pkt) = InputPacket::from_packet(data) {
                                             if input_pkt.session_id == active_sid {
-                                                if input_sequence.is_some_and(|(sid, seq)| {
-                                                    sid == active_sid
-                                                        && !core_transport::is_newer_frame(
-                                                            input_pkt.sequence,
-                                                            seq,
-                                                        )
-                                                }) {
+                                                if !accept_input(
+                                                    &mut input_sequence,
+                                                    active_sid,
+                                                    &input_pkt,
+                                                ) {
                                                     continue;
                                                 }
-                                                input_sequence =
-                                                    Some((active_sid, input_pkt.sequence));
                                                 *state.last_client_activity.lock() = Instant::now();
                                                 if let core_protocol::InputEvent::MouseMoveAbsolute { x, y } = &mut input_pkt.event {
                                                     let size = *state.stream_size.read();
@@ -129,6 +185,14 @@ impl RemoteWardHost {
                                                         *x = source_pixel(*x,cw,w);
                                                         *y = source_pixel(*y,ch,h);
                                                     }
+                                                }
+                                                if matches!(
+                                                    input_pkt.event,
+                                                    core_protocol::InputEvent::Snapshot(_)
+                                                        | core_protocol::InputEvent::Keyboard { .. }
+                                                        | core_protocol::InputEvent::MouseButton { .. }
+                                                ) {
+                                                    *state.last_held_input.lock() = Instant::now();
                                                 }
                                                 if let Err(e) = injector.inject(&input_pkt.event) {
                                                     tracing::trace!(
@@ -249,6 +313,10 @@ impl RemoteWardHost {
                                             new_sid
                                         );
 
+                                        if new_sid != active_sid {
+                                            injector.release_all();
+                                            input_sequence = None;
+                                        }
                                         // Синхронизируем инжектор ввода с координатами и разрешением активного монитора хоста
                                         if real_w > 0 && real_h > 0 {
                                             let mon_idx =
@@ -800,7 +868,7 @@ impl RemoteWardHost {
                         ctrl_addr.is_some() || state_wd.client_endpoint.read().is_some();
                     if has_client {
                         let idle = state_wd.last_client_activity.lock().elapsed();
-                        if idle > STUCK_KEYS_TIMEOUT {
+                        if state_wd.last_held_input.lock().elapsed() > STUCK_KEYS_TIMEOUT {
                             if !keys_released_for_idle {
                                 injector_wd.release_all();
                                 keys_released_for_idle = true;

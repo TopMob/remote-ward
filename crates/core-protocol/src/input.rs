@@ -24,10 +24,16 @@ pub enum ButtonState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum InputEvent {
     /// Относительное движение мыши (для игр с захватом курсора)
-    MouseMoveRelative { dx: i32, dy: i32 },
+    MouseMoveRelative {
+        dx: i32,
+        dy: i32,
+    },
 
     /// Абсолютное движение мыши (для обычного рабочего стола, координаты в пикселях целевого дисплея)
-    MouseMoveAbsolute { x: u32, y: u32 },
+    MouseMoveAbsolute {
+        x: u32,
+        y: u32,
+    },
 
     /// Нажатие/отпускание кнопки мыши
     MouseButton {
@@ -36,7 +42,10 @@ pub enum InputEvent {
     },
 
     /// Прокрутка колеса мыши (вертикальная и горизонтальная)
-    MouseWheel { delta_y: i16, delta_x: i16 },
+    MouseWheel {
+        delta_y: i16,
+        delta_x: i16,
+    },
 
     /// Клавиатурное событие с физическим Windows Scan Code
     Keyboard {
@@ -45,6 +54,78 @@ pub enum InputEvent {
         #[serde(with = "key_state")]
         is_down: bool,
     },
+    Snapshot(HeldInput),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HeldInput {
+    keys: [u64; 8],
+    buttons: u8,
+}
+
+impl HeldInput {
+    pub fn apply(&mut self, event: &InputEvent) {
+        match *event {
+            InputEvent::Keyboard {
+                scan_code,
+                is_down,
+                is_extended,
+            } if scan_code <= 255 => {
+                let index = scan_code as usize + 256 * is_extended as usize;
+                let word = &mut self.keys[index / 64];
+                let bit = 1 << (index % 64);
+                if is_down {
+                    *word |= bit;
+                } else {
+                    *word &= !bit;
+                }
+            }
+            InputEvent::MouseButton { button, state } => {
+                let bit = 1 << button as u8;
+                if state == ButtonState::Pressed {
+                    self.buttons |= bit;
+                } else {
+                    self.buttons &= !bit;
+                }
+            }
+            InputEvent::Snapshot(ref state) => self.clone_from(state),
+            _ => {}
+        }
+    }
+
+    pub fn changes(&self, desired: &Self, mut emit: impl FnMut(InputEvent)) {
+        for down in [false, true] {
+            for (i, (&have, &want)) in self.keys.iter().zip(&desired.keys).enumerate() {
+                let mut changed = if down { want & !have } else { have & !want };
+                while changed != 0 {
+                    let key = i * 64 + changed.trailing_zeros() as usize;
+                    emit(InputEvent::keyboard((key % 256) as u16, down, key >= 256));
+                    changed &= changed - 1;
+                }
+            }
+            for button in [
+                MouseButton::Left,
+                MouseButton::Right,
+                MouseButton::Middle,
+                MouseButton::X1,
+                MouseButton::X2,
+            ] {
+                let bit = 1 << button as u8;
+                if (self.buttons ^ desired.buttons) & bit != 0
+                    && (desired.buttons & bit != 0) == down
+                {
+                    emit(InputEvent::MouseButton {
+                        button,
+                        state: if down {
+                            ButtonState::Pressed
+                        } else {
+                            ButtonState::Released
+                        },
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// Сетевой пакет ввода, привязанный к сессии и защищенный от спуфинга

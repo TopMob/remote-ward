@@ -1416,7 +1416,7 @@ mod receive_tests {
                 ..reply.clone()
             },
             core_protocol::ServerHello {
-                protocol_version: 2,
+                protocol_version: 1,
                 ..reply.clone()
             },
             core_protocol::ServerHello {

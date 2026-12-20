@@ -112,6 +112,9 @@ impl RemoteWardClientApp {
         self.set_mouse_capture(false);
         if let Some(ref session) = self.session {
             self.held_mouse.release(&session.input_tx);
+            let _ = session
+                .input_tx
+                .send(InputEvent::Snapshot(Default::default()));
         }
     }
 }

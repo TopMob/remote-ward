@@ -901,6 +901,9 @@ pub(super) async fn spawn_streaming_pipeline(
     tasks.push(tokio::spawn(async move {
         let mut input_buf = [0u8; 96];
         let mut input_seq = 0u32;
+        let mut held = core_protocol::HeldInput::default();
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut controls = [false; 2];
         let mut skip_paste = false;
         loop {
@@ -908,6 +911,7 @@ pub(super) async fn spawn_streaming_pipeline(
                 // Releases were queued before cancellation. Drain them without
                 // replaying pending key presses after the session ends.
                 match input_rx.try_recv() {
+                    Ok(ev @ InputEvent::Snapshot(_)) => ev,
                     Ok(ev @ InputEvent::Keyboard { is_down: false, .. }) => ev,
                     Ok(
                         ev @ InputEvent::MouseButton {
@@ -921,6 +925,7 @@ pub(super) async fn spawn_streaming_pipeline(
             } else {
                 tokio::select! {
                     _ = cancel_input.notified() => continue,
+                    _ = tick.tick() => InputEvent::Snapshot(if input_suspended_task.load(Ordering::Acquire) { Default::default() } else { held.clone() }),
                     opt = input_rx.recv() => match opt {
                         Some(ev) => ev,
                         None => break,
@@ -931,7 +936,7 @@ pub(super) async fn spawn_streaming_pipeline(
                 || !is_running_input.load(Ordering::Acquire))
                 && !matches!(
                     &event,
-                    InputEvent::Keyboard { is_down: false, .. }
+                    InputEvent::Snapshot(_) | InputEvent::Keyboard { is_down: false, .. }
                         | InputEvent::MouseButton {
                             state: ButtonState::Released,
                             ..
@@ -962,6 +967,11 @@ pub(super) async fn spawn_streaming_pipeline(
                     }
                 }
             }
+            if matches!(&event, InputEvent::Snapshot(state) if *state == Default::default()) {
+                controls = [false; 2];
+                skip_paste = false;
+            }
+            held.apply(&event);
             input_seq = input_seq.wrapping_add(1);
             let pkt = InputPacket::new(session_id, input_seq, event);
             if let Ok(len) = pkt.write_to_slice(&mut input_buf) {

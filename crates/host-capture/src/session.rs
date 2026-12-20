@@ -314,8 +314,18 @@ impl ScreenCaptureSession {
                         if stop_clone.load(Ordering::Relaxed) {
                             return;
                         }
+                        let wait = deadline.saturating_duration_since(Instant::now());
+                        if let Some(rate) = &fps {
+                            let latest =
+                                Duration::from_secs(1) / rate.load(Ordering::Acquire).max(1);
+                            if wait > latest {
+                                deadline = Instant::now() + latest;
+                            }
+                        }
                         std::thread::park_timeout(
-                            deadline.saturating_duration_since(Instant::now()),
+                            deadline
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(16)),
                         );
                     }
                     match capturer.acquire_frame(100) {

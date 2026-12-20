@@ -485,3 +485,109 @@ fn native_preflight_rejects_empty_or_non_refresh_output_before_fallback() {
         )
         .unwrap();
 }
+
+#[test]
+#[ignore = "requires D3D11 timestamp queries"]
+fn idle_snapshot_profile() {
+    use std::time::Instant;
+    let (device, texture) = sized_source(120, 1920, 1080);
+    let frame = CaptureFrame {
+        device: &device,
+        texture: &texture,
+        size: (1920, 1080),
+        reusable: false,
+    };
+    let mut pipe = Pipeline::new(Box::new(ReadbackFactory(Arc::default())), false);
+    let info = FrameInfo {
+        session_id: 1,
+        refresh: true,
+        timestamp_us: 0,
+        settings: Settings {
+            fps: 60,
+            codec: VideoCodec::H264,
+            bitrate_kbps: 8000,
+        },
+    };
+    let output: Output = Arc::new(|unit| {
+        assert_eq!(unit.bytes[0], 120);
+        true
+    });
+    // SAFETY: Queries are issued and read on the same single-threaded immediate context.
+    unsafe {
+        let ctx = device.GetImmediateContext().unwrap();
+        let query = |kind| {
+            let mut query = None;
+            device
+                .CreateQuery(
+                    &D3D11_QUERY_DESC {
+                        Query: kind,
+                        MiscFlags: 0,
+                    },
+                    Some(&mut query),
+                )
+                .unwrap();
+            query.unwrap()
+        };
+        let disjoint = query(D3D11_QUERY_TIMESTAMP_DISJOINT);
+        let begin = query(D3D11_QUERY_TIMESTAMP);
+        let end = query(D3D11_QUERY_TIMESTAMP);
+        for fps in [60, 15] {
+            let mut times = vec![];
+            let mut gpu = vec![];
+            for _ in 0..24 {
+                pipe.reset();
+                ctx.Begin(&disjoint);
+                ctx.End(&begin);
+                for _ in 0..fps {
+                    pipe.ensure_source(&frame).unwrap();
+                    pipe.retain(&frame);
+                }
+                ctx.End(&end);
+                ctx.End(&disjoint);
+                let start = Instant::now();
+                pipe.resubmit_last(info, &output).unwrap();
+                times.push(start.elapsed().as_micros());
+                let freq: D3D11_QUERY_DATA_TIMESTAMP_DISJOINT = read_query(&ctx, &disjoint);
+                if !freq.Disjoint.as_bool() {
+                    let a: u64 = read_query(&ctx, &begin);
+                    let b: u64 = read_query(&ctx, &end);
+                    gpu.push((b - a) * 1_000_000 / freq.Frequency);
+                }
+            }
+            gpu.sort();
+            times.sort();
+            println!(
+                "idle_fps={fps} gpu_batch_median_us={} first_readback_p50_p95_p99_us={:?}",
+                gpu[gpu.len() / 2],
+                [times[11], times[22], times[23]]
+            );
+        }
+    }
+}
+
+fn read_query<T: Default>(ctx: &ID3D11DeviceContext, query: &ID3D11Query) -> T {
+    let mut value = T::default();
+    assert_eq!(
+        unsafe { query.GetDataSize() } as usize,
+        std::mem::size_of::<T>()
+    );
+    let limit = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        // SAFETY: T matches the query payload. The raw HRESULT distinguishes S_FALSE from completion.
+        let hr = unsafe {
+            (ctx.vtable().GetData)(
+                ctx.as_raw(),
+                query.as_raw(),
+                std::ptr::addr_of_mut!(value).cast(),
+                std::mem::size_of::<T>() as u32,
+                0,
+            )
+        };
+        hr.ok().unwrap();
+        if hr.0 == 0 {
+            return value;
+        }
+        assert!(std::time::Instant::now() < limit);
+        std::thread::yield_now();
+    }
+}

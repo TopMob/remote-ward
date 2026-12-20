@@ -293,7 +293,7 @@ impl RemoteWardHost {
                         backend == CaptureBackend::Wgc,
                     )?
                 };
-                if slot.bind(&frame)? {
+                if slot.ensure_source(&frame)? {
                     state_capture.display_width.store(width, Ordering::Relaxed);
                     state_capture
                         .display_height
@@ -354,11 +354,12 @@ impl RemoteWardHost {
         let initial_monitor = self.state.target_monitor_index.load(Ordering::Relaxed);
         let initial_cursor = self.state.local_cursor_enabled.load(Ordering::Relaxed);
 
+        let capture_rate = Arc::new(AtomicU32::new(15));
         let mut capture_session: Option<ScreenCaptureSession> = match start_capture_blocking(
             initial_monitor,
             !initial_cursor,
             false,
-            Arc::clone(&self.state.target_fps),
+            Arc::clone(&capture_rate),
             Arc::clone(&on_frame),
         )
         .await
@@ -428,6 +429,14 @@ impl RemoteWardHost {
             }
 
             let active_sid_now = supervisor_state.session_id.load(Ordering::Acquire);
+            capture_rate.store(
+                if active_sid_now == 0 {
+                    15
+                } else {
+                    supervisor_state.target_fps.load(Ordering::Acquire)
+                },
+                Ordering::Release,
+            );
             let closed = capture_session
                 .as_ref()
                 .is_some_and(ScreenCaptureSession::is_closed);
@@ -579,7 +588,7 @@ impl RemoteWardHost {
                 match start_capture_after_topology_change(
                     restored_mon,
                     !current_cursor,
-                    Arc::clone(&self.state.target_fps),
+                    Arc::clone(&capture_rate),
                     Arc::clone(&on_frame),
                 )
                 .await
@@ -681,7 +690,7 @@ impl RemoteWardHost {
                     match start_capture_after_topology_change(
                         target_mon,
                         !current_cursor,
-                        Arc::clone(&self.state.target_fps),
+                        Arc::clone(&capture_rate),
                         Arc::clone(&on_frame),
                     )
                     .await
@@ -778,7 +787,7 @@ impl RemoteWardHost {
                     current_monitor,
                     !current_cursor,
                     force_dxgi,
-                    Arc::clone(&self.state.target_fps),
+                    Arc::clone(&capture_rate),
                     Arc::clone(&on_frame),
                 )
                 .await
@@ -857,7 +866,7 @@ impl RemoteWardHost {
                     target_monitor,
                     !target_cursor,
                     false,
-                    Arc::clone(&self.state.target_fps),
+                    Arc::clone(&capture_rate),
                     Arc::clone(&on_frame),
                 )
                 .await
@@ -926,7 +935,7 @@ impl RemoteWardHost {
                             current_monitor,
                             !current_cursor,
                             false,
-                            Arc::clone(&self.state.target_fps),
+                            Arc::clone(&capture_rate),
                             Arc::clone(&on_frame),
                         )
                         .await
@@ -971,7 +980,7 @@ impl RemoteWardHost {
                     current_monitor,
                     !current_cursor,
                     false,
-                    Arc::clone(&self.state.target_fps),
+                    Arc::clone(&capture_rate),
                     Arc::clone(&on_frame),
                 )
                 .await

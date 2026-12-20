@@ -218,6 +218,14 @@ impl Pipeline {
     }
     /// Invalidate registrations and queued surfaces on every device or mode change.
     pub fn bind(&mut self, frame: &CaptureFrame<'_>) -> Result<bool, EncodeError> {
+        let changed = self.ensure_source(frame)?;
+        if changed {
+            self.retain(frame);
+        }
+        Ok(changed)
+    }
+
+    pub fn ensure_source(&mut self, frame: &CaptureFrame<'_>) -> Result<bool, EncodeError> {
         if self.source.as_ref().is_some_and(|(d, size, reusable)| {
             d.as_raw() == frame.device.as_raw()
                 && *size == frame.size
@@ -259,14 +267,9 @@ impl Pipeline {
                 );
             }
         }
+        let (snapshot, ctx) = create_snapshot_surface(frame.device, frame.size)?;
         self.source = Some((frame.device.clone(), frame.size, frame.reusable));
-        if let Ok((snapshot, ctx)) = create_snapshot_surface(frame.device, frame.size) {
-            // SAFETY: Both textures belong to the same device, format, and dimensions.
-            unsafe {
-                ctx.CopyResource(&snapshot, frame.texture);
-            }
-            self.last_frame = Some((snapshot, ctx, true));
-        }
+        self.last_frame = Some((snapshot, ctx, false));
         Ok(true)
     }
 
@@ -400,7 +403,7 @@ impl Pipeline {
         info: FrameInfo,
         output: &Output,
     ) -> Result<(), EncodeError> {
-        self.bind(frame)?;
+        self.ensure_source(frame)?;
         self.retain(frame);
         self.prepare(info.settings)?;
         let result = match &mut self.active.as_mut().unwrap().1 {
@@ -694,6 +697,9 @@ mod cadence_tests {
             size: (w, h),
             reusable: true,
         };
+        assert!(pipeline.ensure_source(&frame).unwrap());
+        assert!(!pipeline.has_last_frame());
+        pipeline.reset();
         // Only bind (simulating an idle static desktop before a client connects).
         assert!(pipeline.bind(&frame).unwrap());
         assert!(pipeline.has_last_frame());

@@ -197,6 +197,9 @@ impl RemoteWardHost {
                                                 {
                                                     continue;
                                                 }
+                                                if !state.capture_primed.load(Ordering::Acquire) {
+                                                    continue;
+                                                }
                                                 if !accept_input(
                                                     &mut input_sequence,
                                                     active_sid,

@@ -54,6 +54,37 @@ pub struct ScreenCaptureSession {
     pub height: u32,
 }
 
+fn dxgi_idle(error: &CaptureError) -> bool {
+    matches!(error, CaptureError::Timeout(_))
+}
+
+#[test]
+fn dxgi_timeout_keeps_source_but_loss_closes_generation() {
+    for loss in [
+        CaptureError::AccessLost,
+        CaptureError::ModeChanged,
+        CaptureError::AccessLost,
+    ] {
+        let mut session = ScreenCaptureSession {
+            wgc_session: None,
+            dxgi_stop: None,
+            dxgi_thread: Some(std::thread::spawn(move || {
+                assert!(dxgi_idle(&CaptureError::Timeout(100)));
+                assert!(!dxgi_idle(&loss));
+            })),
+            backend: CaptureBackend::Dxgi,
+            width: 1,
+            height: 1,
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !session.is_closed() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        session.dxgi_thread.take().unwrap().join().unwrap();
+    }
+}
+
 impl ScreenCaptureSession {
     /// Получить список всех доступных мониторов (индекс, ширина, высота) с отказоустойчивостью
     pub fn enumerate_monitors() -> Result<Vec<(usize, u32, u32)>, CaptureError> {
@@ -265,7 +296,7 @@ impl ScreenCaptureSession {
         with_cursor: bool,
     ) -> Result<Self, CaptureError> {
         let (adapter_idx, output_idx) = Self::resolve_dxgi_adapter_output(monitor_index);
-        let mut capturer = DxgiCapturer::new(adapter_idx, output_idx)?;
+        let capturer = DxgiCapturer::new(adapter_idx, output_idx)?;
         let width = capturer.width;
         let height = capturer.height;
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -287,76 +318,46 @@ impl ScreenCaptureSession {
                             deadline.saturating_duration_since(Instant::now()),
                         );
                     }
-                    let mut is_timeout = false;
-                    let mut need_recreate = false;
-                    let mut other_err = None;
-
-                    {
-                        match capturer.acquire_frame(100) {
-                            Ok(frame) => {
-                                if frame.info.LastPresentTime == 0 && !with_cursor {
-                                    // Обновление только позиции/формы курсора без нового кадра рабочего стола
-                                    continue;
-                                }
-                                if let Some(rate) = &fps {
-                                    let interval = Duration::from_secs(1)
-                                        / rate.load(Ordering::Relaxed).max(1);
-                                    let now = Instant::now();
-                                    deadline = if now.duration_since(deadline) >= interval {
-                                        now + interval
-                                    } else {
-                                        deadline + interval
-                                    };
-                                }
-                                let composited = if with_cursor {
-                                    overlay.draw(&capturer, &frame).ok().flatten()
+                    match capturer.acquire_frame(100) {
+                        Ok(frame) => {
+                            if frame.info.LastPresentTime == 0 && !with_cursor {
+                                // Обновление только позиции/формы курсора без нового кадра рабочего стола
+                                continue;
+                            }
+                            if let Some(rate) = &fps {
+                                let interval =
+                                    Duration::from_secs(1) / rate.load(Ordering::Relaxed).max(1);
+                                let now = Instant::now();
+                                deadline = if now.duration_since(deadline) >= interval {
+                                    now + interval
                                 } else {
-                                    None
+                                    deadline + interval
                                 };
-                                let tex_ptr =
-                                    composited.as_ref().unwrap_or(&frame.texture).as_raw();
-                                let dev_ptr = capturer.device.as_raw();
-                                let fw = capturer.width;
-                                let fh = capturer.height;
-                                if let Err(e) = callback(
-                                    tex_ptr,
-                                    dev_ptr,
-                                    fw,
-                                    fh,
-                                    crate::FrameTime::Dxgi(frame.info.LastPresentTime),
-                                ) {
-                                    tracing::trace!("Ошибка в колбэке кадра DXGI: {:?}", e);
-                                }
                             }
-                            Err(CaptureError::Timeout(_)) => {
-                                is_timeout = true;
-                            }
-                            Err(CaptureError::AccessLost) | Err(CaptureError::ModeChanged) => {
-                                need_recreate = true;
-                            }
-                            Err(e) => {
-                                other_err = Some(e);
+                            let composited = if with_cursor {
+                                overlay.draw(&capturer, &frame).ok().flatten()
+                            } else {
+                                None
+                            };
+                            let tex_ptr = composited.as_ref().unwrap_or(&frame.texture).as_raw();
+                            let dev_ptr = capturer.device.as_raw();
+                            let fw = capturer.width;
+                            let fh = capturer.height;
+                            if let Err(e) = callback(
+                                tex_ptr,
+                                dev_ptr,
+                                fw,
+                                fh,
+                                crate::FrameTime::Dxgi(frame.info.LastPresentTime),
+                            ) {
+                                tracing::trace!("Ошибка в колбэке кадра DXGI: {:?}", e);
                             }
                         }
-                    }
-
-                    if is_timeout {
-                        continue;
-                    }
-                    if need_recreate {
-                        overlay = CursorOverlay::default();
-                        tracing::warn!(
-                            "DXGI Desktop Duplication: потеря контекста, пересоздание..."
-                        );
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                        if let Err(e) = capturer.recreate() {
-                            tracing::warn!("Ошибка пересоздания DXGI дубликатора: {:?}", e);
-                            std::thread::sleep(std::time::Duration::from_millis(200));
+                        Err(e) if dxgi_idle(&e) => continue,
+                        Err(e) => {
+                            tracing::warn!(%e,"DXGI capture closed");
+                            break;
                         }
-                    }
-                    if let Some(e) = other_err {
-                        tracing::debug!("Ошибка DXGI acquire_frame: {:?}, пауза...", e);
-                        std::thread::sleep(std::time::Duration::from_millis(16));
                     }
                 }
             })
@@ -425,9 +426,13 @@ impl ScreenCaptureSession {
 
     /// Проверяет, закрылась ли активная сессия захвата (например, по событию WGC `on_closed`).
     pub fn is_closed(&self) -> bool {
-        self.wgc_session
+        self.dxgi_thread
             .as_ref()
-            .is_some_and(WgcCaptureSession::is_closed)
+            .is_some_and(std::thread::JoinHandle::is_finished)
+            || self
+                .wgc_session
+                .as_ref()
+                .is_some_and(WgcCaptureSession::is_closed)
     }
 
     /// Остановка сессии захвата и освобождение всех системных ресурсов

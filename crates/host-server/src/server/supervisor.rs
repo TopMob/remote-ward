@@ -397,7 +397,19 @@ impl RemoteWardHost {
             }
 
             let active_sid_now = supervisor_state.session_id.load(Ordering::Acquire);
+            let closed = capture_session
+                .as_ref()
+                .is_some_and(ScreenCaptureSession::is_closed);
+            if closed {
+                let _guard = supervisor_state.session_lifecycle_lock.lock();
+                supervisor_state
+                    .capture_primed
+                    .store(false, Ordering::Release);
+                supervisor_injector.release_all();
+            }
             if active_sid_now != 0
+                && !closed
+                && supervisor_state.capture_primed.load(Ordering::Acquire)
                 && !capture_paused.load(Ordering::Acquire)
                 && (supervisor_state.force_keyframe.load(Ordering::Acquire)
                     || deferred.load(Ordering::Acquire))
@@ -682,10 +694,10 @@ impl RemoteWardHost {
                 }
             }
 
-            // 1. Обработка неожиданного закрытия WGC (on_closed) с автоперезапуском / failover на DXGI
-            if capture_session
-                .as_ref()
-                .is_some_and(ScreenCaptureSession::is_closed)
+            if closed
+                && capture_session
+                    .as_ref()
+                    .is_some_and(ScreenCaptureSession::is_closed)
             {
                 let was_wgc = capture_session
                     .as_ref()
@@ -704,6 +716,10 @@ impl RemoteWardHost {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 capture_paused.store(false, Ordering::SeqCst);
 
+                current_monitor = resolve_physical_monitor_index(current_monitor).await;
+                supervisor_state
+                    .target_monitor_index
+                    .store(current_monitor, Ordering::Release);
                 match start_capture_blocking(
                     current_monitor,
                     !current_cursor,
@@ -893,7 +909,10 @@ impl RemoteWardHost {
                     }
                 }
             } else if capture_dead && Instant::now() >= next_capture_retry {
-                // 3. Периодическое восстановление захвата при временной потере всех источников
+                current_monitor = resolve_physical_monitor_index(current_monitor).await;
+                supervisor_state
+                    .target_monitor_index
+                    .store(current_monitor, Ordering::Release);
                 match start_capture_blocking(
                     current_monitor,
                     !current_cursor,

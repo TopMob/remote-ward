@@ -291,8 +291,12 @@ struct ActiveAudioEndpoint {
 
 unsafe fn init_endpoint(
     enumerator: &IMMDeviceEnumerator,
+    selected: Option<&str>,
 ) -> Result<ActiveAudioEndpoint, windows::core::Error> {
-    let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+    let device = match selected {
+        Some(id) => enumerator.GetDevice(&windows::core::HSTRING::from(id))?,
+        None => enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?,
+    };
     let id_pwstr = device.GetId()?;
     let device_id = id_pwstr.to_string().unwrap_or_default();
     // SAFETY: id_pwstr выделен IMMDevice::GetId в куче COM и подлежит освобождению через CoTaskMemFree.
@@ -321,6 +325,13 @@ unsafe fn init_endpoint(
 
 #[derive(Default)]
 pub struct Sound {
+    pub output: Mutex<Option<String>>,
+    pub input: Mutex<Option<String>>,
+    pub devices: Mutex<host_server::audio_capture::Devices>,
+    pub refreshing: AtomicBool,
+    pub meter: AtomicBool,
+    pub peak: std::sync::atomic::AtomicU32,
+    pub underruns: std::sync::atomic::AtomicU32,
     pub enabled: AtomicBool,
     pub confirmed: AtomicBool,
     pub volume: std::sync::atomic::AtomicU32,
@@ -346,8 +357,9 @@ impl WasapiAudioPlayer {
         let thread_handle = std::thread::Builder::new()
             .name("audio-player".into())
             .spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                // SAFETY: this dedicated thread owns the MTA initialization until exit.
+                if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+                    return;
                 }
 
                 while is_running_clone.load(Ordering::Acquire) {
@@ -362,7 +374,7 @@ impl WasapiAudioPlayer {
                     audio_queue_clone.lock().clear();
                     if let Err(e) = result {
                         tracing::warn!(%e,"Retrying WASAPI playback");
-                        std::thread::sleep(Duration::from_millis(250));
+                        std::thread::park_timeout(Duration::from_millis(250));
                     }
                 }
 
@@ -396,7 +408,8 @@ impl WasapiAudioPlayer {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
 
-            let mut active = match init_endpoint(&enumerator) {
+            let mut selected = sound.output.lock().clone();
+            let mut active = match init_endpoint(&enumerator, selected.as_deref()) {
                 Ok(ep) => {
                     tracing::info!(
                         "WASAPI Audio Player успешно запущен (устройство: {}, буфер: {} фреймов)",
@@ -420,8 +433,8 @@ impl WasapiAudioPlayer {
                 active.stream.wait();
 
                 // Проверяем смену стандартного аудиоустройства (например, подключили наушники) каждые 400 мс
-                let mut need_reinit = false;
-                if last_check.elapsed() >= Duration::from_millis(400) {
+                let mut need_reinit = selected != *sound.output.lock();
+                if selected.is_none() && last_check.elapsed() >= Duration::from_millis(400) {
                     last_check = Instant::now();
                     if let Ok(cur_dev) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
                         if let Ok(id_pwstr) = cur_dev.GetId() {
@@ -457,6 +470,7 @@ impl WasapiAudioPlayer {
                                 active.format.sample_rate,
                                 Instant::now(),
                             );
+                            sound.underruns.store(playback.underruns, Ordering::Relaxed);
                             drop(queue);
                             if n > 0 {
                                 let volume = sound.volume.load(Ordering::Relaxed).min(100) as i32;
@@ -501,7 +515,8 @@ impl WasapiAudioPlayer {
 
                 if need_reinit {
                     let _ = active.stream.client.Stop();
-                    if let Ok(new_ep) = init_endpoint(&enumerator) {
+                    selected = sound.output.lock().clone();
+                    if let Ok(new_ep) = init_endpoint(&enumerator, selected.as_deref()) {
                         tracing::info!(
                             "[WASAPI] Звук успешно переключен на актуальное устройство: {}",
                             new_ep.device_id

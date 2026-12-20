@@ -26,198 +26,740 @@ impl LauncherUI {
             });
         action
     }
+}
 
-    /// Отрисовка внутриигрового HUD оверлея поверх видеотрансляции
-    pub(crate) fn draw_in_stream_hud(
+use crate::audio_player::Sound;
+use egui::{vec2, Align2, Button, FontId, Pos2, Rect, Ui};
+use host_server::clipboard::{Progress, Status};
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::time::Duration;
+
+#[derive(Default, Clone)]
+pub(crate) struct HostDetails {
+    pub monitors: Vec<(u32, u32)>,
+    pub cable: Option<String>,
+    pub video_kbps: u32,
+    pub fps: u32,
+    pub updated: Option<Instant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Panel {
+    Screen,
+    Sound,
+    Clipboard,
+    Stats,
+    Session,
+}
+
+#[derive(Default)]
+pub(crate) struct Hud {
+    panel: Option<Panel>,
+    pub sound: Arc<Sound>,
+    pub clipboard: Option<Arc<Progress>>,
+    pub details: HostDetails,
+    pub monitor: u32,
+    pub gpu: bool,
+    last_probe: Option<Instant>,
+    last_devices: Option<Instant>,
+    last_sample: Option<Instant>,
+    history: VecDeque<(Instant, f32, u32)>,
+    metrics: [String; 4],
+    stats: [String; 3],
+    level: f32,
+    #[cfg(test)]
+    buttons: Vec<Rect>,
+}
+
+impl Hud {
+    pub fn close_panel(&mut self) -> bool {
+        self.sound.meter.store(false, Release);
+        self.last_probe = None;
+        self.last_sample = None;
+        self.history.clear();
+        self.panel.take().is_some()
+    }
+    pub fn probe(&mut self) -> Option<bool> {
+        if self
+            .last_probe
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+        {
+            return None;
+        }
+        self.last_probe = Some(Instant::now());
+        Some(self.panel == Some(Panel::Screen))
+    }
+
+    pub fn sample(&mut self, rtt: f32, fps: u32, decode: f64, mbps: f32, net: NetworkSample) {
+        if self
+            .last_sample
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(200))
+        {
+            return;
+        }
+        let now = Instant::now();
+        self.last_sample = Some(now);
+        let (w, h) = net.dimensions;
+        self.metrics = [
+            format!("{fps} FPS"),
+            format!("RTT {rtt:.1} мс"),
+            format!("{w}×{h}"),
+            format!("{mbps:.1} Мбит/с"),
+        ];
+        if self.panel == Some(Panel::Stats) {
+            let path = if self.gpu { "D3D11" } else { "CPU" };
+            let codec = match net.codec {
+                Some(core_protocol::VideoCodec::HEVC) => "HEVC",
+                Some(_) => "H.264",
+                None => "—",
+            };
+            self.stats = [
+                net.timings(),
+                net.summary(),
+                format!(
+                    "{codec}  ·  {path}  ·  Декодирование {decode:.2} мс  ·  Запрошено через NACK {}",
+                    net.nacks
+                ),
+            ];
+            self.history
+                .retain(|(at, _, _)| now.duration_since(*at) < Duration::from_secs(30));
+            if self
+                .history
+                .back()
+                .is_none_or(|(at, _, _)| now.duration_since(*at) >= Duration::from_millis(950))
+            {
+                self.history.push_back((now, rtt, fps));
+            }
+        }
+        let peak = self.sound.peak.swap(0, Relaxed);
+        self.level = (peak as f32 / 32768.).max(self.level * 0.55);
+    }
+
+    pub fn draw(
         &mut self,
         ctx: &egui::Context,
-        rtt_ms: f32,
-        fps: u32,
-        decode_ms: f64,
-        bitrate_mbps: f32,
-        network: NetworkSample,
+        privacy: &PrivacyDisplayState,
+        mic: &MicState,
+        mouse: &mut bool,
     ) -> LauncherAction {
         let mut action = LauncherAction::None;
+        let screen = ctx.screen_rect();
+        let width = (screen.width() - 48.).clamp(170., 654.);
+        let cols = if width >= 600. {
+            6
+        } else if width >= 295. {
+            3
+        } else {
+            2
+        };
+        self.sound
+            .meter
+            .store(self.panel == Some(Panel::Sound), Release);
+        let enabled = self.sound.enabled.load(Acquire);
+        let clip = self.clipboard.as_ref().map(|p| p.status());
+        let (mic_label, mic_color) = match mic {
+            MicState::On => ("Микр. вкл", theme::SUCCESS),
+            MicState::Off => ("Микр. выкл", theme::TEXT_DIM),
+            MicState::Switching => ("Микр. …", theme::WARNING),
+            MicState::Waiting(_) => ("Микр. ждёт", theme::WARNING),
+            MicState::Error(_) => ("Микр. сбой", theme::DANGER),
+        };
+        let buttons = [
+            (
+                "Экран",
+                Some(Panel::Screen),
+                if privacy.physical() {
+                    theme::TEXT
+                } else {
+                    theme::WARNING
+                },
+            ),
+            (
+                if enabled {
+                    "Звук вкл"
+                } else {
+                    "Звук выкл"
+                },
+                Some(Panel::Sound),
+                if enabled {
+                    theme::TEXT
+                } else {
+                    theme::TEXT_DIM
+                },
+            ),
+            (mic_label, None, mic_color),
+            (
+                "Буфер",
+                Some(Panel::Clipboard),
+                match clip {
+                    Some(s) if s.busy() => theme::SUCCESS,
+                    Some(Status::Failed | Status::Skipped) => theme::WARNING,
+                    _ => theme::TEXT,
+                },
+            ),
+            ("Статистика", Some(Panel::Stats), theme::TEXT),
+            ("Сеанс", Some(Panel::Session), theme::TEXT),
+        ];
+        #[cfg(test)]
+        self.buttons.clear();
+        let draw_contents = |ui: &mut Ui| {
+            ui.set_width(width);
+            ui.set_max_height((screen.height() - 48.).max(100.));
+            ui.spacing_mut().item_spacing = vec2(6., 6.);
+            ui.spacing_mut().button_padding = vec2(4., 4.);
+            let (row, _) = ui.allocate_exact_size(vec2(width, 34.), egui::Sense::hover());
+            let y = row.center().y;
+            ui.painter()
+                .circle_filled(Pos2::new(row.left() + 5., y), 4., theme::SUCCESS);
+            for (i, (x, space)) in [(17., 70.), (93., 105.), (209., 95.), (316., 123.)]
+                .into_iter()
+                .enumerate()
+            {
+                if x + space <= width - 100. {
+                    let cell = Rect::from_min_size(
+                        egui::pos2(row.left() + x, row.top()),
+                        vec2(space, 34.),
+                    );
+                    ui.painter().with_clip_rect(cell).text(
+                        cell.left_center(),
+                        Align2::LEFT_CENTER,
+                        &self.metrics[i],
+                        FontId::monospace(13.),
+                        if i == 0 {
+                            theme::SUCCESS
+                        } else {
+                            theme::TEXT_DIM
+                        },
+                    );
+                }
+            }
+            let hide = ui.put(
+                Rect::from_min_size(row.right_top() - vec2(98., 0.), vec2(98., 34.)),
+                Button::new(RichText::new("Скрыть · Esc").size(13.)).frame(false),
+            );
+            #[cfg(test)]
+            self.buttons.push(hide.rect);
+            if hide.clicked() {
+                action = LauncherAction::HideHud;
+            }
+            let cell = (width - 6. * (cols - 1) as f32) / cols as f32;
+            for row in buttons.chunks(cols) {
+                ui.horizontal(|ui| {
+                    for &(label, panel, color) in row {
+                        let active = panel.is_some() && self.panel == panel;
 
-        egui::Area::new(egui::Id::new("in_stream_hud"))
-            .fixed_pos([20.0, 20.0])
-            .show(ctx, |ui| {
-                egui::Frame::none()
-                    .fill(Color32::from_rgba_unmultiplied(13, 11, 22, 232))
-                    .rounding(theme::rounding(theme::RADIUS_CARD))
-                    .inner_margin(14.0)
+                        let button = Button::new(RichText::new(label).size(13.).color(color))
+                            .truncate()
+                            .stroke(if active {
+                                Stroke::new(1.0_f32, theme::ACCENT)
+                            } else {
+                                Stroke::NONE
+                            });
+                        let response = ui.add_sized([cell, 34.], button);
+                        #[cfg(test)]
+                        self.buttons.push(response.rect);
+                        if response.clicked() {
+                            if panel.is_none() {
+                                if *mic != MicState::Switching {
+                                    action = LauncherAction::ToggleMic;
+                                }
+                            } else {
+                                self.close_panel();
+                                if !active {
+                                    self.panel = panel;
+                                }
+                            }
+                        }
+                        if panel.is_none() {
+                            response.on_hover_text(
+                                "Включить или выключить микрофон. Выбор устройства в меню «Звук».",
+                            );
+                        }
+                    }
+                });
+            }
+            if let Some(panel) = self.panel {
+                ui.separator();
+                let notices = matches!(mic, MicState::Error(_) | MicState::Waiting(_)) as u8
+                    + matches!(privacy, PrivacyDisplayState::Error(..)) as u8;
+                let available =
+                    (screen.bottom() - ui.cursor().top() - 30. - f32::from(notices) * 26.).max(56.);
+                egui::ScrollArea::vertical()
+                    .id_salt(("hud-panel", panel as u8))
+                    .max_height(available)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let live_color = theme::SUCCESS;
-                            draw_status_dot(ui, live_color, 4.0);
-                            ui.label(
-                                RichText::new("REMOTE-WARD LIVE")
-                                    .size(12.0)
-                                    .strong()
-                                    .color(live_color),
-                            );
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new(format!("{} FPS", fps))
-                                    .size(12.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            );
-                            ui.label(
-                                RichText::new(format!("RTT: {:.1} мс", rtt_ms))
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(148, 163, 184)),
-                            );
-                            ui.label(
-                                RichText::new(format!("Декод: {:.2} мс", decode_ms))
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(148, 163, 184)),
-                            );
-                            ui.label(
-                                RichText::new(format!("{:.1} Мбит/с", bitrate_mbps))
-                                    .size(12.0)
-                                    .color(theme::ACCENT_TEXT),
-                            );
-
-                            ui.add_space(12.0);
-
-                            let is_switching = matches!(
-                                self.privacy_display_state,
-                                PrivacyDisplayState::Switching
-                            );
-                            let is_privacy_on =
-                                matches!(self.privacy_display_state, PrivacyDisplayState::On);
-
-                            if ui
-                                .add_enabled(
-                                    !is_privacy_on && !is_switching,
-                                    egui::Button::new(
-                                        RichText::new("Следующий монитор").size(11.0),
-                                    ),
-                                )
-                                .clicked()
-                            {
-                                action = LauncherAction::SwitchMonitor;
-                            }
-
-                            let (priv_label, priv_fill, priv_tooltip) = match self.privacy_display_state
-                            {
-                                PrivacyDisplayState::On => (
-                                    "Включить мониторы",
-                                    theme::ACCENT,
-                                    "Вернуть физические мониторы сервера и удалить виртуальный экран",
-                                ),
-                                PrivacyDisplayState::Switching => (
-                                    "Переключение...",
-                                    theme::SURFACE_HI,
-                                    "Переключение дисплеев на сервере...",
-                                ),
-                                PrivacyDisplayState::Off | PrivacyDisplayState::Error(_) => (
-                                    "Выключить мониторы",
-                                    theme::SURFACE_HI,
-                                    "Создать виртуальный монитор 1:1 под это устройство и погасить физические экраны сервера",
-                                ),
-                            };
-                            let priv_btn = ui
-                                .add_enabled(
-                                    !is_switching,
-                                    egui::Button::new(
-                                        RichText::new(priv_label)
-                                            .size(11.0)
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(priv_fill),
-                                )
-                                .on_hover_text(priv_tooltip);
-                            if priv_btn.clicked() {
-                                action = LauncherAction::TogglePrivacyDisplay;
-                            }
-
-                            let is_mic_switching =
-                                matches!(self.mic_state, MicState::Switching);
-                            let (mic_label, mic_fill, mic_tooltip) = match self.mic_state {
-                                MicState::On => (
-                                    "Микрофон: Вкл",
-                                    theme::ACCENT,
-                                    "Передача микрофона с этого устройства на виртуальный аудиовход хоста активна (нажмите, чтобы выключить)",
-                                ),
-                                MicState::Waiting(_) => (
-                                    "Микрофон · ожидание",
-                                    theme::SURFACE_HI,
-                                    "Ожидаем восстановления устройства. Нажмите, чтобы выключить микрофон.",
-                                ),
-                                MicState::Switching => (
-                                    "Микрофон...",
-                                    theme::SURFACE_HI,
-                                    "Подключение виртуального аудиовхода на хосте...",
-                                ),
-                                MicState::Off | MicState::Error(_) => (
-                                    "Микрофон: Выкл",
-                                    theme::SURFACE_HI,
-                                    "Передавать микрофон с этого устройства на виртуальный аудиовход (VB-Cable) на хосте",
-                                ),
-                            };
-                            let mic_btn = ui
-                                .add_enabled(
-                                    !is_mic_switching,
-                                    egui::Button::new(
-                                        RichText::new(mic_label)
-                                            .size(11.0)
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(mic_fill),
-                                )
-                                .on_hover_text(mic_tooltip);
-                            if mic_btn.clicked() {
-                                action = LauncherAction::ToggleMic;
-                            }
-
-                            if ui
-                                .button(RichText::new("Скрыть (Esc)").size(11.0))
-                                .clicked()
-                            {
-                                self.show_overlay = false;
-                            }
-
-                            let disc_btn = ui.add(
-                                egui::Button::new(
-                                    RichText::new("Отключиться")
-                                        .size(11.0)
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(theme::DANGER_BG),
-                            );
-                            if disc_btn.clicked() {
-                                action = LauncherAction::Disconnect;
-                            }
-                        });
-                        ui.separator();
-                        ui.label(RichText::new(network.timings()).size(12.).color(theme::TEXT_DIM))
-                            .on_hover_text("Последние замеры за секунду. Захват от метки Windows до передачи кадра кодеру. RTT измеряется в обе стороны. Прочерк означает отсутствие замера.");
-                        ui.label(RichText::new(network.summary()).size(12.).color(theme::TEXT_DIM));
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.relative_mouse, "Игровая мышь (Raw Input)")
-                                .on_hover_text("Для рабочего стола отключите режим. Изменение вступит в силу после закрытия HUD.");
-                            if let PrivacyDisplayState::Error(ref err) = self.privacy_display_state {
-                                ui.add_space(12.0);
-                                ui.label(
-                                    RichText::new(err)
-                                        .size(11.0)
-                                        .color(theme::DANGER),
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing = vec2(8., 8.);
+                        ui.spacing_mut().button_padding = vec2(10., 6.);
+                        match panel {
+                            Panel::Screen => self.screen(ui, privacy, &mut action),
+                            Panel::Sound => self.audio(ui, enabled, mic, &mut action),
+                            Panel::Clipboard => self.clip(ui, clip),
+                            Panel::Stats => self.diagnostics(ui),
+                            Panel::Session => {
+                                ui.checkbox(mouse, "Игровая мышь (Raw Input)")
+                                    .on_hover_text(
+                                    "Применится после закрытия меню. Для рабочего стола отключите.",
                                 );
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("Переподключиться").clicked() {
+                                        action = LauncherAction::Retry;
+                                    }
+                                    if ui
+                                        .add(Button::new(
+                                            RichText::new("Отключиться").color(theme::DANGER),
+                                        ))
+                                        .clicked()
+                                    {
+                                        action = LauncherAction::Disconnect;
+                                    }
+                                });
                             }
-                            if let MicState::Error(ref err) | MicState::Waiting(ref err) = self.mic_state {
-                                ui.add_space(12.0);
-                                ui.label(
-                                    RichText::new(err)
-                                        .size(11.0)
-                                        .color(theme::DANGER),
-                                );
-                            }
-                        });
+                        }
                     });
+            }
+            if let MicState::Error(msg) | MicState::Waiting(msg) = mic {
+                ui.add(
+                    egui::Label::new(RichText::new(msg).color(theme::WARNING).size(13.)).truncate(),
+                )
+                .on_hover_text(msg);
+            }
+            if let PrivacyDisplayState::Error(msg, _) = privacy {
+                ui.add(
+                    egui::Label::new(RichText::new(msg).color(theme::WARNING).size(13.)).truncate(),
+                )
+                .on_hover_text(msg);
+            }
+        };
+        let area = egui::Area::new(egui::Id::new("in_stream_hud"))
+            .fixed_pos([12., 12.])
+            .movable(false)
+            .constrain(false)
+            .show(ctx, |ui| {
+                ui.set_width(width + 24.);
+                ui.set_max_height((screen.height() - 24.).max(124.));
+                egui::Frame::none()
+                    .fill(theme::with_alpha(theme::BG, 245))
+                    .rounding(theme::rounding(14.))
+                    .inner_margin(12.)
+                    .show(ui, draw_contents);
             });
-
+        if area.response.clicked_elsewhere() && !ctx.memory(|m| m.any_popup_open()) {
+            self.close_panel();
+        }
         action
+    }
+
+    fn screen(&self, ui: &mut Ui, privacy: &PrivacyDisplayState, action: &mut LauncherAction) {
+        let physical = privacy.physical();
+        if physical {
+            ui.horizontal_wrapped(|ui| {
+                for (i, (w, h)) in self.details.monitors.iter().enumerate() {
+                    if ui
+                        .selectable_label(
+                            i as u32 == self.monitor,
+                            format!("Экран {}  ·  {w}×{h}", i + 1),
+                        )
+                        .clicked()
+                    {
+                        *action = LauncherAction::SelectMonitor(i as u32);
+                    }
+                }
+                if self.details.monitors.is_empty() && ui.button("Следующий монитор").clicked()
+                {
+                    *action = LauncherAction::SwitchMonitor;
+                }
+            });
+        }
+        let title = if matches!(privacy, PrivacyDisplayState::Switching) {
+            "Переключение…"
+        } else if physical {
+            "Погасить мониторы хоста"
+        } else {
+            "Восстановить мониторы хоста"
+        };
+        if ui
+            .add_enabled(
+                !matches!(privacy, PrivacyDisplayState::Switching),
+                Button::new(title),
+            )
+            .clicked()
+        {
+            *action = LauncherAction::TogglePrivacyDisplay;
+        }
+        ui.label(theme::dim(if physical {
+            "При отключении физических экранов сеанс перейдёт на виртуальный монитор."
+        } else if matches!(
+            privacy,
+            PrivacyDisplayState::Error(_, None) | PrivacyDisplayState::Switching
+        ) {
+            "Ожидаем подтверждения хоста."
+        } else {
+            "Активен виртуальный экран. Физические мониторы хоста отключены."
+        }));
+    }
+
+    fn audio(&mut self, ui: &mut Ui, enabled: bool, mic: &MicState, action: &mut LauncherAction) {
+        let sound = &self.sound;
+        if self
+            .last_devices
+            .is_none_or(|at| at.elapsed() > Duration::from_secs(3))
+            && !sound.refreshing.swap(true, Acquire)
+        {
+            self.last_devices = Some(Instant::now());
+            let state = sound.clone();
+            if std::thread::Builder::new()
+                .name("hud-devices".into())
+                .spawn(move || {
+                    if let Ok(devices) = host_server::audio_capture::Devices::enumerate() {
+                        *state.devices.lock() = devices;
+                    }
+                    state.refreshing.store(false, Release);
+                })
+                .is_err()
+            {
+                sound.refreshing.store(false, Release);
+            }
+        }
+        let narrow = ui.available_width() < 360.;
+        let flow = if narrow {
+            egui::Layout::top_down(egui::Align::Min)
+        } else {
+            egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true)
+        };
+        ui.with_layout(flow, |ui| {
+            if ui
+                .button(if enabled {
+                    "Выключить звук"
+                } else {
+                    "Включить звук"
+                })
+                .clicked()
+            {
+                *action = LauncherAction::ToggleSound;
+            }
+            let mut volume = sound.volume.load(Relaxed);
+            if ui
+                .add(egui::Slider::new(&mut volume, 0..=100).suffix(" %"))
+                .changed()
+            {
+                sound.volume.store(volume, Relaxed);
+            }
+            ui.label(theme::dim("Стерео · 48 кГц"));
+        });
+        if !sound.confirmed.load(Acquire) {
+            ui.colored_label(theme::WARNING, "Нет подтверждения хоста");
+        } else if enabled && !sound.ready.load(Acquire) {
+            ui.colored_label(theme::WARNING, "Ожидание устройства вывода");
+        }
+        let devices = sound.devices.lock();
+        device_menu(ui, "Выход", &devices.outputs, &sound.output);
+        ui.separator();
+        let on = matches!(mic, MicState::On | MicState::Waiting(_));
+        ui.with_layout(flow, |ui| {
+            ui.label("Микрофон · моно · 48 кГц");
+            ui.add(
+                egui::ProgressBar::new(if on { self.level.sqrt() } else { 0. })
+                    .desired_width(125.)
+                    .desired_height(8.)
+                    .fill(theme::SUCCESS),
+            );
+        });
+        ui.add_enabled_ui(!on && *mic != MicState::Switching, |ui| {
+            device_menu(ui, "Вход", &devices.inputs, &sound.input)
+        });
+        if on {
+            ui.label(theme::dim("Выключите микрофон для смены входа."));
+        }
+        if let Some(name) = &self.details.cable {
+            ui.label(theme::dim(format!("Кабель хоста · {name}")));
+        }
+    }
+
+    fn clip(&self, ui: &mut Ui, clip: Option<Status>) {
+        let Some(progress) = &self.clipboard else {
+            ui.label("Общий буфер выключен в настройках клиента.");
+            return;
+        };
+        let state = clip.unwrap_or_default();
+        let label = match state {
+            Status::Waiting => "Ожидаем разрешения на втором ПК. Проверьте настройки и версии.",
+            Status::Ready => "Готов к обмену",
+            Status::Preparing => "Подготовка и сжатие",
+            Status::Sending(_) => "Отправка на хост",
+            Status::Receiving(_) => "Получение с хоста",
+            Status::Complete => "Буфер синхронизирован. Можно вставлять.",
+            Status::Cancelled => "Передача отменена",
+            Status::Failed => "Передача не завершена. Скопируйте ещё раз.",
+            Status::Skipped => "Копия пропущена. Проверьте формат, размер и разрешение на файлы.",
+        };
+        ui.label(label);
+        if let Status::Sending(p) | Status::Receiving(p) = state {
+            ui.add(egui::ProgressBar::new(p as f32 / 100.).show_percentage());
+        }
+        if state.busy() && ui.button("Отменить передачу").clicked() {
+            progress.cancel();
+        }
+        ui.label(theme::dim(if progress.files.load(Acquire) {
+            "Текст, изображения и файлы · до 20 МиБ при передаче"
+        } else {
+            "Текст и изображения · для файлов нужно разрешение на обоих ПК"
+        }));
+    }
+
+    fn diagnostics(&self, ui: &mut Ui) {
+        if self
+            .details
+            .updated
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+        {
+            ui.label(
+                RichText::new(format!(
+                    "Цель хоста   {} FPS   ·   {:.1} Мбит/с видео",
+                    self.details.fps,
+                    self.details.video_kbps as f32 / 1000.
+                ))
+                .color(theme::ACCENT_TEXT),
+            );
+        }
+        for row in &self.stats {
+            ui.label(RichText::new(row).size(14.));
+        }
+        if self.sound.enabled.load(Acquire) {
+            ui.label(theme::dim(format!(
+                "Звук   {} мс в очереди   ·   PLC {} кадров   ·   Опустошений {}",
+                self.sound.queue_ms.load(Relaxed),
+                self.sound.concealed.load(Relaxed),
+                self.sound.underruns.load(Relaxed)
+            )));
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.colored_label(theme::SUCCESS, "FPS");
+            ui.colored_label(theme::INFO, "RTT, мс");
+            ui.label(theme::dim("30 с"));
+        });
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 72.), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 6., theme::INPUT_BG);
+        let graph = rect.shrink(5.);
+        let max = self
+            .history
+            .iter()
+            .map(|(_, r, f)| r.max(*f as f32))
+            .fold(60., f32::max);
+        for n in 1..=3 {
+            let y = graph.bottom() - graph.height() * n as f32 / 3.;
+            painter.hline(graph.x_range(), y, Stroke::new(1.0_f32, theme::SURFACE_HI));
+        }
+        if let Some((now, _, _)) = self.history.back() {
+            let mut prev = None;
+            for &(at, rtt, fps) in &self.history {
+                let x = graph.right() - now.duration_since(at).as_secs_f32() / 30. * graph.width();
+                let point = |v: f32| egui::pos2(x, graph.bottom() - v / max * graph.height());
+                let (r, f) = (point(rtt), point(fps as f32));
+                if let Some((last, a, b)) = prev {
+                    if at.duration_since(last) < Duration::from_secs(2) {
+                        painter.line_segment([a, r], Stroke::new(1.7_f32, theme::INFO));
+                        painter.line_segment([b, f], Stroke::new(1.7_f32, theme::SUCCESS));
+                    }
+                }
+                prev = Some((at, r, f));
+            }
+        }
+        painter.text(
+            graph.left_top(),
+            Align2::LEFT_TOP,
+            format!("{max:.0}"),
+            FontId::monospace(11.),
+            theme::TEXT_DIM,
+        );
+    }
+}
+
+fn device_menu(
+    ui: &mut Ui,
+    label: &str,
+    devices: &[(String, String)],
+    state: &parking_lot::Mutex<Option<String>>,
+) {
+    let mut choice = state.lock().clone();
+    let default = "По умолчанию Windows";
+    let name = choice.as_ref().map_or(default, |id| {
+        devices
+            .iter()
+            .find(|(key, _)| key == id)
+            .map_or("Не подключено", |(_, s)| s.as_str())
+    });
+    ui.label(theme::dim(label));
+    egui::ComboBox::from_id_salt(label)
+        .width(ui.available_width())
+        .truncate()
+        .selected_text(name)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut choice, None, default);
+            for (id, name) in devices {
+                ui.selectable_value(&mut choice, Some(id.clone()), name);
+            }
+        });
+    *state.lock() = choice;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Event, RawInput};
+    fn frame(
+        ctx: &Context,
+        hud: &mut Hud,
+        width: f32,
+        dpi: f32,
+        full: bool,
+        events: Vec<Event>,
+    ) -> LauncherAction {
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(width, 420.));
+        let mut input = RawInput {
+            screen_rect: Some(bounds),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(dpi);
+        let mut action = LauncherAction::None;
+        let (rtt, fps, decode, rate, mic, privacy) = if full {
+            (
+                100.1,
+                120,
+                12.34,
+                100.,
+                MicState::Waiting(
+                    "Ожидаем восстановления виртуального аудиовхода хоста. ".repeat(5),
+                ),
+                PrivacyDisplayState::Error("Ошибка переключения мониторов. ".repeat(5), Some(true)),
+            )
+        } else {
+            (9.9, 9, 0.01, 9.9, MicState::Off, PrivacyDisplayState::Off)
+        };
+        hud.last_sample = None;
+        hud.sample(
+            rtt,
+            fps,
+            decode,
+            rate,
+            NetworkSample {
+                dimensions: if full { (7680, 4320) } else { (800, 600) },
+                ..Default::default()
+            },
+        );
+        let output = ctx.run(input, |ctx| {
+            action = hud.draw(ctx, &privacy, &mic, &mut false);
+        });
+        assert!((output.pixels_per_point - dpi).abs() < 0.01);
+        assert_eq!(hud.buttons.len(), 7);
+        for (i, rect) in hud.buttons.iter().enumerate() {
+            assert!(bounds.contains_rect(*rect), "{width} {dpi} {rect:?}");
+            assert!(hud.buttons[..i]
+                .iter()
+                .all(|other| !rect.intersects(*other)));
+        }
+        action
+    }
+
+    #[test]
+    fn hud_positions_stay_fixed_at_different_scales_and_widths() {
+        let ctx = Context::default();
+        LauncherUI::setup_theme(&ctx);
+        for (width, dpi) in [
+            (1920., 1.),
+            (1024., 1.),
+            (910., 1.5),
+            (640., 1.5),
+            (400., 2.),
+            (320., 2.),
+        ] {
+            let mut hud = Hud {
+                last_devices: Some(Instant::now()),
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                frame(&ctx, &mut hud, width, dpi, false, vec![]);
+            }
+            let baseline = hud.buttons.clone();
+            for panel in [
+                None,
+                Some(Panel::Stats),
+                Some(Panel::Screen),
+                Some(Panel::Sound),
+                Some(Panel::Clipboard),
+                Some(Panel::Session),
+            ] {
+                hud.panel = panel;
+                frame(&ctx, &mut hud, width, dpi, true, vec![]);
+                assert_eq!(baseline, hud.buttons, "{width}, {dpi}, {panel:?}");
+                let rect = ctx
+                    .memory(|m| m.area_rect(egui::Id::new("in_stream_hud")))
+                    .unwrap();
+                assert!(
+                    rect.right() <= width && rect.bottom() <= 420.,
+                    "{width}, {dpi}, {panel:?} {rect:?}"
+                );
+                if panel == Some(Panel::Stats) && width >= 910. {
+                    assert!(rect.height() > 275., "{rect:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hud_actions_stay_local_and_privacy_errors_preserve_state() {
+        let ctx = Context::default();
+        LauncherUI::setup_theme(&ctx);
+        let mut hud = Hud::default();
+        for _ in 0..3 {
+            frame(&ctx, &mut hud, 910., 1., false, vec![]);
+        }
+        let tab = Event::Key {
+            key: egui::Key::Tab,
+            physical_key: Some(egui::Key::Tab),
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        frame(&ctx, &mut hud, 910., 1., false, vec![tab]);
+        frame(&ctx, &mut hud, 910., 1., false, vec![]);
+        assert!(ctx.memory(|m| m.focused().is_some()));
+        let click = |hud: &mut Hud, i: usize| {
+            let pos = hud.buttons[i].center();
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(
+                &ctx,
+                hud,
+                910.,
+                1.,
+                false,
+                vec![Event::PointerMoved(pos), button(true)],
+            );
+            frame(&ctx, hud, 910., 1., false, vec![button(false)])
+        };
+        assert!(matches!(click(&mut hud, 5), LauncherAction::None));
+        assert_eq!(hud.panel, Some(Panel::Stats));
+        assert!(hud.close_panel());
+        assert!(!hud.close_panel());
+        assert!(matches!(click(&mut hud, 3), LauncherAction::ToggleMic));
+        assert!(matches!(click(&mut hud, 0), LauncherAction::HideHud));
+        assert!(!PrivacyDisplayState::from_ack(true, Some("ошибка".into())).physical());
+        assert!(PrivacyDisplayState::from_ack(false, Some("ошибка".into())).physical());
+        assert!(!PrivacyDisplayState::Error(String::new(), None).physical());
     }
 }

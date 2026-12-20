@@ -586,6 +586,7 @@ pub(super) async fn spawn_streaming_pipeline(
     let report_metrics = metrics.clone();
     let mut dimensions = (server_hello.width, server_hello.height);
     report_metrics.network.lock().dimensions = dimensions;
+    report_metrics.network.lock().codec = Some(server_hello.selected_codec);
     let mut last_report = 0;
     let mut probe_sequence = 0u64;
     let clip = config.clipboard.then(|| {
@@ -656,13 +657,7 @@ pub(super) async fn spawn_streaming_pipeline(
                                 {
                                     let mut guard = privacy_display_ctrl.lock();
                                     guard.1 = None;
-                                    guard.0 = if let Some(err) = error.clone() {
-                                        PrivacyDisplayState::Error(err)
-                                    } else if enabled {
-                                        PrivacyDisplayState::On
-                                    } else {
-                                        PrivacyDisplayState::Off
-                                    };
+                                    guard.0 = PrivacyDisplayState::from_ack(enabled, error.clone());
                                 }
                                 if error.is_none() {
                                     if enabled {
@@ -675,6 +670,31 @@ pub(super) async fn spawn_streaming_pipeline(
                                         report_metrics.network.lock().dimensions = dimensions;
                                         let _ = monitor_resize_tx.send(dimensions);
                                     }
+                                }
+                            }
+                            ControlMessage::HudReport {
+                                monitors,
+                                selected,
+                                privacy,
+                                video_kbps,
+                                fps,
+                                cable,
+                                ..
+                            } => {
+                                let mut details = report_metrics.details.lock();
+                                if let Some(monitors) = monitors {
+                                    details.monitors = monitors.into_iter().take(32).collect();
+                                }
+                                details.cable = cable;
+                                details.fps = fps;
+                                details.video_kbps = video_kbps;
+                                details.updated = Some(Instant::now());
+                                current_monitor_shared_ctrl.store(selected, Ordering::Relaxed);
+                                let mut guard = privacy_display_ctrl.lock();
+                                if let PrivacyDisplayState::Error(_, Some(known)) = &mut guard.0 {
+                                    *known = privacy;
+                                } else if guard.1.is_none() {
+                                    guard.0 = PrivacyDisplayState::from_ack(privacy, None);
                                 }
                             }
                             ControlMessage::StreamReport {
@@ -736,20 +756,38 @@ pub(super) async fn spawn_streaming_pipeline(
                                     let is_run = Arc::clone(&is_running_ctrl_rx);
                                     let audio_tx = mic_sender.clone();
                                     audio_tx.lock().restart();
-                                    match host_server::WasapiAudioCapture::start_microphone(
-                                        move || is_run.load(Ordering::Acquire),
-                                        move |pcm, ts_us| {
-                                            audio_tx.lock().send(
-                                                session_id,
-                                                core_protocol::ChannelId::AudioClientToHost,
-                                                ts_us,
-                                                pcm,
-                                                |packet| {
-                                                    let _ = sock.send_to(packet, host_video_addr);
-                                                },
-                                            );
-                                        },
-                                    ) {
+                                    let level = sound_ctrl.clone();
+                                    let input = level.input.lock().clone();
+                                    let capture =
+                                        host_server::WasapiAudioCapture::start_selected_microphone(
+                                            input,
+                                            move || is_run.load(Ordering::Acquire),
+                                            move |pcm, ts_us| {
+                                                if level.meter.load(Ordering::Relaxed) {
+                                                    let peak = pcm
+                                                        .chunks_exact(2)
+                                                        .map(|p| {
+                                                            i16::from_le_bytes([p[0], p[1]])
+                                                                .unsigned_abs()
+                                                                as u32
+                                                        })
+                                                        .max()
+                                                        .unwrap_or(0);
+                                                    level.peak.fetch_max(peak, Ordering::Relaxed);
+                                                }
+                                                audio_tx.lock().send(
+                                                    session_id,
+                                                    core_protocol::ChannelId::AudioClientToHost,
+                                                    ts_us,
+                                                    pcm,
+                                                    |packet| {
+                                                        let _ =
+                                                            sock.send_to(packet, host_video_addr);
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    match capture {
                                         Ok(cap) => {
                                             mic.capture = Some(cap);
                                             mic.host_ready = true;
@@ -1025,6 +1063,7 @@ pub(super) async fn spawn_streaming_pipeline(
                     {
                         let mut sample = rx_metrics.network.lock();
                         sample.render_us = render_latency_us;
+                        sample.nacks = nack_sent_window;
                         sample.expected = total_pkts;
                         sample.missing = packets_lost_window;
                         sample.repaired = repaired_pkts;

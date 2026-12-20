@@ -372,6 +372,19 @@ pub enum ControlMessage {
         session_id: u64,
         packet: ClipboardPacket,
     },
+    HudProbe {
+        session_id: u64,
+        screens: bool,
+    },
+    HudReport {
+        session_id: u64,
+        monitors: Option<Vec<(u32, u32)>>,
+        selected: u32,
+        privacy: bool,
+        video_kbps: u32,
+        fps: u32,
+        cable: Option<String>,
+    },
 }
 
 impl ControlMessage {
@@ -470,7 +483,9 @@ impl ControlMessage {
             | Self::MicStatusAck { session_id, .. } => Some(*session_id),
             Self::HostAudioAck { session_id, .. }
             | Self::SetHostAudioEnabled { session_id, .. } => Some(*session_id),
-            Self::ClipboardSync { session_id, .. }
+            Self::HudProbe { session_id, .. }
+            | Self::HudReport { session_id, .. }
+            | Self::ClipboardSync { session_id, .. }
             | Self::Clipboard { session_id, .. }
             | Self::SetLocalCursor { session_id, .. } => Some(*session_id),
         }

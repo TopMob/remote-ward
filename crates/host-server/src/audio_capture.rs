@@ -98,7 +98,7 @@ impl Drop for ComInitGuard {
     }
 }
 
-pub struct EventHandleGuard(HANDLE);
+struct EventHandleGuard(HANDLE);
 
 pub struct RenderStream {
     pub client: IAudioClient,
@@ -192,7 +192,7 @@ impl RenderStream {
 }
 
 impl EventHandleGuard {
-    pub fn wait(&self) {
+    fn wait(&self) {
         // SAFETY: the guard owns this event for the entire wait.
         unsafe {
             let _ = WaitForSingleObject(self.0, 40);
@@ -551,6 +551,39 @@ impl Drop for Registration {
         }
     }
 }
+#[derive(Default, Clone)]
+pub struct Devices {
+    pub outputs: Vec<(String, String)>,
+    pub inputs: Vec<(String, String)>,
+}
+impl Devices {
+    pub fn enumerate() -> windows::core::Result<Self> {
+        use windows::Win32::Media::Audio::DEVICE_STATE_ACTIVE;
+        let _com = ComInitGuard::init_mta();
+        // SAFETY: enumeration and property access stay in this COM apartment.
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let list = |flow| -> windows::core::Result<Vec<_>> {
+                let devices = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
+                Ok((0..devices.GetCount()?)
+                    .filter_map(|index| {
+                        let device = devices.Item(index).ok()?;
+                        Some((
+                            crate::mic_output::device_id(&device).ok()?,
+                            crate::mic_output::read_device_friendly_name(&device)?,
+                        ))
+                    })
+                    .collect())
+            };
+            Ok(Self {
+                outputs: list(eRender)?,
+                inputs: list(eCapture)?,
+            })
+        }
+    }
+}
+
 pub struct WasapiAudioCapture {
     ready: Arc<AtomicBool>,
     is_running: Arc<AtomicBool>,
@@ -578,7 +611,18 @@ impl WasapiAudioCapture {
         A: FnMut() -> bool + Send + 'static,
         F: FnMut(&[u8], u64) + Send + 'static,
     {
-        Self::start_internal(CaptureSource::Microphone, is_active, callback)
+        Self::start_selected_microphone(None, is_active, callback)
+    }
+    pub fn start_selected_microphone<A, F>(
+        id: Option<String>,
+        is_active: A,
+        callback: F,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
+    where
+        A: FnMut() -> bool + Send + 'static,
+        F: FnMut(&[u8], u64) + Send + 'static,
+    {
+        Self::start_internal(CaptureSource::Microphone, id, is_active, callback)
     }
 
     /// Запуск фонового потока захвата звука Windows с проверкой активности клиента.
@@ -592,11 +636,12 @@ impl WasapiAudioCapture {
         A: FnMut() -> bool + Send + 'static,
         F: FnMut(&[u8], u64) + Send + 'static,
     {
-        Self::start_internal(CaptureSource::SystemLoopback, is_active, callback)
+        Self::start_internal(CaptureSource::SystemLoopback, None, is_active, callback)
     }
 
     fn start_internal<A, F>(
         source: CaptureSource,
+        id: Option<String>,
         mut is_active: A,
         mut callback: F,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
@@ -616,6 +661,7 @@ impl WasapiAudioCapture {
 
                 if let Err(e) = Self::run_capture_loop(
                     source,
+                    id.as_deref(),
                     &is_running_clone,
                     &thread_ready,
                     &mut is_active,
@@ -638,6 +684,7 @@ impl WasapiAudioCapture {
 
     fn run_capture_loop<A, F>(
         source: CaptureSource,
+        id: Option<&str>,
         is_running: &AtomicBool,
         ready: &AtomicBool,
         is_active: &mut A,
@@ -659,6 +706,7 @@ impl WasapiAudioCapture {
             }
             let outcome = Self::capture_wasapi_session(
                 source,
+                id,
                 is_running,
                 ready,
                 start_instant,
@@ -700,6 +748,7 @@ impl WasapiAudioCapture {
     #[allow(clippy::too_many_arguments)]
     fn capture_wasapi_session<A, F>(
         source: CaptureSource,
+        id: Option<&str>,
         is_running: &AtomicBool,
         ready: &AtomicBool,
         start_instant: Instant,
@@ -740,13 +789,16 @@ impl WasapiAudioCapture {
                 CaptureSource::SystemLoopback => {
                     enumerator.GetDefaultAudioEndpoint(eRender, eConsole)
                 }
+                CaptureSource::Microphone if id.is_some() => {
+                    enumerator.GetDevice(&windows::core::HSTRING::from(id.unwrap_or_default()))
+                }
                 CaptureSource::Microphone => enumerator
                     .GetDefaultAudioEndpoint(eCapture, eConsole)
                     .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications)),
             };
             let device = match device_res {
                 Ok(d) => d,
-                Err(e) if is_recoverable_wasapi_hresult(e.code()) => {
+                Err(e) if id.is_some() || is_recoverable_wasapi_hresult(e.code()) => {
                     return SessionOutcome::Reinitialize {
                         reason: format!("GetDefaultAudioEndpoint: {:?}", e.code()),
                         had_audio: false,
@@ -898,7 +950,7 @@ impl WasapiAudioCapture {
                     let _ = audio_client.Stop();
                     return SessionOutcome::Paused;
                 }
-                if changed.load(Ordering::Acquire) {
+                if id.is_none() && changed.load(Ordering::Acquire) {
                     let _ = audio_client.Stop();
                     return SessionOutcome::Reinitialize {
                         reason: "default device changed".into(),
@@ -1024,7 +1076,10 @@ impl WasapiAudioCapture {
                                 }
                             }
 
-                            if !stereo_i16_buf.is_empty() {
+                            if !stereo_i16_buf.is_empty()
+                                && is_running.load(Ordering::Acquire)
+                                && is_active()
+                            {
                                 let timestamp_us = start_instant.elapsed().as_micros() as u64;
 
                                 if fmt.sample_rate == TARGET_SAMPLE_RATE {
@@ -1082,7 +1137,13 @@ impl Drop for WasapiAudioCapture {
         self.is_running.store(false, Ordering::Relaxed);
         if let Some(handle) = self.thread_handle.take() {
             handle.thread().unpark();
-            let _ = handle.join();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_blocking(move || {
+                    let _ = handle.join();
+                });
+            } else {
+                let _ = handle.join();
+            }
         }
     }
 }

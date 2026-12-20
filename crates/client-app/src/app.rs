@@ -68,6 +68,7 @@ pub struct StreamFrame {
 #[derive(Default)]
 struct VideoMetrics {
     network: parking_lot::Mutex<crate::launcher::NetworkSample>,
+    details: parking_lot::Mutex<crate::launcher::HostDetails>,
     kbps: AtomicU32,
     decode_us: AtomicU32,
     render_us: AtomicU32,
@@ -411,27 +412,31 @@ impl StreamingSession {
             .current_monitor_shared
             .load(Ordering::Relaxed)
             .wrapping_add(1);
-        self.current_monitor_shared
-            .store(next_idx, Ordering::Relaxed);
+        self.select_monitor(next_idx);
+    }
+
+    fn select_monitor(&self, next_idx: u32) {
+        if !self.privacy_display_state.lock().0.physical() {
+            return;
+        }
         let _ = self.control_tx.send(ControlMessage::SwitchMonitor {
             session_id: self.session_id,
             monitor_index: next_idx,
         });
     }
 
-    fn current_privacy_state(&self) -> PrivacyDisplayState {
-        let mut guard = self.privacy_display_state.lock();
-        if matches!(guard.0, PrivacyDisplayState::Switching) {
-            if let Some(since) = guard.1 {
-                if since.elapsed() >= Duration::from_secs(8) {
-                    guard.0 = PrivacyDisplayState::Error(
-                        "Таймаут ответа сервера при переключении мониторов".into(),
-                    );
-                    guard.1 = None;
-                }
-            }
+    fn expire_privacy_switch(&self, now: Instant) {
+        let mut state = self.privacy_display_state.lock();
+        if state
+            .1
+            .is_some_and(|since| now.duration_since(since) >= Duration::from_secs(8))
+        {
+            state.0 = PrivacyDisplayState::Error(
+                "Хост не подтвердил состояние экранов. Можно восстановить мониторы.".into(),
+                None,
+            );
+            state.1 = None;
         }
-        guard.0.clone()
     }
 
     fn toggle_privacy_display(&self) {
@@ -439,7 +444,7 @@ impl StreamingSession {
         if matches!(guard.0, PrivacyDisplayState::Switching) {
             return;
         }
-        let enable = !matches!(guard.0, PrivacyDisplayState::On);
+        let enable = guard.0.physical();
         guard.0 = PrivacyDisplayState::Switching;
         guard.1 = Some(Instant::now());
         drop(guard);
@@ -540,6 +545,7 @@ pub struct RemoteWardClientApp {
     windows_launch: bool,
     last_startup_refresh: Option<Instant>,
     clear_stream_notice: bool,
+    hud_dirty: bool,
     pub host_handle: Option<HostHandle>,
     pub renderer: Option<crate::renderer::D3D11Renderer>,
     shortcuts: Option<shortcuts::ShortcutHook>,
@@ -602,6 +608,7 @@ impl RemoteWardClientApp {
             windows_launch: false,
             last_startup_refresh: None,
             clear_stream_notice: false,
+            hud_dirty: false,
             host_handle: None,
             renderer: None,
             shortcuts: None,
@@ -649,6 +656,7 @@ impl RemoteWardClientApp {
             return;
         };
         let now = Instant::now();
+        session.expire_privacy_switch(now);
         let previous = session.recovery.status();
         let last_pong = session.heartbeat.lock().last_pong();
         let status = session.recovery.tick(now, last_pong);
@@ -689,15 +697,32 @@ impl RemoteWardClientApp {
     }
 
     fn build_hud_draw_data(&mut self) -> (LauncherAction, Option<EguiDrawData>) {
-        self.launcher_ui.privacy_display_state = self
-            .session
-            .as_ref()
-            .map_or(PrivacyDisplayState::Off, |s| s.current_privacy_state());
+        self.launcher_ui.privacy_display_state =
+            self.session.as_ref().map_or(PrivacyDisplayState::Off, |s| {
+                s.privacy_display_state.lock().0.clone()
+            });
         self.launcher_ui.mic_state = self
             .session
             .as_ref()
             .map_or(MicState::Off, |s| s.current_mic_state());
         let notice = self.stream_notice();
+        self.hud_dirty = false;
+        if notice.is_none() {
+            if let Some(session) = &self.session {
+                let hud = &mut self.launcher_ui.hud;
+                if let Some(screens) = hud.probe() {
+                    let _ = session.control_tx.send(ControlMessage::HudProbe {
+                        session_id: session.session_id,
+                        screens,
+                    });
+                }
+                let details = session.metrics.details.lock();
+                if details.updated != hud.details.updated {
+                    hud.details = details.clone();
+                }
+                hud.monitor = session.current_monitor_shared.load(Ordering::Relaxed);
+            }
+        }
         let mut hud_action = LauncherAction::None;
         let mut overlay_draw_data = None;
         let rtt = self.session.as_ref().map_or(0.0, |s| {
@@ -717,12 +742,22 @@ impl RemoteWardClientApp {
         if let (Some(ref window), Some(ref mut state)) = (&self.window, &mut self.egui_winit_state)
         {
             let raw_input = state.take_egui_input(window);
+            if notice.is_none() {
+                self.launcher_ui
+                    .hud
+                    .sample(rtt, fps, decode_ms, bitrate, network);
+            }
             let full_output = self.egui_ctx.run(raw_input, |ctx| {
                 hud_action = if let Some(ref notice) = notice {
                     self.launcher_ui.draw_stream_notice(ctx, notice)
                 } else {
-                    self.launcher_ui
-                        .draw_in_stream_hud(ctx, rtt, fps, decode_ms, bitrate, network)
+                    let ui = &mut self.launcher_ui;
+                    ui.hud.draw(
+                        ctx,
+                        &ui.privacy_display_state,
+                        &ui.mic_state,
+                        &mut ui.relative_mouse,
+                    )
                 };
             });
             state.handle_platform_output(window, full_output.platform_output);
@@ -740,6 +775,15 @@ impl RemoteWardClientApp {
         let opening = !self.launcher_ui.show_overlay;
         self.modifiers = Default::default();
         self.launcher_ui.show_overlay = opening;
+        self.launcher_ui.hud.close_panel();
+        self.hud_dirty = opening;
+        self.clear_stream_notice = !opening;
+        self.egui_ctx.memory_mut(|m| {
+            m.close_popup();
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
         self.sync_stream_input();
         if opening {
             self.release_held_inputs();
@@ -781,6 +825,7 @@ impl RemoteWardClientApp {
         self.session_rx = None;
         self.launcher_ui.connecting_addr = None;
         self.launcher_ui.show_overlay = false;
+        self.launcher_ui.hud = Default::default();
         self.launcher_ui.privacy_display_state = PrivacyDisplayState::Off;
         self.launcher_ui.mic_state = MicState::Off;
         if let Some(ref window) = self.window {

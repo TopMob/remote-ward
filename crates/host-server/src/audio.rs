@@ -64,6 +64,7 @@ pub unsafe fn disable_session_ducking(
 
 #[derive(Default)]
 pub struct Playback {
+    pub underruns: u32,
     phase: u64,
     playing: bool,
     extra_ms: u32,
@@ -88,6 +89,7 @@ impl Playback {
         }
         // Free WASAPI capacity is not an underrun. Hardware can still hold audio.
         if self.playing && padding == 0 {
+            self.underruns = self.underruns.saturating_add(1);
             self.playing = false;
             self.starved = Some(now);
             self.stable_since = None;

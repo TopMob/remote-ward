@@ -125,7 +125,7 @@ pub fn is_virtual_cable_name(name: &str) -> bool {
     VIRTUAL_CABLE_PATTERNS.iter().any(|pat| lower.contains(pat))
 }
 
-fn read_device_friendly_name(device: &IMMDevice) -> Option<String> {
+pub(crate) fn read_device_friendly_name(device: &IMMDevice) -> Option<String> {
     // SAFETY: OpenPropertyStore(STGM_READ) и чтение PKEY_Device_FriendlyName в MTA.
     unsafe {
         let store: IPropertyStore = device.OpenPropertyStore(STGM_READ).ok()?;
@@ -139,7 +139,7 @@ fn read_device_friendly_name(device: &IMMDevice) -> Option<String> {
     }
 }
 
-fn device_id(device: &IMMDevice) -> Result<String, String> {
+pub(crate) fn device_id(device: &IMMDevice) -> Result<String, String> {
     // SAFETY: GetId returns a COM-owned null-terminated string.
     unsafe {
         let raw = device.GetId().map_err(|e| e.to_string())?;

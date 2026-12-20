@@ -546,6 +546,17 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                             .as_ref()
                             .is_some_and(StreamingSession::accepts_input)
                     {
+                        if key_code == KeyCode::Escape {
+                            if self.egui_ctx.memory(|m| m.any_popup_open()) {
+                                self.egui_ctx.memory_mut(|m| m.close_popup());
+                                self.hud_dirty = true;
+                                return;
+                            }
+                            if self.launcher_ui.hud.close_panel() {
+                                self.hud_dirty = true;
+                                return;
+                            }
+                        }
                         self.toggle_hud_overlay();
                         return;
                     }
@@ -559,6 +570,9 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
             if let Some(ref window) = self.window {
                 if let Some(ref mut state) = self.egui_winit_state {
                     let response = state.on_window_event(window, &event);
+                    if is_overlay && response.repaint {
+                        self.hud_dirty = true;
+                    }
                     if response.consumed {
                         return;
                     }
@@ -755,6 +769,8 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                         if !session.initial_probe.ptr_eq(&Arc::downgrade(current)) {
                             session.reset_decoder(current);
                         }
+                        self.launcher_ui.hud.sound = session.sound.clone();
+                        self.launcher_ui.hud.clipboard = session.clipboard.clone();
                         self.session = Some(session);
                         self.sync_stream_input();
                     }
@@ -857,6 +873,29 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                         }
                         false
                     }
+                    LauncherAction::SelectMonitor(idx) => {
+                        if let Some(session) = &app.session {
+                            session.select_monitor(idx);
+                        }
+                        false
+                    }
+                    LauncherAction::HideHud => {
+                        app.toggle_hud_overlay();
+                        false
+                    }
+                    LauncherAction::ToggleSound => {
+                        if let Some(session) = &app.session {
+                            let enabled = !session.sound.enabled.fetch_xor(true, Ordering::AcqRel);
+                            session.sound.confirmed.store(false, Ordering::Release);
+                            let _ = session
+                                .control_tx
+                                .send(ControlMessage::SetHostAudioEnabled {
+                                    session_id: session.session_id,
+                                    enabled,
+                                });
+                        }
+                        false
+                    }
                     LauncherAction::ToggleMic => {
                         if let Some(session) = &app.session {
                             session.toggle_mic();
@@ -868,6 +907,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
             };
 
             if let Some(frame) = latest_frame {
+                self.launcher_ui.hud.gpu = matches!(&frame.payload, StreamFrameData::Gpu { .. });
                 self.last_decode_ms = frame.latency_us as f64 / 1000.0;
                 self.last_frame_size = (frame.width, frame.height);
 
@@ -882,7 +922,11 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                             }
                             return;
                         }
-                        draw_data
+                        if self.launcher_ui.show_overlay || self.stream_notice().is_some() {
+                            draw_data
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -982,9 +1026,15 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                 }
             } else if self.clear_stream_notice
                 || ((self.launcher_ui.show_overlay || self.stream_notice().is_some())
-                    && self.last_hud_present.elapsed() >= Duration::from_millis(16))
+                    && self.last_hud_present.elapsed()
+                        >= Duration::from_millis(
+                            if self.hud_dirty || self.egui_ctx.has_requested_repaint() {
+                                16
+                            } else {
+                                200
+                            },
+                        ))
             {
-                // #23: Перерисовываем последний видеокадр перед HUD (FLIP_DISCARD) и ограничиваем HUD ~60 Hz
                 let (hud_action, overlay_draw_data) =
                     if self.launcher_ui.show_overlay || self.stream_notice().is_some() {
                         self.build_hud_draw_data()
@@ -995,6 +1045,12 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                     return;
                 }
 
+                let overlay_draw_data =
+                    if self.launcher_ui.show_overlay || self.stream_notice().is_some() {
+                        overlay_draw_data
+                    } else {
+                        None
+                    };
                 let redraw_res = self
                     .renderer
                     .as_mut()

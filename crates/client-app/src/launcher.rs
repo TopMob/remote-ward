@@ -14,6 +14,8 @@ mod hud;
 #[derive(Default, Clone, Copy)]
 pub(crate) struct NetworkSample {
     pub expected: u64,
+    pub nacks: u32,
+    pub codec: Option<core_protocol::VideoCodec>,
     pub missing: u64,
     pub repaired: u64,
     pub jitter_ms: f64,
@@ -98,6 +100,9 @@ pub enum LauncherAction {
     Exit,
     SetWindowsStartup(bool),
     SwitchMonitor,
+    SelectMonitor(u32),
+    HideHud,
+    ToggleSound,
     TogglePrivacyDisplay,
     ToggleMic,
     ToggleHostServer,
@@ -109,7 +114,7 @@ pub enum PrivacyDisplayState {
     Off,
     Switching,
     On,
-    Error(String),
+    Error(String, Option<bool>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -138,7 +143,23 @@ pub enum ShortcutAction {
     Monitor,
 }
 
+impl PrivacyDisplayState {
+    pub fn physical(&self) -> bool {
+        matches!(self, Self::Off | Self::Error(_, Some(false)))
+    }
+    pub fn from_ack(enabled: bool, error: Option<String>) -> Self {
+        if let Some(message) = error {
+            Self::Error(message, Some(enabled))
+        } else if enabled {
+            Self::On
+        } else {
+            Self::Off
+        }
+    }
+}
+pub(crate) use hud::{HostDetails, Hud};
 pub struct LauncherUI {
+    pub(crate) hud: Hud,
     speed: connect::SpeedTest,
     profile_dirty: bool,
     pub recording: Option<ShortcutAction>,
@@ -177,6 +198,7 @@ impl LauncherUI {
             .unwrap_or_else(|_| vec![(0, 1920, 1080)]);
         Self {
             speed: Default::default(),
+            hud: Default::default(),
             profile_dirty: false,
             recording: None,
             binding_error: None,

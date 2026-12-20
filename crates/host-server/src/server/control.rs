@@ -45,6 +45,8 @@ impl RemoteWardHost {
                 let mut input_sequence = None;
                 let mut last_probe = (0, 0);
                 let mut next_resize = Instant::now();
+                let mut next_hud = Instant::now();
+                let mut hud = tokio::task::JoinSet::new();
                 while state.is_running.load(Ordering::Relaxed) {
                     if clip.is_some() && state.session_id.load(Ordering::Acquire) != clip_sid {
                         clip = None;
@@ -425,6 +427,68 @@ impl RemoteWardHost {
                                         );
                                     }
 
+                                    ControlMessage::HudProbe { screens, .. }
+                                        if is_authorized_session && Instant::now() >= next_hud =>
+                                    {
+                                        while hud.try_join_next().is_some() {}
+                                        if !hud.is_empty() {
+                                            continue;
+                                        }
+                                        next_hud = Instant::now() + Duration::from_millis(500);
+                                        let state = state.clone();
+                                        let socket = socket.clone();
+                                        hud.spawn(async move {
+                                            let monitors = if screens {
+                                                tokio::task::spawn_blocking(
+                                                    ScreenCaptureSession::enumerate_monitors,
+                                                )
+                                                .await
+                                                .ok()
+                                                .and_then(Result::ok)
+                                                .map(|v| {
+                                                    v.into_iter()
+                                                        .take(32)
+                                                        .map(|(_, w, h)| (w, h))
+                                                        .collect()
+                                                })
+                                            } else {
+                                                None
+                                            };
+                                            if state.session_id.load(Ordering::Acquire)
+                                                != active_sid
+                                            {
+                                                return;
+                                            }
+                                            let report = ControlMessage::HudReport {
+                                                session_id: active_sid,
+                                                monitors,
+                                                selected: state
+                                                    .target_monitor_index
+                                                    .load(Ordering::Acquire),
+                                                privacy: state
+                                                    .privacy_display_enabled
+                                                    .load(Ordering::Acquire),
+                                                video_kbps: super::supervisor::video_budget(&state),
+                                                fps: state.target_fps.load(Ordering::Relaxed),
+                                                cable: state
+                                                    .virtual_mic
+                                                    .lock()
+                                                    .as_ref()
+                                                    .filter(|mic| mic.ready())
+                                                    .map(|mic| {
+                                                        mic.device_name()
+                                                            .chars()
+                                                            .take(128)
+                                                            .collect()
+                                                    }),
+                                            };
+                                            if let Ok(bytes) = report.to_packet() {
+                                                let _ = socket
+                                                    .send_session(active_sid, &bytes, src)
+                                                    .await;
+                                            }
+                                        });
+                                    }
                                     ControlMessage::StreamProbe {
                                         sequence, limit, ..
                                     } if is_authorized_session => {

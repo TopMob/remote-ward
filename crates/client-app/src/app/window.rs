@@ -999,6 +999,9 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                 }
 
                 if !drew_frame {
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.clear([0., 0., 0., 1.]);
+                    }
                     self.suspend_video_input();
                 }
                 if self.renderer.is_some()

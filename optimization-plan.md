@@ -137,7 +137,9 @@
 
   Код · [virtual_display.rs#673](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/virtual_display.rs#L673) · [virtual_display.rs#1280](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/virtual_display.rs#L1280) · [supervisor.rs#504](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/supervisor.rs#L504) · [supervisor.rs#517](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/supervisor.rs#L517) · [control.rs#468](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/control.rs#L468)
 
-- [ ] **13 · P2 · Исключить показ рабочего стола предыдущего сеанса**
+- [x] **13 · P2 · Исключить показ рабочего стола предыдущего сеанса**
+
+  **Результат.** Проверены оба источника CPU/GPU. При выходе в лаунчер источник сбрасывается, ожидание нового потока рисует чёрный фон. При автоматическом восстановлении того же подключения кэш сохраняется. Проверки состояния и раскладки HUD изолированные.
 
   **По коду.** При выходе сбрасываются размеры, но рендерер сохраняет источник последнего кадра. Если до первого кадра другого компьютера рисуется уведомление об ожидании, вызывается повторная отрисовка последней текстуры. Затемнение под уведомлением полупрозрачное.
 

@@ -118,6 +118,27 @@ enum LastFrameSource {
     Gpu,
 }
 
+impl LastFrameSource {
+    fn leave_stream(&mut self, reconnect: bool) {
+        if !reconnect {
+            *self = Self::None;
+        }
+    }
+}
+
+#[test]
+fn launcher_forgets_video_but_reconnect_preserves_it() {
+    for source in [LastFrameSource::Gpu, LastFrameSource::Cpu] {
+        let mut current = source;
+        current.leave_stream(true);
+        assert_eq!(current, source);
+        current.leave_stream(false);
+        assert_eq!(current, LastFrameSource::None);
+        current.leave_stream(true);
+        assert_eq!(current, LastFrameSource::None);
+    }
+}
+
 pub struct D3D11Renderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -452,6 +473,10 @@ impl D3D11Renderer {
     }
 
     /// Обновление размеров SwapChain при изменении размера окна
+    pub fn leave_stream(&mut self, reconnect: bool) {
+        self.last_frame_source.leave_stream(reconnect);
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), windows::core::Error> {
         rebuild_target(
             &mut self.render_target,

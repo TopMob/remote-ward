@@ -804,7 +804,10 @@ impl RemoteWardClientApp {
         self.end_session("client_disconnected");
     }
 
-    fn teardown_session_keep_fullscreen(&mut self, reason: &'static str) {
+    fn teardown_session_keep_fullscreen(&mut self, reason: &'static str, reconnect: bool) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.leave_stream(reconnect);
+        }
         if let Some((flag, notify)) = self.pending_cancel.take() {
             flag.store(false, Ordering::SeqCst);
             notify.notify_waiters();
@@ -844,7 +847,7 @@ impl RemoteWardClientApp {
             return;
         };
         tracing::info!(%target, "starting bounded fullscreen auto-reconnect");
-        self.teardown_session_keep_fullscreen("client_auto_reconnect");
+        self.teardown_session_keep_fullscreen("client_auto_reconnect", true);
         let now = Instant::now();
         if let Some((_, ar)) = &mut self.auto_reconnect {
             if !ar.on_failure(now, fallback_error.clone()) {
@@ -859,7 +862,7 @@ impl RemoteWardClientApp {
 
     fn end_session(&mut self, reason: &'static str) {
         self.auto_reconnect = None;
-        self.teardown_session_keep_fullscreen(reason);
+        self.teardown_session_keep_fullscreen(reason, false);
         self.launcher_ui.retry_target = None;
         self.last_frame_size = (0, 0);
 
@@ -1057,7 +1060,7 @@ impl RemoteWardClientApp {
 
     fn reconnect_manually(&mut self) {
         if let Some((target, mut ar)) = self.auto_reconnect.take() {
-            self.teardown_session_keep_fullscreen("client_manual_reconnect");
+            self.teardown_session_keep_fullscreen("client_manual_reconnect", true);
             ar.trigger_now(Instant::now());
             self.auto_reconnect = Some((target, ar));
             return;

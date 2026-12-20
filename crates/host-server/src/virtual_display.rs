@@ -1287,8 +1287,23 @@ mod tests {
         assert!(mgr.disable_privacy_display().is_err());
         assert!(mgr.is_virtual_active());
         assert_eq!(state.removed_count.load(Ordering::Acquire), 0);
+        let server = crate::RemoteWardHost::new(crate::HostConfig::default()).state();
+        let mut retry = crate::server::supervisor::RestoreRetry::default();
+        let now = std::time::Instant::now();
+        retry.publish(&server, now, mgr.is_virtual_active(), true);
+        assert!(server.privacy_display_enabled.load(Ordering::Acquire));
+        assert!(server.restore_failed.load(Ordering::Acquire));
+        assert!(!retry.due(now, 0, true));
+        let next = now + std::time::Duration::from_secs(1);
+        assert!(!retry.due(next, 77, true));
+        assert!(retry.due(next, 0, true));
+        retry.publish(&server, next, true, true);
+        assert!(!retry.due(next + std::time::Duration::from_secs(1), 0, true));
         state.fail_restore.store(false, Ordering::Release);
         mgr.disable_privacy_display().unwrap();
+        retry.publish(&server, next, mgr.is_virtual_active(), false);
+        assert!(!server.privacy_display_enabled.load(Ordering::Acquire));
+        assert!(!server.restore_failed.load(Ordering::Acquire));
         assert_eq!(state.removed_count.load(Ordering::Acquire), 1);
     }
     #[test]

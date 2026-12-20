@@ -1,7 +1,7 @@
 mod control;
 mod discovery;
 mod session;
-mod supervisor;
+pub(crate) mod supervisor;
 use control::NackRequest;
 use parking_lot::{Mutex, RwLock};
 use session::*;
@@ -188,6 +188,7 @@ pub struct ServerState {
     pub target_monitor_index: Arc<AtomicU32>,
     pub local_cursor_enabled: Arc<AtomicBool>,
     pub host_audio_enabled: Arc<AtomicBool>,
+    pub restore_failed: AtomicBool,
     pub privacy_display_enabled: Arc<AtomicBool>,
     pub privacy_request: Arc<Mutex<Option<PrivacyDisplayRequest>>>,
     pub privacy_notify: Arc<tokio::sync::Notify>,
@@ -243,6 +244,7 @@ impl RemoteWardHost {
             target_monitor_index: Arc::new(AtomicU32::new(config.monitor_index)),
             local_cursor_enabled: Arc::new(AtomicBool::new(false)),
             host_audio_enabled: Arc::new(AtomicBool::new(true)),
+            restore_failed: AtomicBool::new(false),
             privacy_display_enabled: Arc::new(AtomicBool::new(false)),
             privacy_request: Arc::new(Mutex::new(None)),
             privacy_notify: Arc::new(tokio::sync::Notify::new()),

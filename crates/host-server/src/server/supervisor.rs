@@ -1,4 +1,34 @@
 use super::*;
+#[derive(Default)]
+pub(crate) struct RestoreRetry {
+    deadline: Option<Instant>,
+    failures: u32,
+}
+
+impl RestoreRetry {
+    pub(crate) fn due(&self, now: Instant, sid: u64, active: bool) -> bool {
+        active && sid == 0 && self.deadline.is_none_or(|t| now >= t)
+    }
+    pub(crate) fn publish(
+        &mut self,
+        state: &ServerState,
+        now: Instant,
+        active: bool,
+        failed: bool,
+    ) {
+        state
+            .privacy_display_enabled
+            .store(active, Ordering::Release);
+        state.restore_failed.store(failed, Ordering::Release);
+        if active && failed {
+            self.deadline = Some(now + Duration::from_secs(1 << self.failures.min(5)));
+            self.failures = self.failures.saturating_add(1);
+        } else {
+            *self = Self::default();
+        }
+    }
+}
+
 pub(super) struct Runtime {
     pub control_socket: Arc<core_transport::secure::Control>,
     pub video_socket: Arc<core_transport::secure::Media>,
@@ -381,6 +411,7 @@ impl RemoteWardHost {
         let control_socket_ack = Arc::clone(&control_socket);
         let virtual_display = Arc::new(parking_lot::Mutex::new(VirtualDisplayManager::default()));
 
+        let mut retry = RestoreRetry::default();
         let mut timer = None;
         loop {
             let should_stop = tokio::select! {
@@ -498,8 +529,11 @@ impl RemoteWardHost {
 
             // 0. Приватный виртуальный дисплей: запрос от клиента или авто-восстановление при отключении/таймауте
             let pending_privacy = supervisor_state.privacy_request.lock().take();
-            let need_auto_restore =
-                active_sid_now == 0 && virtual_display.lock().is_virtual_active();
+            let need_auto_restore = retry.due(
+                Instant::now(),
+                active_sid_now,
+                virtual_display.lock().is_virtual_active(),
+            );
 
             if need_auto_restore {
                 tracing::info!(
@@ -511,17 +545,31 @@ impl RemoteWardHost {
                 tokio::time::sleep(Duration::from_millis(50)).await;
 
                 let vd_clone = Arc::clone(&virtual_display);
-                if let Err(err) =
-                    tokio::task::spawn_blocking(move || vd_clone.lock().disable_privacy_display())
-                        .await
-                        .unwrap_or_else(|e| Err(format!("spawn_blocking: {e}")))
-                {
-                    tracing::error!("Ошибка авто-восстановления физических мониторов: {}", err);
+                let peer = supervisor_state.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    if peer.session_id.load(Ordering::Acquire) != 0 {
+                        return Ok(());
+                    }
+                    vd_clone.lock().disable_privacy_display()
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("spawn_blocking: {e}")));
+                let active = virtual_display.lock().is_virtual_active();
+                if let Err(err) = &result {
+                    tracing::error!(%err,"physical display restore failed");
                 }
-                supervisor_state
-                    .privacy_display_enabled
-                    .store(false, Ordering::SeqCst);
-                let restored_mon = resolve_physical_monitor_index(saved_physical_monitor).await;
+                retry.publish(
+                    &supervisor_state,
+                    Instant::now(),
+                    active,
+                    result.is_err()
+                        || (active && supervisor_state.restore_failed.load(Ordering::Acquire)),
+                );
+                let restored_mon = if active {
+                    0
+                } else {
+                    resolve_physical_monitor_index(saved_physical_monitor).await
+                };
                 supervisor_state
                     .target_monitor_index
                     .store(restored_mon, Ordering::SeqCst);
@@ -590,6 +638,12 @@ impl RemoteWardHost {
                     .await
                     .unwrap_or_else(|e| Err(format!("spawn_blocking failed: {e}")));
 
+                    if switch_res.is_ok() {
+                        supervisor_state
+                            .restore_failed
+                            .store(false, Ordering::Release);
+                        retry = RestoreRetry::default();
+                    }
                     let (target_mon, privacy_active, ack_error) = match switch_res {
                         Ok(true) => {
                             supervisor_state
@@ -994,9 +1048,8 @@ impl RemoteWardHost {
             })
             .await;
         }
-        self.state
-            .privacy_display_enabled
-            .store(false, Ordering::SeqCst);
+        let active = virtual_display.lock().is_virtual_active();
+        retry.publish(&self.state, Instant::now(), active, active);
         // Освобождаем последний отправитель video-sender канала (on_frame + sender_tx) до join.
         drop(on_frame);
         drop(sender_tx);

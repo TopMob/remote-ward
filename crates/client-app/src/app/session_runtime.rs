@@ -689,6 +689,7 @@ pub(super) async fn spawn_streaming_pipeline(
                                 monitors,
                                 selected,
                                 privacy,
+                                restore_failed,
                                 video_kbps,
                                 fps,
                                 cable,
@@ -704,7 +705,14 @@ pub(super) async fn spawn_streaming_pipeline(
                                 details.updated = Some(Instant::now());
                                 current_monitor_shared_ctrl.store(selected, Ordering::Relaxed);
                                 let mut guard = privacy_display_ctrl.lock();
-                                if let PrivacyDisplayState::Error(_, Some(known)) = &mut guard.0 {
+                                if restore_failed && privacy && guard.1.is_none() {
+                                    guard.0 = PrivacyDisplayState::from_ack(
+                                        true,
+                                        Some("Не удалось восстановить физические экраны".into()),
+                                    );
+                                } else if let PrivacyDisplayState::Error(_, Some(known)) =
+                                    &mut guard.0
+                                {
                                     *known = privacy;
                                 } else if guard.1.is_none() {
                                     guard.0 = PrivacyDisplayState::from_ack(privacy, None);

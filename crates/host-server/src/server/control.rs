@@ -578,6 +578,9 @@ impl RemoteWardHost {
                                                 selected: state
                                                     .target_monitor_index
                                                     .load(Ordering::Acquire),
+                                                restore_failed: state
+                                                    .restore_failed
+                                                    .load(Ordering::Acquire),
                                                 privacy: state
                                                     .privacy_display_enabled
                                                     .load(Ordering::Acquire),

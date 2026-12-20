@@ -127,7 +127,9 @@
 
   Код · [dxgi.rs#184](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-capture/src/dxgi.rs#L184) · [session.rs#346](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-capture/src/session.rs#L346) · [session.rs#427](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-capture/src/session.rs#L427) · [supervisor.rs#414](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/supervisor.rs#L414) · [supervisor.rs#700](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server/supervisor.rs#L700) · [health.rs#120](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/client-app/src/app/health.rs#L120)
 
-- [ ] **5 · P1 · Согласовать статус приватного режима с реальным состоянием мониторов**
+- [x] **5 · P1 · Согласовать статус приватного режима с реальным состоянием мониторов**
+
+  **Результат.** На подменном драйвере проверены ошибка восстановления, сохранение виртуального экрана, переподключение до следующей попытки и успешный повтор. Задержка растёт от 1 до 32 с. HUD версии 2 получает отдельный признак ошибки. Топология Windows не менялась.
 
   **По коду.** После отключения клиента менеджер виртуального дисплея при ошибке восстановления намеренно сохраняет виртуальный режим и снимок топологии. Супервизор регистрирует ошибку, затем безусловно выставляет `privacy_display_enabled = false` и начинает захват как после успеха. При длительном сбое без клиента возможны повторные остановки и старты захвата. Новый клиент между попытками может увидеть ошибочный статус.
 

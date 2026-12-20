@@ -381,6 +381,7 @@ pub enum ControlMessage {
         monitors: Option<Vec<(u32, u32)>>,
         selected: u32,
         privacy: bool,
+        restore_failed: bool,
         video_kbps: u32,
         fps: u32,
         cable: Option<String>,

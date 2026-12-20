@@ -303,122 +303,122 @@ impl RemoteWardHost {
                                         let injector = injector.clone();
                                         let paced_sender_ctrl = paced_sender_ctrl.clone();
                                         setup.spawn(async move {
-                                        let session_state = Arc::clone(&state);
-                                        let slot = Arc::clone(&control_video);
-                                        let request = hello.clone();
-                                        let association = socket.clone();
-                                        let release = injector.clone();
-                                        let negotiated_fps =
-                                            negotiate_client_fps(hello.target_fps, config_fps);
-                                        let prepared = tokio::task::spawn_blocking(move || {
-                                            if session_state.session_id.load(Ordering::Acquire) != active_sid {return Err("expired handshake");}
-                                            prepare_session(
-                                                &session_state,
-                                                &slot,
-                                                &request,
-                                                src,
-                                                (expected_token, |sid| {
-                                                    if active_sid != sid { release.release_all(); }
-                                                    association.activate(src, sid)
-                                                }),
-                                                negotiated_fps,
-                                                initial_limits,
-                                            )
-                                        })
-                                        .await;
-                                        let (new_sid, selected, real_w, real_h) = match prepared {
-                                            Ok(Ok(plan)) => plan,
-                                            Ok(Err(reason)) => {
-                                                tracing::warn!(stage = "host_handshake", reason,
-                                                    offered = ?hello.supported_codecs, preferred = ?hello.preferred_codec,
-                                                    width = hello.screen_width, height = hello.screen_height,
-                                                    fps = negotiated_fps, "ClientHello rejected");
-                                                if reason == "no common encoder" {
-                                                    let rejection = ControlMessage::Disconnect {
-                                                        session_id: 0,
-                                                        reason: "no_common_codec".into(),
-                                                    };
-                                                    if let Ok(bytes) = rejection.to_packet() {
-                                                        let _ = socket.send_to(&bytes, src).await;
-                                                    }
-                                                }
-                                                return;
-                                            }
-                                            Err(err) => {
-                                                tracing::error!(%err, "encoder setup failed");
-                                                return;
-                                            }
-                                        };
+                                            let session_state = Arc::clone(&state);
+                                            let slot = Arc::clone(&control_video);
+                                            let request = hello.clone();
+                                            let association = socket.clone();
+                                            let release = injector.clone();
+                                            let negotiated_fps =
+                                                negotiate_client_fps(hello.target_fps, config_fps);
+                                            let prepared = tokio::task::spawn_blocking(move || {
 
-                                        tracing::info!(
-                                            "Клиент подключился: {} (v{}) с адреса {} [session_id={}]",
-                                            hello.client_name,
-                                            hello.client_version,
-                                            src,
-                                            new_sid
-                                        );
-
-                                        // Синхронизируем инжектор ввода с координатами и разрешением активного монитора хоста
-                                        if real_w > 0 && real_h > 0 {
-                                            let mon_idx =
-                                                state.target_monitor_index.load(Ordering::Relaxed);
-                                            sync_injector_region_blocking(
-                                                &injector,
-                                                mon_idx,
-                                                state.display_width.load(Ordering::Relaxed),
-                                                state.display_height.load(Ordering::Relaxed),
-                                            )
+                                                prepare_session(
+                                                    &session_state,
+                                                    &slot,
+                                                    &request,
+                                                    src,
+                                                    (expected_token, active_sid, |sid| {
+                                                        if active_sid != sid { release.release_all(); }
+                                                        association.activate(src, sid)
+                                                    }),
+                                                    negotiated_fps,
+                                                    initial_limits,
+                                                )
+                                            })
                                             .await;
-                                        }
-
-                                        // Авто-согласование стратегии трансляции (UltraLAN, StandardWiFi, WanRemote)
-                                        let is_local_lan = src.ip().is_loopback()
-                                            || match src.ip() {
-                                                std::net::IpAddr::V4(ipv4) => ipv4.is_private(),
-                                                std::net::IpAddr::V6(_) => false,
+                                            let (new_sid, selected, real_w, real_h) = match prepared {
+                                                Ok(Ok(plan)) => plan,
+                                                Ok(Err(reason)) => {
+                                                    tracing::warn!(stage = "host_handshake", reason,
+                                                        offered = ?hello.supported_codecs, preferred = ?hello.preferred_codec,
+                                                        width = hello.screen_width, height = hello.screen_height,
+                                                        fps = negotiated_fps, "ClientHello rejected");
+                                                    if reason == "no common encoder" {
+                                                        let rejection = ControlMessage::Disconnect {
+                                                            session_id: 0,
+                                                            reason: "no_common_codec".into(),
+                                                        };
+                                                        if let Ok(bytes) = rejection.to_packet() {
+                                                            let _ = socket.send_to(&bytes, src).await;
+                                                        }
+                                                    }
+                                                    return;
+                                                }
+                                                Err(err) => {
+                                                    tracing::error!(%err, "encoder setup failed");
+                                                    return;
+                                                }
                                             };
 
-                                        let client_refresh_rate = hello.display_refresh_rate;
-
-                                        let strategy = if is_local_lan {
-                                            if negotiated_fps >= 90 || client_refresh_rate >= 90 {
-                                                core_protocol::StreamingStrategy::UltraLan
-                                            } else {
-                                                core_protocol::StreamingStrategy::StandardWifi
-                                            }
-                                        } else {
-                                            core_protocol::StreamingStrategy::WanRemote
-                                        };
-
-                                        tracing::info!(
-                                            "[АВТО-СТРАТЕГИЯ] Согласована стратегия: {:?} [FPS: {}, FastSync: {}, Кодек: {:?}]",
-                                            strategy, negotiated_fps, hello.supports_tearing, selected
-                                        );
-
-                                        if state.session_id.load(Ordering::Acquire) != new_sid {return;}
-                                        paced_sender_ctrl.set_target_fps(negotiated_fps);
-
-                                        let response = ControlMessage::ServerHello(ServerHello {
-                                            server_name: "remote-ward-host".into(),
-                                            server_version: "0.1.0".into(),
-                                            protocol_version: PROTOCOL_VERSION as u32,
-                                            session_id: new_sid,
-                                            selected_codec: selected,
-                                            strategy,
-                                            width: real_w,
-                                            height: real_h,
-                                            target_fps: negotiated_fps,
-                                            nack_enabled: hello.supports_nack,
-                                            video_port,
-                                        });
-
-                                        if let Ok(resp_bytes) = response.to_packet() {
-                                            let _ = socket.send_to(&resp_bytes, src).await;
                                             tracing::info!(
-                                                "Сессия установлена. Кодек: {:?}, адрес клиента: {}",
-                                                selected, src
+                                                "Клиент подключился: {} (v{}) с адреса {} [session_id={}]",
+                                                hello.client_name,
+                                                hello.client_version,
+                                                src,
+                                                new_sid
                                             );
-                                        }
+
+                                            // Синхронизируем инжектор ввода с координатами и разрешением активного монитора хоста
+                                            if real_w > 0 && real_h > 0 {
+                                                let mon_idx =
+                                                    state.target_monitor_index.load(Ordering::Relaxed);
+                                                sync_injector_region_blocking(
+                                                    &injector,
+                                                    mon_idx,
+                                                    state.display_width.load(Ordering::Relaxed),
+                                                    state.display_height.load(Ordering::Relaxed),
+                                                )
+                                                .await;
+                                            }
+
+                                            // Авто-согласование стратегии трансляции (UltraLAN, StandardWiFi, WanRemote)
+                                            let is_local_lan = src.ip().is_loopback()
+                                                || match src.ip() {
+                                                    std::net::IpAddr::V4(ipv4) => ipv4.is_private(),
+                                                    std::net::IpAddr::V6(_) => false,
+                                                };
+
+                                            let client_refresh_rate = hello.display_refresh_rate;
+
+                                            let strategy = if is_local_lan {
+                                                if negotiated_fps >= 90 || client_refresh_rate >= 90 {
+                                                    core_protocol::StreamingStrategy::UltraLan
+                                                } else {
+                                                    core_protocol::StreamingStrategy::StandardWifi
+                                                }
+                                            } else {
+                                                core_protocol::StreamingStrategy::WanRemote
+                                            };
+
+                                            tracing::info!(
+                                                "[АВТО-СТРАТЕГИЯ] Согласована стратегия: {:?} [FPS: {}, FastSync: {}, Кодек: {:?}]",
+                                                strategy, negotiated_fps, hello.supports_tearing, selected
+                                            );
+
+                                            if state.session_id.load(Ordering::Acquire) != new_sid {return;}
+                                            paced_sender_ctrl.set_target_fps(negotiated_fps);
+
+                                            let response = ControlMessage::ServerHello(ServerHello {
+                                                server_name: "remote-ward-host".into(),
+                                                server_version: "0.1.0".into(),
+                                                protocol_version: PROTOCOL_VERSION as u32,
+                                                session_id: new_sid,
+                                                selected_codec: selected,
+                                                strategy,
+                                                width: real_w,
+                                                height: real_h,
+                                                target_fps: negotiated_fps,
+                                                nack_enabled: hello.supports_nack,
+                                                video_port,
+                                            });
+
+                                            if let Ok(resp_bytes) = response.to_packet() {
+                                                let _ = socket.send_to(&resp_bytes, src).await;
+                                                tracing::info!(
+                                                    "Сессия установлена. Кодек: {:?}, адрес клиента: {}",
+                                                    selected, src
+                                                );
+                                            }
                                         });
                                     }
 

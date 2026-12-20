@@ -554,7 +554,7 @@ mod tests {
                 &slot,
                 &h,
                 src,
-                (42, |_| {}),
+                (42, 0, |_| {}),
                 60,
                 (Some(2000), StreamSize::Native)
             ),
@@ -567,13 +567,25 @@ mod tests {
                     &slot,
                     &h,
                     src,
-                    (42, |_| {}),
+                    (42, 0, |_| {}),
                     60,
                     (Some(invalid_rate), StreamSize::Native)
                 ),
                 Err("invalid video rate")
             );
         }
+        assert_eq!(
+            prepare_session(
+                &state,
+                &slot,
+                &h,
+                src,
+                (42, 99, |_| {}),
+                60,
+                (None, StreamSize::Native)
+            ),
+            Err("expired handshake")
+        );
         h.protocol_version += 1;
         assert_eq!(
             prepare_session(
@@ -581,7 +593,7 @@ mod tests {
                 &slot,
                 &h,
                 src,
-                (42, |_| {}),
+                (42, 0, |_| {}),
                 60,
                 (Some(2000), StreamSize::Native)
             ),
@@ -616,7 +628,7 @@ mod tests {
                     &slot,
                     &h,
                     src,
-                    (42, |_| {}),
+                    (42, 0, |_| {}),
                     clamped,
                     (Some(10_000), StreamSize::Native)
                 ),
@@ -638,7 +650,7 @@ mod tests {
                 &slot,
                 &h,
                 src,
-                (42, |_| {}),
+                (42, 0, |_| {}),
                 5,
                 (Some(10_000), StreamSize::Native)
             ),

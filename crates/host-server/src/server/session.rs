@@ -25,7 +25,7 @@ pub(super) fn prepare_session(
     video: &Mutex<Pipeline>,
     hello: &core_protocol::ClientHello,
     src: SocketAddr,
-    (expected_token, activate): (u64, impl FnOnce(u64)),
+    (expected_token, expected_session, activate): (u64, u64, impl FnOnce(u64)),
     fps: u32,
     (requested_rate, size): (Option<u32>, StreamSize),
 ) -> Result<(u64, VideoCodec, u32, u32), &'static str> {
@@ -53,6 +53,9 @@ pub(super) fn prepare_session(
     let _guard = state.session_lifecycle_lock.lock();
     if !state.is_running.load(Ordering::Acquire) {
         return Err("host stopping");
+    }
+    if state.session_id.load(Ordering::Acquire) != expected_session {
+        return Err("expired handshake");
     }
     let endpoint = *state.client_control_endpoint.read();
     let elapsed = state.last_client_activity.lock().elapsed();

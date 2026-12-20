@@ -1484,6 +1484,46 @@ mod receive_tests {
     }
 
     #[test]
+    fn whole_frame_reorder_through_packetizer() {
+        for base in [100u32, u32::MAX - 1] {
+            for size in [100, 2500] {
+                for sequence in [[0, 1, 2], [0, 2, 1]] {
+                    let mut r = core_transport::FrameReassembler::new(Duration::from_millis(50));
+                    let mut order = DecodeOrder::default();
+                    let mut actual = vec![];
+                    let now = Instant::now();
+                    for offset in sequence {
+                        let id = base.wrapping_add(offset);
+                        let packets = core_protocol::FramePacketizer::packetize_to_datagrams(
+                            7,
+                            id,
+                            0,
+                            offset == 0,
+                            &vec![9; size],
+                            1160,
+                        );
+                        for pkt in packets.iter().chain(&packets) {
+                            if let Some(frame) = r.process_packet(pkt).unwrap() {
+                                assert!(!order.receive(frame, now, |frame| {
+                                    actual.push(frame.frame_id);
+                                    false
+                                }));
+                            }
+                        }
+                    }
+                    assert_eq!(actual, [base, base.wrapping_add(1), base.wrapping_add(2)]);
+                    assert!(!order.expire(
+                        now + Duration::from_millis(17),
+                        decode_order_wait_budget(10_000),
+                        decode_order_missing_budget(60),
+                        false
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn reorder_repaired_reference_before_successor() {
         let mut order = DecodeOrder::default();
         let now = Instant::now();

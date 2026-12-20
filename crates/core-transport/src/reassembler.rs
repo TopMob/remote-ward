@@ -41,6 +41,8 @@ pub struct FrameReassembler {
     /// Очередь неполных кадров, строго отсортированная по frame_id
     pending_frames: BTreeMap<u32, PartialFrame>,
     max_frame_age: Duration,
+    delivered: Option<u32>,
+    completed: [Option<u32>; 16],
     latest_completed_frame_id: u32,
     last_completed_at: Option<Instant>,
     has_completed_any: bool,
@@ -78,6 +80,8 @@ impl FrameReassembler {
             missing_fragments: 0,
             retransmitted_fragments: 0,
             max_frame_age,
+            delivered: None,
+            completed: [None; 16],
             latest_completed_frame_id: 0,
             last_completed_at: None,
             has_completed_any: false,
@@ -179,6 +183,8 @@ impl FrameReassembler {
             self.recycle_frame_chunks(frame);
         }
         self.evict_ids.clear();
+        self.delivered = None;
+        self.completed.fill(None);
         self.has_completed_any = false;
         self.last_completed_at = None;
     }
@@ -263,7 +269,20 @@ impl FrameReassembler {
         }
     }
 
+    pub fn delivered_through(&mut self, frame_id: u32) {
+        if self
+            .delivered
+            .is_none_or(|old| is_newer_frame(frame_id, old))
+        {
+            self.delivered = Some(frame_id);
+        }
+    }
+
     fn finalize_completed_frame(&mut self, frame_id: u32, is_keyframe: bool, now: Instant) {
+        self.completed[frame_id as usize % 16] = Some(frame_id);
+        if is_keyframe {
+            self.delivered_through(frame_id);
+        }
         if !self.has_completed_any || is_newer_frame(frame_id, self.latest_completed_frame_id) {
             self.latest_completed_frame_id = frame_id;
             self.has_completed_any = true;
@@ -387,13 +406,22 @@ impl FrameReassembler {
                         now.saturating_duration_since(last) >= self.max_frame_age.saturating_mul(4)
                     });
                     if silence_expired {
+                        self.delivered = None;
+                        self.completed.fill(None);
                         self.has_completed_any = false;
                         self.last_completed_at = None;
                     } else {
                         if !is_newer_frame(frame_id, self.latest_completed_frame_id) {
-                            return Ok(false);
-                        }
-                        if !is_keyframe
+                            if !self
+                                .delivered
+                                .is_some_and(|last| is_newer_frame(frame_id, last))
+                                || self.latest_completed_frame_id.wrapping_sub(frame_id)
+                                    >= self.max_pending_frames as u32
+                                || self.completed[frame_id as usize % 16] == Some(frame_id)
+                            {
+                                return Ok(false);
+                            }
+                        } else if !is_keyframe
                             && frame_id.wrapping_sub(self.latest_completed_frame_id)
                                 > Self::MAX_FRAME_ID_JUMP
                         {

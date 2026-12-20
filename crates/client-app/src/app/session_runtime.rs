@@ -1214,6 +1214,9 @@ pub(super) async fn spawn_streaming_pipeline(
                                             recovery_epoch: active_epoch,
                                         })
                                     });
+                                if let Some(last) = order.last {
+                                    reassembler.delivered_through(last);
+                                }
                             }
 
                             Ok(None) => {

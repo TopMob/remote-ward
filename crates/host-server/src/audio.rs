@@ -261,30 +261,99 @@ impl AudioTx {
     }
 }
 
+const REORDER_WAIT: Duration = Duration::from_millis(10);
+struct PendingAudio {
+    seq: u32,
+    received: Instant,
+    len: usize,
+    bytes: [u8; MAX_OPUS_PACKET_BYTES],
+}
+
 #[derive(Default)]
 pub struct AudioRx {
+    pending: Vec<PendingAudio>,
     decoder: Option<opus::Decoder>,
     sid: u64,
     last: Option<u32>,
     pub concealed: u32,
 }
 impl AudioRx {
-    pub fn receive(&mut self, hdr: &DatagramHeader, data: &[u8], mut play: impl FnMut(&[u8])) {
+    pub fn receive(&mut self, hdr: &DatagramHeader, data: &[u8], play: impl FnMut(&[u8])) {
+        self.receive_at(hdr, data, Instant::now(), play);
+    }
+
+    fn receive_at(
+        &mut self,
+        hdr: &DatagramHeader,
+        data: &[u8],
+        now: Instant,
+        mut play: impl FnMut(&[u8]),
+    ) {
         if data.is_empty() || data.len() > MAX_OPUS_PACKET_BYTES {
             return;
         }
         if self.sid != hdr.get_session_id() {
+            self.pending.clear();
             self.sid = hdr.get_session_id();
             self.decoder = None;
             self.last = None;
         }
         let seq = hdr.get_frame_id();
-        if self
-            .last
-            .is_some_and(|last| !core_transport::is_newer_frame(seq, last))
-        {
-            return;
+        self.flush_due(now, &mut play);
+        if let Some(last) = self.last {
+            if !core_transport::is_newer_frame(seq, last)
+                || self.pending.iter().any(|p| p.seq == seq)
+            {
+                return;
+            }
+            let gap = seq.wrapping_sub(last) - 1;
+            if gap > MAX_PLC_FRAMES {
+                self.pending.clear();
+                self.decoder = None;
+            } else if gap > 0 {
+                let mut packet = PendingAudio {
+                    seq,
+                    received: now,
+                    len: data.len(),
+                    bytes: [0; MAX_OPUS_PACKET_BYTES],
+                };
+                packet.bytes[..data.len()].copy_from_slice(data);
+                self.pending.push(packet);
+                return;
+            }
         }
+        self.decode(seq, data, &mut play);
+        self.flush_due(now, &mut play);
+    }
+
+    pub fn pending_session(&self) -> Option<u64> {
+        (!self.pending.is_empty()).then_some(self.sid)
+    }
+
+    pub fn flush_due(&mut self, now: Instant, mut play: impl FnMut(&[u8])) {
+        while let Some(last) = self.last {
+            let Some((pos, head)) = self
+                .pending
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, p)| p.seq.wrapping_sub(last))
+            else {
+                break;
+            };
+            if head.seq != last.wrapping_add(1)
+                && self
+                    .pending
+                    .iter()
+                    .all(|p| now.saturating_duration_since(p.received) < REORDER_WAIT)
+            {
+                break;
+            }
+            let packet = self.pending.swap_remove(pos);
+            self.decode(packet.seq, &packet.bytes[..packet.len], &mut play);
+        }
+    }
+
+    fn decode(&mut self, seq: u32, data: &[u8], play: &mut impl FnMut(&[u8])) {
         if self.decoder.is_none() {
             self.decoder = opus::Decoder::new(48000, opus::Channels::Stereo).ok();
         }
@@ -510,6 +579,38 @@ mod tests {
     }
 
     #[test]
+    fn reorder_and_expire_both_audio_directions() {
+        for channel in [ChannelId::AudioHostToClient, ChannelId::AudioClientToHost] {
+            let mut tx = AudioTx::default();
+            let mut packets = Vec::new();
+            for i in 0..12 {
+                tx.send(
+                    7,
+                    channel,
+                    10000 * i,
+                    &sine_pcm_10ms(i as usize * 480, 440., 10000.),
+                    |pkt| packets.push(pkt.to_vec()),
+                );
+            }
+            let now = Instant::now();
+            let mut rx = AudioRx::default();
+            let mut count = 0;
+            for (idx, expected) in [(0, 1), (2, 1), (2, 1), (1, 3), (4, 3)] {
+                let (h, data) = DatagramHeader::parse(&packets[idx]).unwrap();
+                rx.receive_at(h, data, now, |_| count += 1);
+                assert_eq!(count, expected);
+            }
+            assert_eq!(rx.concealed, 0);
+            rx.flush_due(now + Duration::from_millis(9), |_| panic!("early PLC"));
+            rx.flush_due(now + REORDER_WAIT, |_| count += 1);
+            assert_eq!((count, rx.concealed), (5, 1));
+            let (h, data) = DatagramHeader::parse(&packets[11]).unwrap();
+            rx.receive_at(h, data, now + Duration::from_secs(2), |_| count += 1);
+            assert_eq!((count, rx.concealed), (6, 1));
+        }
+    }
+
+    #[test]
     fn audio_rx_plc_conceals_short_packet_gaps() {
         let mut tx = AudioTx::default();
         let mut rx = AudioRx::default();
@@ -533,6 +634,9 @@ mod tests {
             let (h, data) = DatagramHeader::parse(&packets[idx]).unwrap();
             rx.receive(h, data, |pcm| outputs.push(pcm.to_vec()));
         }
+        rx.flush_due(Instant::now() + REORDER_WAIT, |pcm| {
+            outputs.push(pcm.to_vec())
+        });
         assert_eq!(outputs.len(), 6, "PLC must synthesize the 2 missing frames");
         assert!(
             pcm_rms(&outputs[3]) > 1_000.0,

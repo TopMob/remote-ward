@@ -353,7 +353,17 @@ impl RemoteWardHost {
                 .spawn(move || {
                     let mut audio_rx=crate::audio::AudioRx::default();
                     let mut punch_buf = [0u8; 2048];
+                    let mut short_wait=false;
                     while state_punch.is_running.load(Ordering::Relaxed) {
+                        if let Some(sid)=audio_rx.pending_session(){
+                            let mic=state_punch.virtual_mic.lock();
+                            if let Some(mic)=mic.as_ref().filter(|_|sid==state_punch.session_id.load(Ordering::Acquire)){
+                                audio_rx.flush_due(Instant::now(),|pcm|mic.queue_pcm(pcm));
+                            } else {audio_rx=Default::default();}
+                        }
+                        let pending=audio_rx.pending_session().is_some();
+                        if pending!=short_wait && video_socket_punch.set_read_timeout(Duration::from_millis(if pending{5}else{200})).is_ok(){short_wait=pending;}
+
                         if let Ok((len, src)) = video_socket_punch.recv_from(&mut punch_buf) {
                             if len >= core_protocol::DatagramHeader::SIZE {
                                 if let Ok((hdr, payload)) =

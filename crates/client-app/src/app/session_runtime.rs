@@ -1146,6 +1146,16 @@ pub(super) async fn spawn_streaming_pipeline(
                     last_stats_sent = Instant::now();
                 }
 
+                if audio_rx.pending_session().is_some() {
+                    if !sound_rx.enabled.load(Ordering::Acquire) {
+                        audio_rx = Default::default();
+                    } else if let Some(player) = &audio_player_task {
+                        audio_rx.flush_due(Instant::now(), |pcm| player.queue_pcm(pcm));
+                        sound_rx
+                            .concealed
+                            .store(audio_rx.concealed, Ordering::Relaxed);
+                    }
+                }
                 match video_socket_task.recv_from(&mut buf) {
                     Ok((len, src)) => {
                         if src.ip() != host_ctrl_addr.ip() {

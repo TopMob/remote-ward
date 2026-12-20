@@ -274,6 +274,9 @@ pub struct Media {
     active: Active,
 }
 impl Media {
+    pub fn set_read_timeout(&self, timeout: Duration) -> io::Result<()> {
+        self.raw.set_read_timeout(Some(timeout))
+    }
     pub fn send_to(&self, data: &[u8], target: SocketAddr) -> io::Result<usize> {
         let peer = self
             .active

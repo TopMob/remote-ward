@@ -169,7 +169,9 @@
 
   Код · [audio_capture.rs#853](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/audio_capture.rs#L853) · [audio_capture.rs#905](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/audio_capture.rs#L905) · [audio_capture.rs#928](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/audio_capture.rs#L928) · [audio_capture.rs#453](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/audio_capture.rs#L453) · [audio_capture.rs#741](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/audio_capture.rs#L741) · [audio_capture.rs#152](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/audio_capture.rs#L152)
 
-- [ ] **11 · P2 · Упорядочивать пакеты Opus до маскировки потерь**
+- [x] **11 · P2 · Упорядочивать пакеты Opus до маскировки потерь**
+
+  **Результат.** На реальном кодеке Opus в обе стороны 0, 2, 1 теперь выдаёт 1, 0, 2 блока без замещения. На модельных часах потерянный пакет заменён через 10 мс, до срока замещений нет. Проверены дубликаты и длинная пауза. Приёмники обслуживают срок и при отсутствии следующего пакета.
 
   **Воспроизведено на Opus в обе стороны.** Для трёх синтетических пакетов по 10 мс с индексами 0, 1, 2 каждый вызов выдавал по одному звуковому блоку без замещений. В порядке 0, 2, 1 число блоков на вызов составило 1, 2, 0. При получении 2 декодер уже сгенерировал замену 1, а запоздалый оригинал отбросил. Проигрыватель буферизует уже декодированный звук, поэтому его запас не помогает восстановить порядок пакетов.
 

@@ -253,45 +253,26 @@ impl DecodeOrder {
 }
 
 struct RawFrameQueue {
-    state: parking_lot::Mutex<(std::collections::VecDeque<DecoderInput>, bool)>,
+    state: parking_lot::Mutex<(core_transport::ReferenceQueue<DecoderInput>, bool)>,
     notify: parking_lot::Condvar,
-    capacity: usize,
 }
-
 impl RawFrameQueue {
     fn new(capacity: usize) -> Self {
         Self {
-            state: parking_lot::Mutex::new((
-                std::collections::VecDeque::with_capacity(capacity),
-                false,
-            )),
+            state: parking_lot::Mutex::new((core_transport::ReferenceQueue::new(capacity), false)),
             notify: parking_lot::Condvar::new(),
-            capacity: capacity.max(1),
         }
     }
-
-    /// Push a reassembled frame using drop-oldest semantics.
-    /// An incoming keyframe supersedes all older queued frames; P-frame overflow
-    /// evicts the oldest queued frame and returns `true` so the receiver requests an IDR.
     fn push(&self, input: DecoderInput) -> bool {
         let mut guard = self.state.lock();
         if guard.1 {
             return false;
         }
-        let mut dropped_oldest = false;
-        if input.frame.is_keyframe {
-            guard.0.clear();
-        } else {
-            while guard.0.len() >= self.capacity {
-                guard.0.pop_front();
-                dropped_oldest = true;
-            }
-        }
-        guard.0.push_back(input);
+        let keyframe = input.frame.is_keyframe;
+        let broken = guard.0.push(input, keyframe, |_| {});
         self.notify.notify_one();
-        dropped_oldest
+        broken
     }
-
     fn pop_blocking(&self) -> Option<DecoderInput> {
         let mut guard = self.state.lock();
         loop {
@@ -1668,7 +1649,7 @@ mod receive_tests {
         assert!(order.expire(now + Duration::from_millis(17), wait, miss, false));
     }
     #[test]
-    fn raw_frame_queue_drops_oldest_on_overflow_and_idr_clears_backlog() {
+    fn raw_frame_queue_clears_broken_chain_before_idr() {
         let q = RawFrameQueue::new(2);
         let make = |fid: u32, keyframe: bool| DecoderInput {
             frame: core_transport::ReassembledFrame {
@@ -1682,9 +1663,10 @@ mod receive_tests {
         };
         assert!(!q.push(make(1, false)));
         assert!(!q.push(make(2, false)));
-        // 3rd P-frame overflows -> drops oldest (1), keeps (2, 3) and reports drop.
+
         assert!(q.push(make(3, false)));
-        // Incoming IDR clears stale backlog (2, 3) and is never dropped.
+        assert!(!q.push(make(4, false)));
+        assert!(q.state.lock().0.pop_front().is_none());
         assert!(!q.push(make(4, true)));
         let popped = q.pop_blocking().unwrap();
         assert_eq!(popped.frame.frame_id, 4);

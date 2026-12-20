@@ -82,7 +82,9 @@
 
   Код · [session_runtime.rs#89](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/client-app/src/app/session_runtime.rs#L89) · [reassembler.rs#580](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/core-transport/src/reassembler.rs#L580) · [sender.rs#19](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/core-transport/src/sender.rs#L19) · [sender.rs#421](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/core-transport/src/sender.rs#L421) · [session_runtime.rs#1005](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/client-app/src/app/session_runtime.rs#L1005)
 
-- [ ] **8 · P2 · Отбрасывать зависимые кадры после потери опорного кадра в обеих очередях**
+- [x] **8 · P2 · Отбрасывать зависимые кадры после потери опорного кадра в обеих очередях**
+
+  **Результат.** Проверены ёмкости 4 и 8. Переполнение теперь удаляет всю повреждённую цепочку, повторные P до IDR не ставятся в очередь. Новый IDR заменяет накопившиеся кадры. Проверены чтение до IDR и порядок после него.
 
   **Воспроизведено на очередях.** На хосте после добавления P4 в заполненную очередь [IDR0, P1, P2, P3] остаются P1–P4. IDR0 до отправителя и его кэша не дошёл. На клиенте при [IDR0, P1…P7] + P8 очередь просит IDR, но до его прихода первым извлекается P1. Сброс порядка приёма уже поставленные кадры не удаляет. Штатный тест клиента перед чтением сразу подаёт новый IDR.
 

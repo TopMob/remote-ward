@@ -1033,6 +1033,7 @@ pub(super) async fn spawn_streaming_pipeline(
                 if epoch != active_epoch {
                     active_epoch = epoch;
                     reassembler.set_expected_session_id(Some(session_id));
+                    raw_frame_queue_rx.state.lock().0.clear();
                     order = DecodeOrder::default();
                     window = ReceiveWindow::default();
                     latest_rx_frame_id = None;

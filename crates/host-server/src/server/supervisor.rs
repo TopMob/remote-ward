@@ -7,28 +7,6 @@ pub(super) struct Runtime {
     pub tasks: [tokio::task::JoinHandle<()>; 4],
     pub threads: [std::thread::JoinHandle<()>; 2],
 }
-// Single producer and consumer. Queue changes happen under one lock, so a
-// concurrent pop cannot cause a second eviction. The channel only wakes the sender.
-fn enqueue_latest<T>(queue: &mut std::collections::VecDeque<T>, value: T) -> Option<T> {
-    let evicted = if queue.len() == 4 {
-        queue.pop_front()
-    } else {
-        None
-    };
-    queue.push_back(value);
-    evicted
-}
-
-#[test]
-fn sender_keeps_four_latest_in_order() {
-    let mut q = std::collections::VecDeque::new();
-    for i in 0..4 {
-        assert_eq!(enqueue_latest(&mut q, i), None);
-    }
-    assert_eq!(enqueue_latest(&mut q, 4), Some(0));
-    assert_eq!(q, [1, 2, 3, 4]);
-}
-
 fn take_snapshot_request(keyframe: &AtomicBool, deferred: &AtomicBool) -> Option<bool> {
     let refresh = keyframe.swap(false, Ordering::AcqRel);
     let pending = deferred.swap(false, Ordering::AcqRel);
@@ -76,9 +54,9 @@ impl RemoteWardHost {
         const PACKET_POOL_CAPACITY: usize = 8;
         const PREALLOCATED_PACKETS_PER_FRAME: usize = 64;
         let (sender_tx, mut sender_rx) = tokio::sync::mpsc::channel::<()>(1);
-        let outgoing = Arc::new(Mutex::new(
-            std::collections::VecDeque::<OutgoingVideoFrame>::with_capacity(4),
-        ));
+        let outgoing = Arc::new(Mutex::new(core_transport::ReferenceQueue::<
+            OutgoingVideoFrame,
+        >::new(4)));
         let outgoing_worker = outgoing.clone();
         let (packet_pool_tx, packet_pool_rx) =
             std::sync::mpsc::sync_channel::<Vec<Vec<u8>>>(PACKET_POOL_CAPACITY);
@@ -233,8 +211,14 @@ impl RemoteWardHost {
                 Ordering::Relaxed,
             );
             output_state.frame_counter.fetch_add(1, Ordering::Relaxed);
-            let old = enqueue_latest(
-                &mut outgoing.lock(),
+            let mut queue = outgoing.lock();
+            if !unit.generation.is_active()
+                || output_state.session_id.load(Ordering::Acquire) != unit.session_id
+            {
+                let _ = packet_pool_tx_capture.try_send(packets);
+                return false;
+            }
+            let broken = queue.push(
                 OutgoingVideoFrame {
                     generation: unit.generation,
                     session_id: unit.session_id,
@@ -243,13 +227,16 @@ impl RemoteWardHost {
                     packets,
                     target_addr,
                 },
+                unit.keyframe,
+                |old| {
+                    let _ = packet_pool_tx_capture.try_send(old.packets);
+                },
             );
-            if let Some(old) = old {
-                let _ = packet_pool_tx_capture.try_send(old.packets);
-                if !unit.keyframe {
-                    output_state.force_keyframe.store(true, Ordering::Release);
-                    output_state.keyframe_notify.notify_one();
-                }
+            drop(queue);
+            if broken {
+                output_state.force_keyframe.store(true, Ordering::Release);
+                output_state.keyframe_notify.notify_one();
+                return false;
             }
             !matches!(
                 tx.try_send(()),

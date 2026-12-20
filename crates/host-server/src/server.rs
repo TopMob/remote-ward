@@ -190,6 +190,7 @@ pub struct ServerState {
     pub privacy_notify: Arc<tokio::sync::Notify>,
     pub keyframe_notify: Arc<tokio::sync::Notify>,
     pub virtual_mic: Arc<Mutex<Option<crate::mic_output::VirtualMicPlayer>>>,
+    pub video_packets_sent_window: AtomicU32,
     pub congestion: Arc<RwLock<CongestionController>>,
 }
 
@@ -243,6 +244,7 @@ impl RemoteWardHost {
             privacy_notify: Arc::new(tokio::sync::Notify::new()),
             keyframe_notify: Arc::new(tokio::sync::Notify::new()),
             virtual_mic: Arc::new(Mutex::new(None)),
+            video_packets_sent_window: AtomicU32::new(0),
             congestion,
         });
 

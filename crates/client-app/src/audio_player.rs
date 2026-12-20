@@ -309,7 +309,7 @@ unsafe fn init_endpoint(
         wBitsPerSample: 16,
         cbSize: 0,
     };
-    let buffer_duration = 300_000i64; // 30 мс
+    let buffer_duration = 600_000i64; // 60 мс — вмещает адаптивный запас Playback (20..60 мс)
     let autoconvert_flags =
         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
 
@@ -363,6 +363,7 @@ unsafe fn init_endpoint(
         }
     }
 
+    host_server::audio::disable_session_ducking(&audio_client, "audio-player", true);
     let buffer_frame_count = audio_client.GetBufferSize()?;
     let render_client: IAudioRenderClient = audio_client.GetService()?;
     audio_client.Start()?;

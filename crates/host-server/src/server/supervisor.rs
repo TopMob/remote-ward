@@ -110,12 +110,19 @@ impl RemoteWardHost {
                                 let _ = packet_pool_tx.try_send(frame.packets);
                                 continue;
                             }
-                            if let Err(e) = paced_sender_worker.send_frame_packets(
+                            match paced_sender_worker.send_frame_packets(
                                 frame.frame_id,
                                 &frame.packets[..frame.packet_count],
                                 frame.target_addr,
                             ) {
-                                tracing::warn!("Ошибка отправки видеопакетов: {:?}", e);
+                                Ok(()) => {
+                                    sender_state
+                                        .video_packets_sent_window
+                                        .fetch_add(frame.packet_count as u32, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    tracing::warn!("Ошибка отправки видеопакетов: {:?}", e);
+                                }
                             }
                             let _ = packet_pool_tx.try_send(frame.packets);
                         }

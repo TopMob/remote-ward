@@ -463,13 +463,17 @@ impl RemoteWardHost {
                                         if !packet_loss_rate.is_finite() {
                                             continue;
                                         }
-                                        // Полноценная динамическая ABR-адаптация через CongestionController (EWMA RTT + AIMD + NACK)
+                                        // Полноценная динамическая ABR-адаптация через CongestionController (EWMA RTT + AIMD + нормированный NACK)
+                                        let sent_packets = state
+                                            .video_packets_sent_window
+                                            .swap(0, Ordering::Relaxed);
                                         let (new_bitrate, want_keyframe) = {
                                             let mut cc = state.congestion.write();
-                                            let rate = cc.update_feedback_with_repairs(
+                                            let rate = cc.update_feedback_with_packet_stats(
                                                 rtt_us,
                                                 packet_loss_rate,
                                                 nack_sent_count,
+                                                sent_packets,
                                             );
                                             (rate, cc.take_keyframe_request())
                                         };

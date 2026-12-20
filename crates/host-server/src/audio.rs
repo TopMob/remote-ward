@@ -4,9 +4,56 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 const SAMPLES: usize = 480 * 2;
-const KBPS: u32 = 96;
+const KBPS: u32 = 160;
+const MAX_OPUS_PACKET_BYTES: usize = 1024;
+const MAX_PLC_FRAMES: u32 = 3;
 // Include IP/UDP, media header and space for authentication, at 100 packets/s.
 pub const WIRE_KBPS: u32 = KBPS + (48 + DatagramHeader::SIZE as u32 + 32) * 8 / 10 + 1;
+
+/// Отключает системное приглушение громкости (Windows Communications Ducking)
+/// для аудиосессии WASAPI и при желании логирует текущий уровень громкости/mute в микшере.
+///
+/// # Safety
+/// `audio_client` должен быть уже инициализирован (`IAudioClient::Initialize`).
+pub unsafe fn disable_session_ducking(
+    audio_client: &windows::Win32::Media::Audio::IAudioClient,
+    label: &str,
+    log_volume: bool,
+) {
+    use windows::core::Interface;
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::Media::Audio::{
+        IAudioSessionControl, IAudioSessionControl2, ISimpleAudioVolume,
+    };
+
+    match audio_client.GetService::<IAudioSessionControl>() {
+        Ok(ctrl) => match ctrl.cast::<IAudioSessionControl2>() {
+            Ok(ctrl2) => {
+                if let Err(e) = ctrl2.SetDuckingPreference(BOOL::from(true)) {
+                    tracing::warn!(%e, "[WASAPI] Не удалось отключить ducking для {label}");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(%e, "[WASAPI] IAudioSessionControl2 недоступен для {label}");
+            }
+        },
+        Err(e) => {
+            tracing::warn!(%e, "[WASAPI] IAudioSessionControl недоступен для {label}");
+        }
+    }
+
+    if log_volume {
+        if let Ok(vol) = audio_client.GetService::<ISimpleAudioVolume>() {
+            let master = vol.GetMasterVolume().ok();
+            let muted = vol.GetMute().ok().map(|b| b.as_bool());
+            tracing::info!(
+                master_volume = ?master,
+                muted = ?muted,
+                "[WASAPI] Уровень сессии {label}"
+            );
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Playback {
@@ -80,8 +127,16 @@ impl Playback {
         let count = ((frames as u64 * rate).saturating_sub(self.phase))
             .div_ceil(step)
             .min(available as u64);
-        // Fade only when both queues are low, never just because WASAPI has space.
-        let fade = if buffered <= 480 && count < u64::from(available) {
+        // Fade only when total buffered audio is low (<= 10 ms), our queue ran dry,
+        // and the hardware buffer is nearly empty (<= 5 ms) — never on normal playback or startup.
+        let padding_48k = u64::from(padding) * 48_000 / rate;
+        let will_consume = (self.phase + count * step) / rate;
+        let fade = if !starting
+            && buffered <= 480
+            && padding_48k <= 240
+            && will_consume >= frames as u64
+            && count < u64::from(available)
+        {
             (rate / 500).max(1)
         } else {
             0
@@ -133,9 +188,12 @@ impl AudioTx {
         if sid == 0 {
             return;
         }
-        if sid != self.sid || ts.saturating_sub(self.last_us) > 50_000 {
+        if sid != self.sid {
             self.restart();
             self.sid = sid;
+        } else if ts.saturating_sub(self.last_us) > 50_000 {
+            // Discard stale partial PCM after silence without tearing down the Opus encoder.
+            self.pcm.clear();
         }
         self.last_us = ts;
         if self.encoder.is_none() {
@@ -143,7 +201,7 @@ impl AudioTx {
                 opus::Encoder::new(48000, opus::Channels::Stereo, opus::Application::LowDelay)
                     .and_then(|mut e| {
                         e.set_bitrate(opus::Bitrate::Bits(KBPS as i32 * 1000))?;
-                        e.set_vbr(false)?;
+                        e.set_vbr(true)?;
                         Ok(e)
                     });
             match result {
@@ -162,7 +220,7 @@ impl AudioTx {
             if self.pcm.len() != SAMPLES {
                 continue;
             }
-            let mut buf = [0; 512];
+            let mut buf = [0; DatagramHeader::SIZE + MAX_OPUS_PACKET_BYTES];
             let encoded = self
                 .encoder
                 .as_mut()
@@ -187,7 +245,7 @@ pub struct AudioRx {
 }
 impl AudioRx {
     pub fn receive(&mut self, hdr: &DatagramHeader, data: &[u8], mut play: impl FnMut(&[u8])) {
-        if data.is_empty() || data.len() > 512 {
+        if data.is_empty() || data.len() > MAX_OPUS_PACKET_BYTES {
             return;
         }
         if self.sid != hdr.get_session_id() {
@@ -207,6 +265,16 @@ impl AudioRx {
         }
         let mut pcm = [0i16; SAMPLES];
         if let Some(decoder) = self.decoder.as_mut() {
+            if let Some(last) = self.last {
+                let gap = seq.wrapping_sub(last).saturating_sub(1);
+                if (1..=MAX_PLC_FRAMES).contains(&gap) {
+                    for _ in 0..gap {
+                        if matches!(decoder.decode(&[], &mut pcm, false), Ok(480)) {
+                            play(bytemuck::cast_slice(&pcm));
+                        }
+                    }
+                }
+            }
             if matches!(decoder.decode(data, &mut pcm, false), Ok(480)) {
                 self.last = Some(seq);
                 play(bytemuck::cast_slice(&pcm));
@@ -226,7 +294,7 @@ mod tests {
             for chunk in [42; SAMPLES * 4].chunks(320) {
                 tx.send(7, channel, 0, chunk, |packet| {
                     let (h, data) = DatagramHeader::parse(packet).unwrap();
-                    assert_eq!(data.len(), 120);
+                    assert!(!data.is_empty() && data.len() <= MAX_OPUS_PACKET_BYTES);
                     assert_eq!(h.get_channel().unwrap(), channel);
                     rx.receive(h, data, |pcm| {
                         assert_eq!(pcm.len(), 1920);
@@ -290,6 +358,10 @@ mod tests {
         q.extend([1; 960]);
         b.render(&mut q, 3000, 48, 48000, now);
         assert_eq!(b.samples.back(), Some(&0));
+        // When hardware still holds 10 ms (480 frames), draining a tiny queue must not fade to 0.
+        q.extend([1; 480]);
+        b.render(&mut q, 3000, 480, 48000, now);
+        assert_eq!(b.samples.back(), Some(&1));
         q.extend([1; 9600]);
         assert!(b.render(&mut q, 3000, 480, 48000, now) < 2400);
     }
@@ -314,5 +386,113 @@ mod tests {
             );
         }
         assert_eq!(played, 3);
+    }
+
+    fn sine_pcm_10ms(start_frame: usize, freq_hz: f64, amp: f64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(SAMPLES * 2);
+        for i in 0..480 {
+            let t = (start_frame + i) as f64 / 48_000.0;
+            let sample = (2.0 * std::f64::consts::PI * freq_hz * t).sin() * amp;
+            let s = sample.round() as i16;
+            out.extend_from_slice(&s.to_le_bytes());
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    fn pcm_rms(bytes: &[u8]) -> f64 {
+        let samples: &[i16] = bytemuck::cast_slice(bytes);
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        (sum_sq / samples.len() as f64).sqrt()
+    }
+
+    #[test]
+    fn preserves_signal_level_across_silence_gap_without_recreating_encoder() {
+        let mut tx = AudioTx::default();
+        let mut rx = AudioRx::default();
+        let mut decoded = Vec::new();
+        let mut input_rms_sum = 0.0;
+        for f in 0..6 {
+            let pcm = sine_pcm_10ms(f * 480, 440.0, 10_000.0);
+            input_rms_sum += pcm_rms(&pcm);
+            tx.send(
+                1,
+                ChannelId::AudioHostToClient,
+                f as u64 * 10_000,
+                &pcm,
+                |pkt| {
+                    let (h, data) = DatagramHeader::parse(pkt).unwrap();
+                    rx.receive(h, data, |out| decoded.extend_from_slice(out));
+                },
+            );
+        }
+        let enc_ptr = tx.encoder.as_ref().unwrap() as *const opus::Encoder;
+        // Simulate a 100 ms silence gap with a trailing partial sample.
+        let tail = vec![0u8; 40];
+        let mut after_gap = sine_pcm_10ms(6 * 480, 440.0, 10_000.0);
+        tx.send(1, ChannelId::AudioHostToClient, 200_000, &tail, |_| {});
+        assert!(tx.pcm.len() == 20);
+        tx.send(
+            1,
+            ChannelId::AudioHostToClient,
+            300_000,
+            &after_gap,
+            |pkt| {
+                let (h, data) = DatagramHeader::parse(pkt).unwrap();
+                rx.receive(h, data, |out| decoded.extend_from_slice(out));
+            },
+        );
+        assert_eq!(
+            tx.encoder.as_ref().unwrap() as *const opus::Encoder,
+            enc_ptr,
+            "silence gap must not recreate the Opus encoder"
+        );
+        // Check steady-state RMS ratio (skipping initial codec ramp-up frame).
+        after_gap.clear();
+        let steady = &decoded[SAMPLES * 2 * 2..];
+        let avg_in_rms = input_rms_sum / 6.0;
+        let out_rms = pcm_rms(steady);
+        assert!(
+            out_rms > avg_in_rms * 0.85 && out_rms < avg_in_rms * 1.15,
+            "unexpected audio attenuation: in_rms={avg_in_rms:.1}, out_rms={out_rms:.1}"
+        );
+    }
+
+    #[test]
+    fn audio_rx_plc_conceals_short_packet_gaps() {
+        let mut tx = AudioTx::default();
+        let mut rx = AudioRx::default();
+        let mut packets = Vec::new();
+        for f in 0..6 {
+            let pcm = sine_pcm_10ms(f * 480, 440.0, 10_000.0);
+            tx.send(
+                9,
+                ChannelId::AudioHostToClient,
+                f as u64 * 10_000,
+                &pcm,
+                |pkt| {
+                    packets.push(pkt.to_vec());
+                },
+            );
+        }
+        assert_eq!(packets.len(), 6);
+        let mut outputs = Vec::new();
+        // Deliver frames 0, 1, 2, skip 3 and 4, then deliver 5.
+        for idx in [0, 1, 2, 5] {
+            let (h, data) = DatagramHeader::parse(&packets[idx]).unwrap();
+            rx.receive(h, data, |pcm| outputs.push(pcm.to_vec()));
+        }
+        assert_eq!(outputs.len(), 6, "PLC must synthesize the 2 missing frames");
+        assert!(
+            pcm_rms(&outputs[3]) > 1_000.0,
+            "PLC frame 3 must not be silence"
+        );
+        assert!(
+            pcm_rms(&outputs[4]) > 1_000.0,
+            "PLC frame 4 must not be silence"
+        );
     }
 }

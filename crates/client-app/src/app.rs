@@ -151,6 +151,30 @@ impl DecodedFrameQueue {
     }
 }
 
+const DECODE_ORDER_MAX_PENDING: usize = 6;
+const RAW_FRAME_QUEUE_CAPACITY: usize = 8;
+
+/// Адаптивное окно ожидания пропущенного кадра в `DecodeOrder` по текущему RTT.
+#[inline]
+fn decode_order_wait_budget(rtt_us: u32) -> Duration {
+    let rtt_ms = (rtt_us / 1000) as u64;
+    Duration::from_millis((rtt_ms.saturating_mul(2).saturating_add(10)).clamp(20, 50))
+}
+
+/// Короткий порог раннего сброса, когда пропущенный кадр отсутствует в сборщике `FrameReassembler`.
+#[inline]
+fn decode_order_missing_budget(target_fps: u32) -> Duration {
+    let frame_ms = 1000 / u64::from(target_fps.max(1));
+    Duration::from_millis(frame_ms.clamp(12, 25))
+}
+
+/// Адаптивный интервал между повторными запросами ключевого кадра (`RequestKeyframe`).
+#[inline]
+fn keyframe_request_cooldown(rtt_us: u32) -> Duration {
+    let rtt_ms = (rtt_us / 1000) as u64;
+    Duration::from_millis((rtt_ms.saturating_mul(2).saturating_add(30)).clamp(60, 200))
+}
+
 #[derive(Default)]
 struct DecodeOrder {
     last: Option<u32>,
@@ -159,11 +183,26 @@ struct DecodeOrder {
 }
 
 impl DecodeOrder {
-    fn expire(&mut self, now: Instant) -> bool {
-        if self
-            .gap_since
-            .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(50))
-        {
+    fn next_expected(&self) -> Option<u32> {
+        self.last.map(|last| last.wrapping_add(1))
+    }
+
+    fn expire(
+        &mut self,
+        now: Instant,
+        wait_budget: Duration,
+        missing_budget: Duration,
+        next_is_pending: bool,
+    ) -> bool {
+        let Some(since) = self.gap_since else {
+            return false;
+        };
+        let limit = if next_is_pending {
+            wait_budget
+        } else {
+            wait_budget.min(missing_budget)
+        };
+        if now.duration_since(since) >= limit {
             *self = Self::default();
             return true;
         }
@@ -202,7 +241,7 @@ impl DecodeOrder {
         }
         if self.pending.is_empty() {
             self.gap_since = None;
-        } else if self.pending.len() >= 8 {
+        } else if self.pending.len() >= DECODE_ORDER_MAX_PENDING {
             *self = Self::default();
             return true;
         } else {
@@ -1388,7 +1427,127 @@ mod receive_tests {
             ));
         }
         assert_eq!(out, [10, 11, 12]);
-        assert!(order.expire(now + Duration::from_millis(51)));
+        assert!(order.expire(
+            now + Duration::from_millis(51),
+            Duration::from_millis(50),
+            Duration::from_millis(16),
+            true,
+        ));
+    }
+
+    #[test]
+    fn pipeline_reorder_burst_and_loss_recovery_without_queue_overflow() {
+        use core_protocol::FramePacketizer;
+        let mut reassembler = core_transport::FrameReassembler::new(Duration::from_millis(100));
+        reassembler.set_expected_session_id(Some(7));
+        let mut order = DecodeOrder::default();
+        let raw_q = RawFrameQueue::new(RAW_FRAME_QUEUE_CAPACITY);
+        let now = Instant::now();
+        let mut need_idr = false;
+
+        let make = |fid: u32, key: bool| {
+            FramePacketizer::packetize_to_datagrams(
+                7,
+                fid,
+                fid as u64 * 16_000,
+                key,
+                &[fid as u8; 16],
+                8,
+            )
+        };
+
+        // Frame 10 (IDR) arrives out of order (packet 1 before packet 0).
+        let f10 = make(10, true);
+        assert!(reassembler.process_packet(&f10[1]).unwrap().is_none());
+        let done10 = reassembler.process_packet(&f10[0]).unwrap().unwrap();
+        need_idr |= order.receive(done10, now, |frame| {
+            raw_q.push(DecoderInput {
+                frame,
+                recovery_epoch: 0,
+            })
+        });
+        assert!(!need_idr);
+
+        // Frame 11 loses packet 0 initially (remains pending in FrameReassembler).
+        let f11 = make(11, false);
+        assert!(reassembler.process_packet(&f11[1]).unwrap().is_none());
+        assert!(reassembler.is_frame_pending(11));
+
+        // Frames 12..=16 arrive completely before frame 11 is repaired.
+        for fid in 12..=16 {
+            let pkts = make(fid, false);
+            assert!(reassembler.process_packet(&pkts[1]).unwrap().is_none());
+            let done = reassembler.process_packet(&pkts[0]).unwrap().unwrap();
+            need_idr |= order.receive(done, now, |frame| {
+                raw_q.push(DecoderInput {
+                    frame,
+                    recovery_epoch: 0,
+                })
+            });
+            assert!(!need_idr);
+        }
+        assert_eq!(order.next_expected(), Some(11));
+        assert_eq!(order.pending.len(), 5);
+
+        // Still within RTT-adapted wait budget when frame 11 is actively pending.
+        assert!(!order.expire(
+            now + Duration::from_millis(18),
+            decode_order_wait_budget(5_000),
+            decode_order_missing_budget(60),
+            reassembler.is_frame_pending(11),
+        ));
+
+        // NACK retransmit delivers packet 0 of frame 11 -> flushes 11..=16 without overflowing RawFrameQueue.
+        let done11 = reassembler.process_packet(&f11[0]).unwrap().unwrap();
+        need_idr |= order.receive(done11, now, |frame| {
+            raw_q.push(DecoderInput {
+                frame,
+                recovery_epoch: 0,
+            })
+        });
+        assert!(!need_idr, "aligned queues must not overflow or request IDR");
+        assert!(order.pending.is_empty());
+
+        let mut decoded_ids = Vec::new();
+        for _ in 0..7 {
+            decoded_ids.push(raw_q.pop_blocking().unwrap().frame.frame_id);
+        }
+        assert_eq!(decoded_ids, [10, 11, 12, 13, 14, 15, 16]);
+    }
+
+    #[test]
+    fn missing_frame_expires_faster_than_pending_and_adapts_to_rtt() {
+        assert_eq!(decode_order_wait_budget(2_000), Duration::from_millis(20));
+        assert_eq!(decode_order_wait_budget(10_000), Duration::from_millis(30));
+        assert_eq!(decode_order_wait_budget(40_000), Duration::from_millis(50));
+        assert_eq!(decode_order_missing_budget(60), Duration::from_millis(16));
+        assert_eq!(decode_order_missing_budget(120), Duration::from_millis(12));
+        assert_eq!(decode_order_missing_budget(30), Duration::from_millis(25));
+        assert_eq!(keyframe_request_cooldown(5_000), Duration::from_millis(60));
+        assert_eq!(
+            keyframe_request_cooldown(40_000),
+            Duration::from_millis(110)
+        );
+        assert_eq!(
+            keyframe_request_cooldown(120_000),
+            Duration::from_millis(200)
+        );
+
+        let mut order = DecodeOrder::default();
+        let now = Instant::now();
+        let frame = |id: u32, key: bool| core_transport::ReassembledFrame {
+            frame_id: id,
+            session_id: 1,
+            timestamp_us: 0,
+            data: vec![],
+            is_keyframe: key,
+        };
+        assert!(!order.receive(frame(1, true), now, |_| false));
+        assert!(!order.receive(frame(3, false), now, |_| false));
+        let wait = decode_order_wait_budget(25_000); // 50 ms
+        let miss = decode_order_missing_budget(60); // 16 ms
+        assert!(!order.expire(now + Duration::from_millis(17), wait, miss, true));
+        assert!(order.expire(now + Duration::from_millis(17), wait, miss, false));
     }
     #[test]
     fn raw_frame_queue_drops_oldest_on_overflow_and_idr_clears_backlog() {

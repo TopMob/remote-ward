@@ -232,6 +232,11 @@ impl FrameReassembler {
         (missing, repaired, expected)
     }
 
+    /// Проверяет, собирается ли указанный кадр сейчас в `pending_frames`.
+    pub fn is_frame_pending(&self, frame_id: u32) -> bool {
+        self.pending_frames.contains_key(&frame_id)
+    }
+
     fn evict_for_capacity(&mut self) {
         self.cleanup_stale_frames();
         if self.pending_frames.len() >= self.max_pending_frames {

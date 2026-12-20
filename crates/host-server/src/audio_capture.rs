@@ -618,8 +618,8 @@ impl WasapiAudioCapture {
                     enumerator.GetDefaultAudioEndpoint(eRender, eConsole)
                 }
                 CaptureSource::Microphone => enumerator
-                    .GetDefaultAudioEndpoint(eCapture, eCommunications)
-                    .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)),
+                    .GetDefaultAudioEndpoint(eCapture, eConsole)
+                    .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications)),
             };
             let device = match device_res {
                 Ok(d) => d,

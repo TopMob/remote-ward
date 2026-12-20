@@ -469,6 +469,7 @@ impl VirtualMicPlayer {
             }
             drop(_mix_guard);
 
+            crate::audio::disable_session_ducking(&audio_client, "virtual-mic", false);
             let buffer_frames = audio_client
                 .GetBufferSize()
                 .map_err(|e| format!("GetBufferSize: {e}"))?;

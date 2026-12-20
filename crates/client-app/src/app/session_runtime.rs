@@ -191,7 +191,7 @@ pub(super) fn start_decoder(
     let buf_pool_tx_session = buf_pool_tx.clone();
     let frame_queue = Arc::new(DecodedFrameQueue::new(2, buf_pool_tx.clone()));
     let frame_queue_dec = Arc::clone(&frame_queue);
-    let raw_frame_queue = Arc::new(RawFrameQueue::new(4));
+    let raw_frame_queue = Arc::new(RawFrameQueue::new(RAW_FRAME_QUEUE_CAPACITY));
     let raw_frame_queue_dec = Arc::clone(&raw_frame_queue);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
 
@@ -933,8 +933,17 @@ pub(super) async fn spawn_streaming_pipeline(
                     nack_sent_window = 0;
                     need_idr = true;
                 }
-                need_idr |= order.expire(Instant::now());
-                if need_idr && last_idr_request.elapsed() >= Duration::from_millis(200) {
+                let rtt_us = current_rtt_stats.load(Ordering::Relaxed);
+                let next_is_pending = order
+                    .next_expected()
+                    .is_some_and(|fid| reassembler.is_frame_pending(fid));
+                need_idr |= order.expire(
+                    Instant::now(),
+                    decode_order_wait_budget(rtt_us),
+                    decode_order_missing_budget(target_fps),
+                    next_is_pending,
+                );
+                if need_idr && last_idr_request.elapsed() >= keyframe_request_cooldown(rtt_us) {
                     let _ = control_cmd_tx_rx.send(ControlMessage::RequestKeyframe {
                         session_id,
                         reason: core_protocol::KeyframeReason::PacketLoss,
@@ -966,20 +975,17 @@ pub(super) async fn spawn_streaming_pipeline(
                         gaps,
                         missing = packets_lost_window,
                         repaired = repaired_pkts,
+                        nack_reqs = nack_sent_window,
                         expected = total_pkts,
                         jitter_us = window.jitter_us,
                         "video receive"
                     );
-                    let effective_lost = packets_lost_window
-                        .saturating_add(repaired_pkts)
-                        .min(total_pkts);
-                    let loss_rate = if total_pkts >= 20 {
-                        effective_lost as f32 / total_pkts as f32
+                    let loss_rate = if total_pkts >= 50 {
+                        (packets_lost_window as f32 / total_pkts as f32).clamp(0.0, 1.0)
                     } else {
                         0.0
                     };
-                    let nack_count =
-                        nack_sent_window.max(repaired_pkts.min(u32::MAX as u64) as u32);
+                    let nack_repaired = repaired_pkts.min(u32::MAX as u64) as u32;
                     let _ = control_cmd_tx_rx.send(ControlMessage::ClientStats {
                         session_id,
                         rtt_us: current_rtt_stats.load(Ordering::Relaxed),
@@ -987,7 +993,7 @@ pub(super) async fn spawn_streaming_pipeline(
                         decode_latency_us: rx_metrics.decode_us.swap(0, Ordering::Relaxed),
                         render_latency_us,
                         packet_loss_rate: loss_rate,
-                        nack_sent_count: nack_count,
+                        nack_sent_count: nack_repaired,
                     });
                     probe_sequence += 1;
                     let limit = adaptive.as_mut().map(|ctl| {

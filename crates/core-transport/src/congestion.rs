@@ -128,6 +128,43 @@ impl CongestionController {
         nack_repaired_packets: u32,
         now: Instant,
     ) -> u32 {
+        // Оценка числа отправленных пакетов в секунду при ~1250 Б (10 кбит) полезной нагрузки.
+        let estimated_sent = (self.current_bitrate_kbps / 10).max(200);
+        self.update_feedback_with_packet_stats_at(
+            rtt_us,
+            packet_loss_rate,
+            nack_repaired_packets,
+            estimated_sent,
+            now,
+        )
+    }
+
+    /// Обновление состояния контроллера с учетом уникальных NACK-восстановлений и отправленных пакетов за окно
+    pub fn update_feedback_with_packet_stats(
+        &mut self,
+        rtt_us: u32,
+        packet_loss_rate: f32,
+        nack_repaired_packets: u32,
+        sent_packets: u32,
+    ) -> u32 {
+        self.update_feedback_with_packet_stats_at(
+            rtt_us,
+            packet_loss_rate,
+            nack_repaired_packets,
+            sent_packets,
+            Instant::now(),
+        )
+    }
+
+    /// Обновление состояния контроллера с нормировкой NACK по отправленным пакетам и явной отметкой времени
+    pub fn update_feedback_with_packet_stats_at(
+        &mut self,
+        rtt_us: u32,
+        packet_loss_rate: f32,
+        nack_repaired_packets: u32,
+        sent_packets: u32,
+        now: Instant,
+    ) -> u32 {
         if !packet_loss_rate.is_finite() {
             tracing::warn!(
                 "[ABR] Игнорируем sample с нечисловым packet_loss_rate: {}",
@@ -136,14 +173,8 @@ impl CongestionController {
             return self.current_bitrate_kbps;
         }
         let raw_loss_rate = packet_loss_rate.clamp(0.0, 1.0);
-        // Treat NACK-repaired packets as real network loss pressure even when
-        // selective retransmission prevented unrecovered frame loss.
-        let nack_loss_pressure = if nack_repaired_packets >= 8 {
-            (nack_repaired_packets as f32 / 200.0).min(0.25)
-        } else {
-            0.0
-        };
-        let packet_loss_rate = raw_loss_rate.max(nack_loss_pressure);
+        let denom = sent_packets.max(200) as f32;
+        let repaired_rate = (nack_repaired_packets as f32 / denom).clamp(0.0, 1.0);
 
         if rtt_us > 0 {
             if self.min_rtt_us == u32::MAX || rtt_us < self.min_rtt_us {
@@ -187,10 +218,10 @@ impl CongestionController {
 
         let old_bitrate = self.current_bitrate_kbps;
 
-        // 1. Критическая перегрузка / потеря пакетов (включая NACK-давление)
-        if packet_loss_rate > 0.02 {
+        // 1. Невосстановленные потери пакетов
+        if raw_loss_rate > 0.02 {
             // Мультипликативное снижение битрейта пропорционально потерям
-            let backoff_factor = (1.0 - (packet_loss_rate * 2.0).min(0.35)).max(0.65);
+            let backoff_factor = (1.0 - (raw_loss_rate * 2.0).min(0.35)).max(0.65);
             let target = (self.current_bitrate_kbps as f32 * backoff_factor) as u32;
             self.current_bitrate_kbps = target.max(self.config.min_bitrate_kbps);
 
@@ -199,9 +230,25 @@ impl CongestionController {
             }
 
             tracing::debug!(
-                "[ABR] Потери {:.1}% (nack={}), снижаем битрейт: {} -> {} кбит/с",
-                packet_loss_rate * 100.0,
+                "[ABR] Потери {:.1}% (repaired={}/{}), снижаем битрейт: {} -> {} кбит/с",
+                raw_loss_rate * 100.0,
                 nack_repaired_packets,
+                sent_packets,
+                old_bitrate,
+                self.current_bitrate_kbps
+            );
+        }
+        // 1б. Высокая доля NACK-восстановлений при низких невосстановленных потерях
+        else if nack_repaired_packets >= 4 && repaired_rate > 0.03 {
+            let backoff_factor = (1.0 - repaired_rate.min(0.20)).max(0.80);
+            let target = (self.current_bitrate_kbps as f32 * backoff_factor) as u32;
+            self.current_bitrate_kbps = target.max(self.config.min_bitrate_kbps);
+
+            tracing::debug!(
+                "[ABR] NACK-давление {:.1}% ({}/{}), мягкое снижение: {} -> {} кбит/с",
+                repaired_rate * 100.0,
+                nack_repaired_packets,
+                sent_packets,
                 old_bitrate,
                 self.current_bitrate_kbps
             );
@@ -222,9 +269,9 @@ impl CongestionController {
                 );
             }
         }
-        // 3. Сеть стабильна и свободна (!is_bufferbloat и нет NACK-потерь) — AIMD рост
-        else if packet_loss_rate < 0.005
-            && nack_repaired_packets < 2
+        // 3. Сеть стабильна и свободна — AIMD рост (единичные ретрансмиты < 1% не блокируют восстановление)
+        else if raw_loss_rate < 0.005
+            && repaired_rate < 0.01
             && self.current_bitrate_kbps < self.config.max_bitrate_kbps
         {
             let increment = (self.config.max_bitrate_kbps / 20).clamp(1, 1_000);
@@ -422,21 +469,53 @@ mod tests {
     }
 
     #[test]
-    fn nack_repaired_losses_apply_abr_pressure_even_at_zero_unrecovered_loss() {
+    fn nack_repaired_losses_are_normalized_by_sent_packets() {
         let mut cc = CongestionController::new(CongestionConfig {
             min_bitrate_kbps: 5_000,
-            max_bitrate_kbps: 40_000,
-            initial_bitrate_kbps: 20_000,
+            max_bitrate_kbps: 50_000,
+            initial_bitrate_kbps: 45_000,
             bufferbloat_threshold_us: 15_000,
         });
         let t0 = Instant::now();
-        // Light NACK activity suppresses AIMD growth even when unrecovered loss is 0.
-        let held = cc.update_feedback_with_repairs_at(5_000, 0.0, 3, t0);
-        assert_eq!(held, 20_000);
-        // Heavy NACK repair volume backs off bitrate without falsely triggering keyframe.
-        let reduced =
-            cc.update_feedback_with_repairs_at(5_000, 0.0, 20, t0 + Duration::from_secs(1));
-        assert!(reduced < 20_000);
+        // At 45 Mbps (~4000 packets/s), 8-30 repaired packets (< 1%) must NOT drop bitrate or block AIMD.
+        let grown = cc.update_feedback_with_packet_stats_at(5_000, 0.0, 20, 4_000, t0);
+        assert!(
+            grown > 45_000,
+            "0.5% repaired should allow AIMD growth, got {grown}"
+        );
         assert!(!cc.take_keyframe_request());
+
+        // 1.5% repaired (60 / 4000) holds steady without dropping or growing.
+        let held = cc.update_feedback_with_packet_stats_at(
+            5_000,
+            0.0,
+            60,
+            4_000,
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(held, grown);
+
+        // 5% repaired (200 / 4000) gently backs off without requesting a keyframe.
+        let reduced = cc.update_feedback_with_packet_stats_at(
+            5_000,
+            0.0,
+            200,
+            4_000,
+            t0 + Duration::from_secs(2),
+        );
+        assert!(reduced < held);
+        assert!(reduced >= (held as f32 * 0.90) as u32);
+        assert!(!cc.take_keyframe_request());
+
+        // Low packet volume still responds when repair ratio exceeds 3%.
+        let mut low_cc = CongestionController::new(CongestionConfig {
+            min_bitrate_kbps: 2_000,
+            max_bitrate_kbps: 20_000,
+            initial_bitrate_kbps: 10_000,
+            bufferbloat_threshold_us: 15_000,
+        });
+        let low_reduced = low_cc.update_feedback_with_packet_stats_at(5_000, 0.0, 12, 200, t0);
+        assert!(low_reduced < 10_000);
+        assert!(!low_cc.take_keyframe_request());
     }
 }

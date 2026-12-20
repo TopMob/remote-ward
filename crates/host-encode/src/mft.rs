@@ -261,6 +261,7 @@ struct Transform {
     pts: i64,
     duration: i64,
     headers: Vec<u8>,
+    size: u64,
     input_size: u32,
     input_info: MFT_INPUT_STREAM_INFO,
     reusable: Option<(IMFSample, IMFMediaBuffer)>,
@@ -324,19 +325,11 @@ impl Transform {
             }
             t.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             t.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            let output_type = t.GetOutputCurrentType(output[0])?;
-            let mut headers = vec![
-                0;
-                output_type
-                    .GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER)
-                    .unwrap_or(0) as usize
-            ];
-            if !headers.is_empty() {
-                output_type.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut headers, None)?;
-            }
+            let headers = Self::read_headers(&t, output[0])?;
             let mut input_info = MFT_INPUT_STREAM_INFO::default();
             t.GetInputStreamInfo(input[0], &mut input_info)?;
             Ok(Self {
+                size: ((size.0 as u64) << 32) | size.1 as u64,
                 input_size: size.0 * size.1 * 3 / 2,
                 input_info,
                 reusable: None,
@@ -352,6 +345,23 @@ impl Transform {
             })
         }
     }
+    fn read_headers(t: &IMFTransform, output: u32) -> Result<Vec<u8>> {
+        // SAFETY: The negotiated output type owns the blob for the duration of the copy.
+        unsafe {
+            let output_type = t.GetOutputCurrentType(output)?;
+            let mut headers = vec![
+                0;
+                output_type
+                    .GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER)
+                    .unwrap_or(0) as usize
+            ];
+            if !headers.is_empty() {
+                output_type.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut headers, None)?;
+            }
+            Ok(headers)
+        }
+    }
+
     fn rate(&self, s: Settings) -> windows::core::Result<()> {
         unsafe {
             self.api.SetValue(
@@ -430,31 +440,49 @@ impl Transform {
             if self.input_info.dwFlags & MFT_INPUT_STREAM_DOES_NOT_ADDREF.0 as u32 != 0 {
                 self.reusable = Some((sample, buffer));
             }
-            self.wait(false)?;
-            let info = self.transform.GetOutputStreamInfo(self.output)?;
-            let out = if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {
-                let s = MFCreateSample()?;
-                let b = MFCreateAlignedMemoryBuffer(
-                    info.cbSize.max(self.input_size),
-                    info.cbAlignment,
-                )?;
-                s.AddBuffer(&b)?;
-                Some(s)
-            } else {
-                None
+            let mut changed = false;
+            let out = loop {
+                self.wait(false)?;
+                let info = self.transform.GetOutputStreamInfo(self.output)?;
+                let out = if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {
+                    let s = MFCreateSample()?;
+                    let b = MFCreateAlignedMemoryBuffer(
+                        info.cbSize.max(self.input_size),
+                        info.cbAlignment,
+                    )?;
+                    s.AddBuffer(&b)?;
+                    Some(s)
+                } else {
+                    None
+                };
+                let mut data = MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: self.output,
+                    pSample: ManuallyDrop::new(out),
+                    ..Default::default()
+                };
+                let r = self
+                    .transform
+                    .ProcessOutput(0, std::slice::from_mut(&mut data), &mut 0);
+                let out = ManuallyDrop::into_inner(data.pSample);
+                drop(ManuallyDrop::into_inner(data.pEvents));
+                if r.as_ref()
+                    .is_err_and(|e| e.code() == MF_E_TRANSFORM_STREAM_CHANGE)
+                    && !changed
+                {
+                    let ty = self.transform.GetOutputAvailableType(self.output, 0)?;
+                    if ty.GetGUID(&MF_MT_SUBTYPE)? != MFVideoFormat_H264
+                        || ty.GetUINT64(&MF_MT_FRAME_SIZE)? != self.size
+                    {
+                        return Err(EncodeError::Unsupported("unexpected encoder output type"));
+                    }
+                    self.transform.SetOutputType(self.output, &ty, 0)?;
+                    self.headers = Self::read_headers(&self.transform, self.output)?;
+                    changed = true;
+                    continue;
+                }
+                r?;
+                break out.ok_or(EncodeError::Unsupported("empty MFT output"))?;
             };
-            let mut data = MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: self.output,
-                pSample: ManuallyDrop::new(out),
-                ..Default::default()
-            };
-            let r = self
-                .transform
-                .ProcessOutput(0, std::slice::from_mut(&mut data), &mut 0);
-            let out = ManuallyDrop::into_inner(data.pSample);
-            drop(ManuallyDrop::into_inner(data.pEvents));
-            r?;
-            let out = out.ok_or(EncodeError::Unsupported("empty MFT output"))?;
             let b = out.ConvertToContiguousBuffer()?;
             let mut len = 0;
             b.Lock(&mut ptr, None, Some(&mut len))?;

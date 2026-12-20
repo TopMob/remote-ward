@@ -502,6 +502,21 @@ impl Hud {
         } else {
             "Текст и изображения · для файлов нужно разрешение на обоих ПК"
         }));
+        let (sent, received, suppressed) = progress.counts();
+        ui.separator();
+        ui.label(theme::dim("За сеанс на этом устройстве"));
+        for (label, count) in [
+            ("Отправлено", sent),
+            ("Записано в буфер", received),
+            ("Повторов пропущено", suppressed),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(label);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.monospace(count.to_string());
+                });
+            });
+        }
     }
 
     fn diagnostics(&self, ui: &mut Ui) {
@@ -693,6 +708,7 @@ mod tests {
         ] {
             let mut hud = Hud {
                 last_devices: Some(Instant::now()),
+                clipboard: Some(Arc::new(Progress::default())),
                 ..Default::default()
             };
             for _ in 0..2 {
@@ -725,7 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn sound_panel_height_tracks_controls_on_tall_displays() {
+    fn sound_and_clipboard_panel_heights_track_controls_on_tall_displays() {
         for (width, height, dpi) in [
             (1920., 1080., 1.),
             (2560., 1440., 1.),
@@ -737,33 +753,40 @@ mod tests {
             let mut hud = Hud {
                 panel: Some(Panel::Sound),
                 last_devices: Some(Instant::now()),
+                clipboard: Some(Arc::new(Progress::default())),
                 ..Default::default()
             };
             hud.sound.confirmed.store(true, Release);
             hud.sound.ready.store(true, Release);
             hud.sound.enabled.store(true, Release);
             hud.details.cable = Some("CABLE Input (VB-Audio Virtual Cable)".into());
-            for _ in 0..4 {
-                let mut input = RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
-                    ..Default::default()
-                };
-                input
-                    .viewports
-                    .get_mut(&egui::ViewportId::ROOT)
-                    .unwrap()
-                    .native_pixels_per_point = Some(dpi);
-                let _ = ctx.run(input, |ctx| {
-                    hud.draw(ctx, &PrivacyDisplayState::Off, &MicState::On, &mut false);
-                });
+            for (panel, heights) in [
+                (Panel::Sound, 240.0..=355.0),
+                (Panel::Clipboard, 180.0..=360.0),
+            ] {
+                hud.panel = Some(panel);
+                for _ in 0..4 {
+                    let mut input = RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
+                        ..Default::default()
+                    };
+                    input
+                        .viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(dpi);
+                    let _ = ctx.run(input, |ctx| {
+                        hud.draw(ctx, &PrivacyDisplayState::Off, &MicState::On, &mut false);
+                    });
+                }
+                let rect = ctx
+                    .memory(|m| m.area_rect(egui::Id::new("in_stream_hud")))
+                    .unwrap();
+                assert!(
+                    rect.width() <= 679. && heights.contains(&rect.height()),
+                    "{panel:?} {width} {height} {dpi} {rect:?}"
+                );
             }
-            let rect = ctx
-                .memory(|m| m.area_rect(egui::Id::new("in_stream_hud")))
-                .unwrap();
-            assert!(
-                rect.width() <= 679. && (240.0..=355.0).contains(&rect.height()),
-                "{width} {height} {dpi} {rect:?}"
-            );
         }
     }
 

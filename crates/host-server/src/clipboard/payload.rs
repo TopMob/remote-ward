@@ -195,11 +195,59 @@ fn stage(mut bytes: &[u8]) -> Option<(tempfile::TempDir, Vec<String>)> {
     (!files.is_empty()).then_some((dir, files))
 }
 
-pub(super) fn snapshot(expected: NonZeroU32, files: bool) -> Option<(Kind, Vec<u8>)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Marker([u8; 16]);
+
+impl Marker {
+    fn format() -> Option<u32> {
+        static FORMAT: std::sync::OnceLock<Option<NonZeroU32>> = std::sync::OnceLock::new();
+        FORMAT
+            .get_or_init(|| raw::register_format("RemoteWard.ClipboardOrigin.v1"))
+            .map(NonZeroU32::get)
+    }
+
+    fn write() -> Option<Self> {
+        let mut bytes = [0; 16];
+        getrandom::getrandom(&mut bytes).ok()?;
+        raw::set_without_clear(Self::format()?, &bytes).ok()?;
+        Some(Self(bytes))
+    }
+
+    fn matches(self) -> bool {
+        let mut bytes = [0; 16];
+        Self::format().is_some_and(|format| {
+            is_format_avail(format)
+                && raw::get(format, &mut bytes) == Ok(bytes.len())
+                && bytes == self.0
+        })
+    }
+}
+
+pub(super) enum Snapshot {
+    Own,
+    Copy(Kind, Vec<u8>),
+    Unsupported,
+}
+
+pub(super) fn snapshot(
+    expected: NonZeroU32,
+    files: bool,
+    marker: Option<Marker>,
+) -> Option<Snapshot> {
     let guard = Clipboard::new_attempts(5).ok()?;
     if seq_num() != Some(expected) {
         return None;
     }
+    if marker.is_some_and(Marker::matches) {
+        return Some(Snapshot::Own);
+    }
+    Some(match read(guard, files) {
+        Some((kind, bytes)) => Snapshot::Copy(kind, bytes),
+        None => Snapshot::Unsupported,
+    })
+}
+
+fn read(guard: Clipboard, files: bool) -> Option<(Kind, Vec<u8>)> {
     let bounded = |fmt, max| clipboard_win::size(fmt).is_some_and(|n| n.get() <= max);
     if is_format_avail(CF_HDROP) {
         if !files || !bounded(CF_HDROP, MIB) {
@@ -231,7 +279,7 @@ pub(super) fn publish(
     raw: &[u8],
     expected: Option<NonZeroU32>,
     valid: impl Fn() -> bool,
-) -> Option<NonZeroU32> {
+) -> Option<(NonZeroU32, Option<Marker>)> {
     if !valid() {
         return None;
     }
@@ -270,33 +318,52 @@ pub(super) fn publish(
             raw::set_file_list_with(&staged.as_ref()?.1, clipboard_win::options::DoClear).ok()?;
         }
     }
+    let marker = Marker::write();
     let seq = seq_num()?;
     drop(guard);
     if let Some((dir, _)) = staged {
         keep_until_replaced(dir, seq);
     }
-    Some(seq)
+    Some((seq, marker))
+}
+
+struct StagedFiles {
+    dir: tempfile::TempDir,
+    seq: NonZeroU32,
 }
 
 fn keep_until_replaced(dir: tempfile::TempDir, seq: NonZeroU32) {
-    static ACTIVE: parking_lot::Mutex<Option<(tempfile::TempDir, NonZeroU32)>> =
-        parking_lot::Mutex::new(None);
+    static ACTIVE: parking_lot::Mutex<Option<StagedFiles>> = parking_lot::Mutex::new(None);
     let mut current = ACTIVE.lock();
     let running = current.is_some();
-    *current = Some((dir, seq));
+    *current = Some(StagedFiles { dir, seq });
     if !running {
         let _ = std::thread::Builder::new()
             .name("clipboard-cleanup".into())
             .spawn(|| loop {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 let mut active = ACTIVE.lock();
-                if active
-                    .as_ref()
-                    .is_none_or(|(_, seq)| Some(*seq) != seq_num())
-                {
-                    active.take();
-                    break;
+                let Some(files) = active.as_mut() else { break };
+                if seq_num() == Some(files.seq) {
+                    continue;
                 }
+                let Ok(guard) = Clipboard::new() else {
+                    continue;
+                };
+                if is_format_avail(CF_HDROP)
+                    && clipboard_win::size(CF_HDROP).is_some_and(|n| n.get() <= MIB)
+                    && clipboard_win::get::<Vec<PathBuf>, _>(FileList).is_ok_and(|paths| {
+                        paths.iter().any(|path| path.starts_with(files.dir.path()))
+                    })
+                {
+                    if let Some(seq) = seq_num() {
+                        files.seq = seq;
+                    }
+                    continue;
+                }
+                drop(guard);
+                active.take();
+                break;
             });
     }
 }

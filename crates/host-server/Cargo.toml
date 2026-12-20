@@ -17,6 +17,7 @@ windows-core = "0.58"
 clipboard-win = { version = "5.4", features = ["monitor","std"] }
 zstd = { version = "0.13", default-features = false }
 crc32fast = "1.5"
+blake3 = "1"
 tempfile = "3"
 core-protocol = { path = "../core-protocol" }
 core-transport = { path = "../core-transport" }

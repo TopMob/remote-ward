@@ -5,10 +5,11 @@ use core_protocol::{
     ClipboardKind as Kind, ClipboardMeta as Meta, ClipboardPacket as Packet, ControlMessage,
 };
 use core_transport::secure::Control;
+use payload::{Marker, Snapshot};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     mpsc, Arc,
 };
 use std::time::{Duration, Instant};
@@ -43,9 +44,19 @@ pub struct Progress {
     pub files: AtomicBool,
     cancel: AtomicBool,
     stop: AtomicBool,
-    local: std::sync::atomic::AtomicU32,
+    local: AtomicU32,
+    sent: AtomicU32,
+    received: AtomicU32,
+    suppressed: AtomicU32,
 }
 impl Progress {
+    pub fn counts(&self) -> (u32, u32, u32) {
+        (
+            self.sent.load(Ordering::Relaxed),
+            self.received.load(Ordering::Relaxed),
+            self.suppressed.load(Ordering::Relaxed),
+        )
+    }
     pub fn status(&self) -> Status {
         *self.status.lock()
     }
@@ -146,25 +157,13 @@ impl SharedExchange {
                     {
                         scan = now + Duration::from_millis(500);
                         if let Some(seq) = seq_num().filter(|n| Some(*n) != state.local) {
-                            state.abort(&send);
-                            state.revision += 1;
-                            state.local = Some(seq);
-                            worker.set(Status::Preparing);
-                            worker.local.store(seq.get(), Ordering::Release);
-                            let item = payload::snapshot(seq, worker.files.load(Ordering::Acquire))
-                                .and_then(|(kind, data)| {
-                                    payload::pack(kind, data, state.revision, state.seen)
-                                });
-                            if let Some((meta, bytes)) =
-                                item.filter(|_| seq_num() == Some(seq) && live())
-                            {
-                                state.tx = Some(Outgoing::new(meta, bytes, Instant::now()));
-                                worker.set(Status::Sending(0));
-                            } else {
-                                worker.set(Status::Skipped);
-                                send(Packet::Hello {
-                                    files,
-                                    revision: state.revision,
+                            if let Some(snapshot) = payload::snapshot(
+                                seq,
+                                worker.files.load(Ordering::Acquire),
+                                state.marker,
+                            ) {
+                                state.observe(seq, snapshot, &worker, files, &send, || {
+                                    seq_num() == Some(seq) && live()
                                 });
                             }
                         }
@@ -180,6 +179,8 @@ impl SharedExchange {
                                 revision,
                             } => {
                                 if state.peer.is_none() {
+                                    state.marker = None;
+                                    state.content = None;
                                     state.local = seq_num();
                                     worker.local.store(
                                         state.local.map_or(0, NonZeroU32::get),
@@ -211,14 +212,7 @@ impl SharedExchange {
                                 }
                             }
                             Packet::Done { id, accepted } => {
-                                if state.tx.as_ref().is_some_and(|tx| tx.meta.id == id) {
-                                    state.tx = None;
-                                    worker.set(if accepted {
-                                        Status::Complete
-                                    } else {
-                                        Status::Failed
-                                    });
-                                }
+                                state.complete(id, accepted, &worker);
                             }
                             Packet::Cancel { id } => {
                                 if state.rx.as_ref().is_some_and(|r| r.meta.id == id) {
@@ -269,6 +263,8 @@ impl SharedExchange {
 #[derive(Default)]
 struct Exchange {
     local: Option<NonZeroU32>,
+    marker: Option<Marker>,
+    content: Option<(Kind, blake3::Hash, u64)>,
     peer: Option<Instant>,
     revision: u64,
     seen: u64,
@@ -278,8 +274,72 @@ struct Exchange {
 }
 
 impl Exchange {
+    fn observe(
+        &mut self,
+        seq: NonZeroU32,
+        snapshot: Snapshot,
+        worker: &Progress,
+        files: bool,
+        send: &impl Fn(Packet),
+        valid: impl Fn() -> bool,
+    ) {
+        self.local = Some(seq);
+        if matches!(snapshot, Snapshot::Own) {
+            worker.local.store(seq.get(), Ordering::Release);
+            worker.suppressed.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.marker = None;
+        let item = match snapshot {
+            Snapshot::Copy(kind, data) => {
+                let key = (kind, blake3::hash(&data), self.seen);
+                if self.content == Some(key) {
+                    worker.local.store(seq.get(), Ordering::Release);
+                    worker.suppressed.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                Some((key, data))
+            }
+            _ => None,
+        };
+        self.abort(send);
+        self.content = None;
+        self.revision += 1;
+        worker.set(Status::Preparing);
+        worker.local.store(seq.get(), Ordering::Release);
+        if let Some((key, data)) = item {
+            if let Some((meta, bytes)) =
+                payload::pack(key.0, data, self.revision, self.seen).filter(|_| valid())
+            {
+                self.content = Some(key);
+                self.tx = Some(Outgoing::new(meta, bytes, Instant::now()));
+                worker.set(Status::Sending(0));
+                return;
+            }
+        }
+        worker.set(Status::Skipped);
+        send(Packet::Hello {
+            files,
+            revision: self.revision,
+        });
+    }
+
+    fn complete(&mut self, id: u64, accepted: bool, worker: &Progress) {
+        if self.tx.as_ref().is_some_and(|tx| tx.meta.id == id) {
+            self.tx = None;
+            if accepted {
+                worker.sent.fetch_add(1, Ordering::Relaxed);
+                worker.set(Status::Complete);
+            } else {
+                self.content = None;
+                worker.set(Status::Failed);
+            }
+        }
+    }
+
     fn abort(&mut self, send: &impl Fn(Packet)) {
         if let Some(tx) = self.tx.take() {
+            self.content = None;
             send(Packet::Cancel { id: tx.meta.id });
         }
         if let Some(rx) = self.rx.take() {
@@ -337,26 +397,138 @@ impl Exchange {
         }
         worker.set(Status::Receiving(100));
         let input = self.rx.take().unwrap();
-        let result = payload::unpack(meta, input.bytes, files).and_then(|raw| {
-            payload::publish(meta.kind, &raw, self.local, || {
-                live() && !worker.cancel.load(Ordering::Acquire)
-            })
+        let expected = self.local;
+        let accepted = payload::unpack(meta, input.bytes, files).is_some_and(|raw| {
+            let valid = || live() && !worker.cancel.load(Ordering::Acquire);
+            valid()
+                && seq_num() == expected
+                && self.apply_remote(meta, &raw, worker, || {
+                    payload::publish(meta.kind, &raw, expected, valid)
+                })
         });
-        self.finished = (id, result.is_some());
-        if let Some(seq) = result {
-            self.local = Some(seq);
-            worker.local.store(seq.get(), Ordering::Release);
-            worker.set(Status::Complete);
+        self.finished = (id, accepted);
+        worker.set(if accepted {
+            Status::Complete
         } else {
-            worker.set(Status::Failed);
+            Status::Failed
+        });
+        done(accepted);
+    }
+
+    fn apply_remote(
+        &mut self,
+        meta: Meta,
+        raw: &[u8],
+        worker: &Progress,
+        publish: impl FnOnce() -> Option<(NonZeroU32, Option<Marker>)>,
+    ) -> bool {
+        let hash = blake3::hash(raw);
+        let same = self
+            .content
+            .is_some_and(|(kind, digest, _)| kind == meta.kind && digest == hash);
+        if same && meta.kind != Kind::Files {
+            worker.suppressed.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let Some((seq, marker)) = publish() else {
+                return false;
+            };
+            self.local = Some(seq);
+            self.marker = marker;
+            worker.local.store(seq.get(), Ordering::Release);
+            worker.received.fetch_add(1, Ordering::Relaxed);
         }
-        done(result.is_some());
+        self.content = Some((meta.kind, hash, meta.id));
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn received_copy_survives_repeated_notifications_without_echo() {
+        for kind in [Kind::Text, Kind::Dib, Kind::DibV5, Kind::Files] {
+            let data = vec![37; 8192];
+            let (meta, _) = payload::pack(kind, data.clone(), 7, 0).unwrap();
+            let worker = Progress::default();
+            let mut state = Exchange {
+                seen: meta.id,
+                ..Default::default()
+            };
+            assert!(state.apply_remote(meta, &data, &worker, || Some((
+                NonZeroU32::new(1).unwrap(),
+                None
+            ))));
+            for i in 2..=121 {
+                let snapshot = if i <= 61 {
+                    Snapshot::Own
+                } else {
+                    Snapshot::Copy(kind, data.clone())
+                };
+                state.observe(
+                    NonZeroU32::new(i).unwrap(),
+                    snapshot,
+                    &worker,
+                    true,
+                    &|_| panic!("echo"),
+                    || true,
+                );
+                assert!(state.tx.is_none());
+                assert_eq!(state.revision, 0);
+                assert_eq!(worker.local.load(Ordering::Acquire), i);
+            }
+            assert_eq!(worker.counts(), (0, 1, 120));
+            let mut changed = data;
+            changed[0] += 1;
+            state.observe(
+                NonZeroU32::new(122).unwrap(),
+                Snapshot::Copy(kind, changed),
+                &worker,
+                true,
+                &|_| unreachable!(),
+                || true,
+            );
+            let tx = state.tx.as_ref().unwrap();
+            assert_eq!((tx.meta.id, tx.meta.base), (1, 7));
+        }
+    }
+
+    #[test]
+    fn same_content_does_not_restart_transfer_or_rewrite_history() {
+        let worker = Progress::default();
+        let mut state = Exchange::default();
+        let copy = |state: &mut Exchange, n| {
+            state.observe(
+                NonZeroU32::new(n).unwrap(),
+                Snapshot::Copy(Kind::Text, b"copy".to_vec()),
+                &worker,
+                false,
+                &|_| panic!("unexpected cancellation"),
+                || true,
+            );
+        };
+        copy(&mut state, 1);
+        copy(&mut state, 2);
+        state.complete(1, true, &worker);
+        state.complete(1, true, &worker);
+        copy(&mut state, 3);
+        assert!(state.tx.is_none());
+        assert_eq!(worker.counts(), (1, 0, 2));
+        let (meta, data) = payload::pack(Kind::Text, b"copy".to_vec(), 1, 1).unwrap();
+        state.seen = 1;
+        assert!(state.apply_remote(meta, &data, &worker, || panic!("duplicate write")));
+        assert_eq!(worker.counts(), (1, 0, 3));
+        state.seen = 2;
+        copy(&mut state, 4);
+        assert_eq!(state.tx.as_ref().unwrap().meta.base, 2);
+        state.complete(2, false, &worker);
+        copy(&mut state, 5);
+        assert_eq!(state.revision, 3);
+        state.abort(&|p| assert!(matches!(p, Packet::Cancel { id: 3 })));
+        copy(&mut state, 6);
+        assert_eq!(state.tx.as_ref().unwrap().meta.id, 4);
+    }
+
     #[test]
     fn only_current_ack_clears_pending_and_old_updates_are_ignored() {
         let mut state = Exchange {

@@ -78,10 +78,10 @@ pub(super) fn dispatch_decoded_output(
 }
 
 pub(super) fn send_pending_nacks(
-    reassembler: &FrameReassembler,
+    reassembler: &mut FrameReassembler,
     session_id: u64,
     current_frame_id: Option<u32>,
-    nack_scratch: &mut Vec<(u32, Vec<u16>)>,
+    rtt_us: u32,
     last_nack_instant: &mut Instant,
     nack_sent_window: &mut u32,
     control_cmd_tx: &mpsc::UnboundedSender<ControlMessage>,
@@ -90,21 +90,15 @@ pub(super) fn send_pending_nacks(
         return;
     }
 
-    reassembler.collect_pending_nacks(Duration::from_millis(5), current_frame_id, 32, nack_scratch);
-    if nack_scratch.is_empty() {
-        return;
-    }
-
-    for (fid, missing) in nack_scratch.drain(..) {
-        if !missing.is_empty() {
-            *nack_sent_window = nack_sent_window.saturating_add(missing.len() as u32);
-            let _ = control_cmd_tx.send(ControlMessage::Nack {
-                session_id,
-                frame_id: fid,
-                missing_packet_indices: missing,
-            });
-        }
-    }
+    let rtt = Duration::from_micros(if rtt_us == 0 { 10_000 } else { rtt_us.into() });
+    reassembler.schedule_nacks(Instant::now(), current_frame_id, rtt, |fid, missing| {
+        *nack_sent_window = nack_sent_window.saturating_add(missing.len() as u32);
+        let _ = control_cmd_tx.send(ControlMessage::Nack {
+            session_id,
+            frame_id: fid,
+            missing_packet_indices: missing,
+        });
+    });
     *last_nack_instant = Instant::now();
 }
 
@@ -1016,7 +1010,6 @@ pub(super) async fn spawn_streaming_pipeline(
             reassembler.set_expected_session_id(Some(session_id));
 
             let mut buf = [0u8; 2048];
-            let mut nack_scratch: Vec<(u32, Vec<u16>)> = Vec::with_capacity(8);
 
             let punch_header = core_protocol::DatagramHeader::new_hole_punch(session_id);
             let punch_bytes = punch_header.as_bytes();
@@ -1221,10 +1214,10 @@ pub(super) async fn spawn_streaming_pipeline(
 
                             Ok(None) => {
                                 send_pending_nacks(
-                                    &reassembler,
+                                    &mut reassembler,
                                     session_id,
                                     Some(pkt_fid),
-                                    &mut nack_scratch,
+                                    rtt_us,
                                     &mut last_nack_instant,
                                     &mut nack_sent_window,
                                     &control_cmd_tx_rx,
@@ -1240,10 +1233,10 @@ pub(super) async fn spawn_streaming_pipeline(
                         ) =>
                     {
                         send_pending_nacks(
-                            &reassembler,
+                            &mut reassembler,
                             session_id,
                             latest_rx_frame_id,
-                            &mut nack_scratch,
+                            rtt_us,
                             &mut last_nack_instant,
                             &mut nack_sent_window,
                             &control_cmd_tx_rx,

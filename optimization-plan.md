@@ -72,7 +72,9 @@
 
   Код · [reassembler.rs#266](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/core-transport/src/reassembler.rs#L266) · [reassembler.rs#380](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/core-transport/src/reassembler.rs#L380) · [app.rs#191](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/client-app/src/app.rs#L191) · [app.rs#224](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/client-app/src/app.rs#L224) · [session_runtime.rs#1042](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/client-app/src/app/session_runtime.rs#L1042) · [transport_stress.rs#408](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/core-transport/tests/transport_stress.rs#L408) · [transport_stress.rs#556](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/core-transport/tests/transport_stress.rs#L556)
 
-- [ ] **7 · P2 · Исключить преждевременные повторы NACK для одних и тех же фрагментов**
+- [x] **7 · P2 · Исключить преждевременные повторы NACK для одних и тех же фрагментов**
+
+  **Результат.** При потере первых 40 из 100 фрагментов модель RTT 10 и 30 мс дала 40 разных запросов вместо 64 на 32 индекса. В обоих случаях кадр собран без IDR. При RTT 80 мс и сроке 50 мс запросов нет, при потере потребуется новый IDR. Проверены лимиты отправителя.
 
   **Воспроизведено с фиктивным отправителем.** Из 100 фрагментов одного кадра удержаны первые 40. Пока ответ в пути, сборщик дважды запрашивает 0–31 с паузой 6 мс. Отправитель дважды возвращает по 32 пакета. После доставки 32 уникальных фрагментов запрос 32–39 получает **0 из 8**. На кадр уже израсходовано 64 повтора. На клиенте минимальный интервал 5 мс, у хоста 4 мс.
 

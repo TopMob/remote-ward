@@ -22,6 +22,7 @@ struct PartialFrame {
     created_at: Instant,
     last_activity_at: Instant,
     insertion_seq: u64,
+    requested: Vec<(u16, Instant)>,
     chunks: Vec<Option<Vec<u8>>>,
 }
 
@@ -476,6 +477,7 @@ impl FrameReassembler {
                         is_keyframe,
                         created_at: now,
                         last_activity_at: now,
+                        requested: Vec::new(),
                         insertion_seq: seq,
                         chunks,
                     });
@@ -501,6 +503,7 @@ impl FrameReassembler {
                             is_keyframe,
                             created_at: now,
                             last_activity_at: now,
+                            requested: Vec::new(),
                             insertion_seq: seq,
                             chunks,
                         },
@@ -691,6 +694,61 @@ impl FrameReassembler {
         }
     }
 
+    pub fn schedule_nacks(
+        &mut self,
+        now: Instant,
+        current: Option<u32>,
+        rtt: Duration,
+        mut send: impl FnMut(u32, Vec<u16>),
+    ) {
+        use crate::sender::{
+            DEFAULT_NACK_MAX_PACKETS_PER_FRAME as BUDGET, MAX_NACK_INDICES_PER_REQUEST as BATCH,
+        };
+        let rtt = rtt.max(Duration::from_millis(5));
+        for (&id, frame) in &mut self.pending_frames {
+            if now
+                .saturating_duration_since(frame.created_at)
+                .saturating_add(rtt)
+                >= self.max_frame_age
+                || (!current.is_some_and(|new| is_newer_frame(new, id))
+                    && now.saturating_duration_since(frame.last_activity_at)
+                        < Duration::from_millis(5))
+            {
+                continue;
+            }
+            let limit = BATCH.min(BUDGET.saturating_sub(frame.requested.len()));
+            if limit == 0 {
+                continue;
+            }
+            let mut indices = Vec::new();
+            for retry in [false, true] {
+                for (idx, chunk) in frame.chunks.iter().enumerate() {
+                    if indices.len() == limit {
+                        break;
+                    }
+                    if chunk.is_some() {
+                        continue;
+                    }
+                    let index = idx as u16;
+                    let previous = frame.requested.iter().rev().find(|(i, _)| *i == index);
+                    if previous.is_some() == retry
+                        && previous.is_none_or(|(_, at)| {
+                            now.saturating_duration_since(*at) >= rtt + Duration::from_millis(2)
+                        })
+                    {
+                        indices.push(index);
+                    }
+                }
+            }
+            if !indices.is_empty() {
+                frame
+                    .requested
+                    .extend(indices.iter().map(|&idx| (idx, now)));
+                send(id, indices);
+            }
+        }
+    }
+
     fn cleanup_stale_frames(&mut self) {
         let now = Instant::now();
         let max_age = self.max_frame_age;
@@ -712,6 +770,40 @@ impl FrameReassembler {
 mod tests {
     use super::*;
     use core_protocol::FramePacketizer;
+
+    #[test]
+    fn nack_schedule_prioritizes_unique_repairs_within_deadline() {
+        let packets = FramePacketizer::packetize_to_datagrams(7, 1, 1, true, &[1; 100], 1);
+        for ms in [10, 30, 80] {
+            let mut r = FrameReassembler::new(Duration::from_millis(50));
+            for p in &packets[40..] {
+                r.process_packet(p).unwrap();
+            }
+            let start = Instant::now();
+            let mut requested = vec![];
+            for offset in [0, 6] {
+                r.schedule_nacks(
+                    start + Duration::from_millis(offset),
+                    Some(2),
+                    Duration::from_millis(ms),
+                    |_, ids| requested.extend(ids),
+                );
+            }
+            let mut completed = false;
+            for &index in &requested {
+                completed |= r
+                    .process_packet(&packets[index as usize])
+                    .unwrap()
+                    .is_some();
+            }
+            if ms < 50 {
+                assert_eq!(requested, (0..40).collect::<Vec<u16>>());
+                assert!(completed);
+            } else {
+                assert!(requested.is_empty() && !completed);
+            }
+        }
+    }
 
     #[test]
     fn fragment_counts_ignore_duplicates_and_credit_repairs() {

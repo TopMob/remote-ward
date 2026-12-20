@@ -497,8 +497,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hello_version_matches_media_version() {
+        assert_eq!(ClientHello::default().protocol_version, 2);
+        assert_eq!(
+            ServerHello::default().protocol_version,
+            u32::from(crate::PROTOCOL_VERSION)
+        );
+    }
+
+    #[test]
     fn hello_v1_golden_packets() {
         let client = ControlMessage::ClientHello(ClientHello {
+            protocol_version: 1,
             client_name: "C".into(),
             client_version: "1".into(),
             client_token: 7,
@@ -507,6 +517,7 @@ mod tests {
             ..Default::default()
         });
         let server = ControlMessage::ServerHello(ServerHello {
+            protocol_version: 1,
             server_name: "S".into(),
             server_version: "1".into(),
             session_id: 9,

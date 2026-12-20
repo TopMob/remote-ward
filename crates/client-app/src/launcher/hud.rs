@@ -61,6 +61,7 @@ pub(crate) struct Hud {
     pub details: HostDetails,
     pub monitor: u32,
     pub gpu: bool,
+    pub startup: Option<String>,
     last_probe: Option<Instant>,
     last_devices: Option<Instant>,
     last_sample: Option<Instant>,
@@ -517,6 +518,9 @@ impl Hud {
                 ))
                 .color(theme::ACCENT_TEXT),
             );
+        }
+        if let Some(timing) = &self.startup {
+            ui.label(theme::dim(timing));
         }
         for row in &self.stats {
             ui.label(RichText::new(row).size(14.));

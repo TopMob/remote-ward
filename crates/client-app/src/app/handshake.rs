@@ -62,7 +62,7 @@ impl<S: Channel> Handshake<'_, S> {
     ) -> Result<ServerHello, String> {
         let bytes = request.to_packet().map_err(|e| e.to_string())?;
         let mut buf = [0u8; 2048];
-        for _ in 0..4 {
+        for wait_ms in [300, 700, 1000, 1000, 1000] {
             if !self.running.load(Ordering::Acquire) {
                 return Err("Подключение отменено".into());
             }
@@ -70,7 +70,7 @@ impl<S: Channel> Handshake<'_, S> {
                 .send_to(&bytes, self.host)
                 .await
                 .map_err(|e| e.to_string())?;
-            let deadline = Instant::now() + Duration::from_secs(1);
+            let deadline = Instant::now() + Duration::from_millis(wait_ms);
             while Instant::now() < deadline {
                 let cancelled = self.cancel.notified();
                 if !self.running.load(Ordering::Acquire) {
@@ -240,6 +240,32 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         tx.send(ok).unwrap();
         rx
+    }
+
+    #[tokio::test]
+    async fn lost_initial_offer_retries_before_one_second() {
+        let (client, host) = pair().await;
+        let handshake = Handshake {
+            socket: &client,
+            host: host.local_addr().unwrap(),
+            running: &AtomicBool::new(true),
+            cancel: &Notify::new(),
+            rate: 2000,
+            size: StreamSize::P540,
+        };
+        let server = async {
+            let first = receive(&host).await.to_packet().unwrap();
+            let start = Instant::now();
+            let second = receive(&host).await.to_packet().unwrap();
+            assert!(start.elapsed() < Duration::from_millis(900));
+            assert_eq!(first, second);
+            reply(&host, 19, H264).await;
+        };
+        let (result, ()) = tokio::join!(
+            handshake.negotiate(offer(), |_| Ok(((), ready(true)))),
+            server
+        );
+        assert_eq!(result.unwrap().0.session_id, 19);
     }
 
     #[tokio::test]

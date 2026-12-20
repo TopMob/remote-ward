@@ -413,6 +413,7 @@ pub(super) async fn spawn_streaming_pipeline(
     cancel_notify: Arc<Notify>,
     proxy: Option<EventLoopProxy<tray::Event>>,
 ) -> Result<StreamingSession, String> {
+    let started = Instant::now();
     let mut tasks = Vec::new();
 
     let metrics = Arc::new(VideoMetrics::default());
@@ -470,6 +471,8 @@ pub(super) async fn spawn_streaming_pipeline(
         .get(&host_endpoint)
         .copied()
         .ok_or("Укажите токен этого хоста")?;
+    let probe_task = probe.clone();
+    let decoder_routes = tokio::task::spawn_blocking(move || probe_task.routes());
     let control_socket = Arc::new(tokio::select! {
         _=cancel_notify.notified()=>return Err("Отменено".into()),
         r=core_transport::secure::Control::connect(control_socket,host_ctrl_addr,token)=>r.map_err(|e|format!("Не удалось установить защищённое соединение. Проверьте адрес, токен и версию хоста ({e})"))?,
@@ -481,10 +484,9 @@ pub(super) async fn spawn_streaming_pipeline(
     let target_bitrate = core_protocol::video_kbps(profile.bitrate_mbps);
     let target_fps = profile.target_fps;
 
-    let probe_task = probe.clone();
     let mut routes = tokio::select! {
         _ = cancel_notify.notified() => return Err("Подключение отменено".into()),
-        result = tokio::task::spawn_blocking(move || probe_task.routes()) => result.map_err(|e|e.to_string())?,
+        result = decoder_routes => result.map_err(|e|e.to_string())?,
     };
     let preference = (!profile.auto_codec).then_some(profile.preferred_codec);
     rank_routes(&mut routes, preference, target_fps);
@@ -515,8 +517,11 @@ pub(super) async fn spawn_streaming_pipeline(
         rate: target_bitrate,
         size: profile.stream_size,
     };
+    let prepared = Instant::now();
+    let mut reply_at = prepared;
     let (server_hello, channels) = handshake
         .negotiate(offer, |reply| {
+            reply_at = Instant::now();
             let route = routes
                 .iter()
                 .copied()
@@ -532,6 +537,7 @@ pub(super) async fn spawn_streaming_pipeline(
             )
         })
         .await?;
+    let decoder_ready = Instant::now();
     let DecoderChannels {
         worker,
         frame_queue,
@@ -1252,6 +1258,12 @@ pub(super) async fn spawn_streaming_pipeline(
     };
 
     let session = StreamingSession {
+        startup: StartupTiming {
+            started,
+            prepared,
+            reply_at,
+            decoder_ready,
+        },
         tasks,
         _decoder: worker,
         receiver: receiver.ok(),
@@ -1282,12 +1294,6 @@ pub(super) async fn spawn_streaming_pipeline(
         disconnect_reason,
     };
 
-    let _ = session
-        .control_tx
-        .send(ControlMessage::SetHostAudioEnabled {
-            session_id,
-            enabled: session.sound.enabled.load(Ordering::Acquire),
-        });
     if profile.mic_auto_enable {
         session.toggle_mic();
     }

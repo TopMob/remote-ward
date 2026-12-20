@@ -989,12 +989,15 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                         self.frames_rendered += 1;
                         if let Some(session) = &mut self.session {
                             if !session.recovery.has_presented() {
+                                let timing = session.startup.summary(Instant::now());
                                 tracing::info!(
+                                    %timing,
                                     session_id = session.session_id,
                                     width = frame.width,
                                     height = frame.height,
                                     "first frame presented"
                                 );
+                                self.launcher_ui.hud.startup = Some(timing);
                             }
                             let was_live = session.accepts_input();
                             session

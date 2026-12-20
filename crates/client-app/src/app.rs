@@ -354,7 +354,28 @@ impl Microphone {
     }
 }
 
+struct StartupTiming {
+    started: Instant,
+    prepared: Instant,
+    reply_at: Instant,
+    decoder_ready: Instant,
+}
+
+impl StartupTiming {
+    fn summary(&self, presented: Instant) -> String {
+        format!(
+            "Старт {} мс  ·  Подготовка {}  ·  Согласование {}  ·  Декодер {}  ·  До показа {} мс",
+            (presented - self.started).as_millis(),
+            (self.prepared - self.started).as_millis(),
+            (self.reply_at - self.prepared).as_millis(),
+            (self.decoder_ready - self.reply_at).as_millis(),
+            (presented - self.decoder_ready).as_millis()
+        )
+    }
+}
+
 pub struct StreamingSession {
+    startup: StartupTiming,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     _decoder: DecoderWorker,
     receiver: Option<std::thread::JoinHandle<()>>,

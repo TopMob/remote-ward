@@ -179,7 +179,9 @@
 
   Код · [audio.rs#281](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/audio.rs#L281) · [audio.rs#294](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/audio.rs#L294) · [session_runtime.rs#1152](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/client-app/src/app/session_runtime.rs#L1152) · [server.rs#405](https://github.com/TopMob/remote-ward/blob/3c3d3f128e39f56faf745b1996b0ece2dfdb63f0/crates/host-server/src/server.rs#L405)
 
-- [ ] **12 · P2 · Защитить переключение микрофона от запоздалых команд**
+- [x] **12 · P2 · Защитить переключение микрофона от запоздалых команд**
+
+  **Результат.** Проверены поздний повтор выключения после включения, несовпадающий номер подтверждения, потеря выключения после тайм-аута, смена сеанса и восстановление подменного кабеля. Протокол v2 передаёт поколение запроса в команде, подтверждении и отчёте.
 
   **По коду.** В команде и подтверждении есть идентификатор сеанса, но нет номера переключения. Если после успешного повторного включения придёт задержанный повтор выключения, хост закроет устройство. При следующем отчёте с `mic_ready = None` клиент перейдёт в ожидание. Захват на клиенте уже идёт, а повтор команды привязан к запросу, снятому после подтверждения.
 

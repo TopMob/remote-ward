@@ -296,13 +296,40 @@ impl RawFrameQueue {
 
 #[derive(Default)]
 struct Microphone {
+    generation: u64,
     pending: Option<(bool, Instant)>,
     capture: Option<host_server::WasapiAudioCapture>,
     error: Option<String>,
     host_ready: bool,
 }
 impl Microphone {
-    fn accepts(&self, enabled: bool, failed: bool) -> bool {
+    fn advance(&mut self) {
+        self.generation = self.generation.wrapping_add(1).max(1);
+    }
+
+    fn reconcile(&mut self, generation: u64, ready: Option<bool>) -> Option<bool> {
+        if self.pending.is_some() || generation > self.generation {
+            return None;
+        }
+        let desired = self.capture.is_some();
+        if generation < self.generation {
+            return Some(desired);
+        }
+        self.host_ready = ready == Some(true);
+        if desired == ready.is_some() {
+            return None;
+        }
+        self.advance();
+        if desired {
+            self.pending = Some((true, Instant::now()));
+        }
+        Some(desired)
+    }
+
+    fn accepts(&self, generation: u64, enabled: bool, failed: bool) -> bool {
+        if generation != self.generation {
+            return false;
+        }
         self.pending.is_some_and(|(desired, since)| {
             since.elapsed() < Duration::from_secs(5) && (desired == enabled || (desired && failed))
         })
@@ -314,6 +341,8 @@ impl Microphone {
             return Some(desired);
         }
         self.pending = None;
+        self.advance();
+        self.capture = None;
         self.error = Some("Хост не подтвердил переключение микрофона".into());
         Some(false)
     }
@@ -474,8 +503,10 @@ impl StreamingSession {
         }
         let enable = mic.capture.take().is_none();
         mic.error = None;
+        mic.advance();
         mic.pending = Some((enable, Instant::now()));
         let _ = self.control_tx.send(ControlMessage::SetMicEnabled {
+            generation: mic.generation,
             session_id: self.session_id,
             enabled: enable,
         });
@@ -1235,6 +1266,18 @@ mod tests {
     use winit::platform::windows::EventLoopBuilderExtWindows;
 
     #[test]
+    fn lost_mic_timeout_disable_is_repeated_without_rolling_back_status() {
+        let mut mic = Microphone::default();
+        mic.advance();
+        mic.pending = Some((true, Instant::now() - Duration::from_secs(6)));
+        assert_eq!(mic.retry(Instant::now()), Some(false));
+        assert_eq!(mic.reconcile(1, Some(true)), Some(false));
+        assert_eq!(mic.generation, 2);
+        assert_eq!(mic.reconcile(2, None), None);
+        assert!(!mic.host_ready);
+    }
+
+    #[test]
     fn mic_rejects_late_duplicate_and_opposite_acknowledgements() {
         let mut mic = Microphone::default();
         let now = Instant::now();
@@ -1242,18 +1285,19 @@ mod tests {
         assert_eq!(mic.retry(now), Some(true));
         assert_eq!(mic.retry(now + Duration::from_secs(5)), Some(false));
         assert!(mic.pending.is_none());
-        assert!(!mic.accepts(true, false));
+        assert!(!mic.accepts(mic.generation, true, false));
         mic.error = None;
-        assert!(!mic.accepts(true, false));
+        assert!(!mic.accepts(mic.generation, true, false));
         mic.pending = Some((true, Instant::now()));
-        assert!(mic.accepts(true, false));
-        assert!(mic.accepts(false, true));
-        assert!(!mic.accepts(false, false));
+        assert!(!mic.accepts(mic.generation - 1, true, false));
+        assert!(mic.accepts(mic.generation, true, false));
+        assert!(mic.accepts(mic.generation, false, true));
+        assert!(!mic.accepts(mic.generation, false, false));
         mic.pending = Some((false, Instant::now()));
-        assert!(!mic.accepts(true, false));
-        assert!(mic.accepts(false, false));
+        assert!(!mic.accepts(mic.generation, true, false));
+        assert!(mic.accepts(mic.generation, false, false));
         mic.pending = Some((true, Instant::now() - Duration::from_secs(6)));
-        assert!(!mic.accepts(true, false));
+        assert!(!mic.accepts(mic.generation, true, false));
     }
 
     #[test]

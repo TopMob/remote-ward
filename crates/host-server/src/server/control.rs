@@ -65,6 +65,44 @@ fn input_snapshots_survive_loss_reordering_and_pings() {
     receive(2, 1, Event::Snapshot(empty.clone()), &empty);
 }
 
+#[derive(Default)]
+struct MicCommand {
+    session: u64,
+    generation: u64,
+    enabled: bool,
+}
+
+impl MicCommand {
+    fn accept(&mut self, session: u64, generation: u64, enabled: bool) -> bool {
+        if generation == 0
+            || (self.session == session
+                && (self.generation > generation
+                    || (self.generation == generation && self.enabled != enabled)))
+        {
+            return false;
+        }
+        *self = Self {
+            session,
+            generation,
+            enabled,
+        };
+        true
+    }
+}
+
+#[test]
+fn old_mic_disable_cannot_close_reenabled_device() {
+    let mut command = MicCommand::default();
+    assert!(command.accept(7, 1, true));
+    assert!(command.accept(7, 2, false));
+    assert!(command.accept(7, 3, true));
+    assert!(!command.accept(7, 2, false));
+    assert!(!command.accept(7, 3, false));
+    assert!(command.enabled);
+    assert!(command.accept(7, 3, true));
+    assert!(command.accept(8, 1, false));
+}
+
 impl RemoteWardHost {
     pub(super) fn start_control(
         &self,
@@ -92,8 +130,7 @@ impl RemoteWardHost {
             let mut clip = None;
             let mut clip_sid = 0;
             let mic_opening = Arc::new(AtomicU64::new(0));
-            let mut opening_sid = 0;
-            let mut generation = 0u64;
+            let mut mic_command = MicCommand::default();
             const ABR_KEYFRAME_COOLDOWN: Duration = Duration::from_millis(500);
             let mut last_abr_keyframe = Instant::now() - ABR_KEYFRAME_COOLDOWN;
             let expected_token = self.config.auth_token;
@@ -651,6 +688,11 @@ impl RemoteWardHost {
                                             state.display_height.load(Ordering::Relaxed),
                                         ));
                                         let report = ControlMessage::StreamReport {
+                                            mic_generation: if mic_command.session == active_sid {
+                                                mic_command.generation
+                                            } else {
+                                                0
+                                            },
                                             session_id: active_sid,
                                             sequence,
                                             width,
@@ -794,15 +836,26 @@ impl RemoteWardHost {
                                         }
                                     }
 
-                                    ControlMessage::SetMicEnabled { enabled, .. }
-                                        if is_authorized_session =>
-                                    {
+                                    ControlMessage::SetMicEnabled {
+                                        enabled,
+                                        generation,
+                                        ..
+                                    } if is_authorized_session => {
                                         let start = {
                                             let _guard = state.session_lifecycle_lock.lock();
                                             if state.session_id.load(Ordering::Acquire)
                                                 != active_sid
                                             {
                                                 continue;
+                                            }
+                                            let duplicate = mic_command.session == active_sid
+                                                && mic_command.generation == generation;
+                                            if !mic_command.accept(active_sid, generation, enabled)
+                                            {
+                                                continue;
+                                            }
+                                            if !duplicate {
+                                                mic_opening.store(0, Ordering::Release);
                                             }
                                             if !enabled {
                                                 mic_opening.store(0, Ordering::Release);
@@ -811,13 +864,10 @@ impl RemoteWardHost {
                                             } else if state.virtual_mic.lock().is_some() {
                                                 false
                                             } else {
-                                                if opening_sid == active_sid
-                                                    && mic_opening.load(Ordering::Acquire) != 0
-                                                {
+                                                if mic_opening.load(Ordering::Acquire) != 0 {
                                                     continue;
                                                 }
-                                                opening_sid = active_sid;
-                                                generation = generation.wrapping_add(1).max(1);
+
                                                 mic_opening.store(generation, Ordering::Release);
                                                 true
                                             }
@@ -855,6 +905,7 @@ impl RemoteWardHost {
                                                 }
                                             }
                                             let ack = ControlMessage::MicStatusAck {
+                                                generation,
                                                 session_id: active_sid,
                                                 enabled: enabled && error.is_none(),
                                                 error,

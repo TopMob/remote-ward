@@ -731,6 +731,7 @@ pub(super) async fn spawn_streaming_pipeline(
                                 capture_us,
                                 encode_us,
                                 mic_ready,
+                                mic_generation,
                                 ..
                             } if sequence > last_report
                                 && core_protocol::valid_stream_size(width, height)
@@ -754,14 +755,11 @@ pub(super) async fn spawn_streaming_pipeline(
                                 sample.encode_us = encode_us;
                                 drop(sample);
                                 let mut mic = mic_ctrl.lock();
-                                mic.host_ready = mic_ready.unwrap_or(false);
-                                if mic_ready.is_some()
-                                    && mic.capture.is_none()
-                                    && mic.pending.is_none()
-                                {
+                                if let Some(enabled) = mic.reconcile(mic_generation, mic_ready) {
                                     let _ = control_feedback.send(ControlMessage::SetMicEnabled {
                                         session_id,
-                                        enabled: false,
+                                        generation: mic.generation,
+                                        enabled,
                                     });
                                 }
                             }
@@ -771,14 +769,31 @@ pub(super) async fn spawn_streaming_pipeline(
                                     Ordering::Release,
                                 );
                             }
-                            ControlMessage::MicStatusAck { enabled, error, .. } => {
+                            ControlMessage::MicStatusAck {
+                                generation,
+                                enabled,
+                                error,
+                                ..
+                            } => {
                                 let mut mic = mic_ctrl.lock();
-                                if !mic.accepts(enabled, error.is_some()) {
+                                if !mic.accepts(generation, enabled, error.is_some()) {
                                     continue;
                                 }
                                 mic.pending = None;
                                 mic.error = error;
-                                if enabled && mic.error.is_none() {
+                                if mic.error.is_some() {
+                                    mic.capture = None;
+                                    mic.advance();
+                                    let _ = control_feedback.send(ControlMessage::SetMicEnabled {
+                                        session_id,
+                                        generation: mic.generation,
+                                        enabled: false,
+                                    });
+                                } else if enabled {
+                                    if mic.capture.is_some() {
+                                        mic.host_ready = true;
+                                        continue;
+                                    }
                                     let sock = Arc::clone(&mic_video_socket);
                                     let is_run = Arc::clone(&is_running_ctrl_rx);
                                     let audio_tx = mic_sender.clone();
@@ -823,8 +838,10 @@ pub(super) async fn spawn_streaming_pipeline(
                                             mic.error = Some(format!(
                                                 "Не удалось открыть микрофон на клиенте: {e}"
                                             ));
+                                            mic.advance();
                                             let _ = control_feedback.send(
                                                 ControlMessage::SetMicEnabled {
+                                                    generation: mic.generation,
                                                     session_id,
                                                     enabled: false,
                                                 },
@@ -897,6 +914,7 @@ pub(super) async fn spawn_streaming_pipeline(
                 let mut mic = mic_ping.lock();
                 if let Some(enabled) = mic.retry(Instant::now()) {
                     let _ = commands.send(ControlMessage::SetMicEnabled {
+                        generation: mic.generation,
                         session_id,
                         enabled,
                     });

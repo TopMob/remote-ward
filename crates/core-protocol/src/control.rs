@@ -333,11 +333,13 @@ pub enum ControlMessage {
     /// Запрос включения/выключения передачи микрофона клиента на виртуальный аудиовход хоста
     SetMicEnabled {
         session_id: u64,
+        generation: u64,
         enabled: bool,
     },
     /// Подтверждение состояния виртуального аудиовхода (микрофона) на хосте
     MicStatusAck {
         session_id: u64,
+        generation: u64,
         enabled: bool,
         error: Option<String>,
     },
@@ -363,6 +365,7 @@ pub enum ControlMessage {
         capture_us: u32,
         encode_us: u32,
         mic_ready: Option<bool>,
+        mic_generation: u64,
     },
     HostAudioAck {
         session_id: u64,

@@ -767,6 +767,66 @@ fn decode_snapshot(bytes: &[u8]) -> Result<DisplayTopologySnapshot, String> {
         })
     }
 }
+#[derive(PartialEq, Eq)]
+struct PhysicalOutput {
+    technology: windows::Win32::Devices::Display::DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY,
+    rotation: windows::Win32::Devices::Display::DISPLAYCONFIG_ROTATION,
+    refresh_rate: DISPLAYCONFIG_RATIONAL,
+    source: DISPLAYCONFIG_SOURCE_MODE,
+}
+
+fn physical_layout(
+    snapshot: &DisplayTopologySnapshot,
+) -> Option<std::collections::BTreeMap<u32, PhysicalOutput>> {
+    use windows::Win32::Devices::Display::*;
+
+    let mut outputs = std::collections::BTreeMap::new();
+    for path in &snapshot.paths {
+        let target = &path.targetInfo;
+        if path.flags & DISPLAYCONFIG_PATH_ACTIVE == 0
+            || !target.targetAvailable.as_bool()
+            || !matches!(
+                target.outputTechnology,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL
+                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL
+                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI
+                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI
+                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15
+                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+            )
+        {
+            return None;
+        }
+        let source = &path.sourceInfo;
+        // SAFETY: Both snapshots use QDC_ONLY_ACTIVE_PATHS without virtual mode awareness.
+        let index = unsafe { source.Anonymous.modeInfoIdx };
+        let mode = snapshot.modes.get(index as usize)?;
+        if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+            || mode.id != source.id
+            || mode.adapterId != source.adapterId
+        {
+            return None;
+        }
+        let output = PhysicalOutput {
+            technology: target.outputTechnology,
+            rotation: target.rotation,
+            refresh_rate: target.refreshRate,
+            // SAFETY: The mode type was checked above.
+            source: unsafe { mode.Anonymous.sourceMode },
+        };
+        if outputs.insert(target.id, output).is_some() {
+            return None;
+        }
+    }
+    (!outputs.is_empty()).then_some(outputs)
+}
+
+fn already_restored(saved: &DisplayTopologySnapshot, active: &DisplayTopologySnapshot) -> bool {
+    physical_layout(saved).is_some_and(|layout| Some(layout) == physical_layout(active))
+}
+
 pub fn recover_orphan() -> Result<(), String> {
     let path = snapshot_path();
     if !path.exists() {
@@ -776,7 +836,11 @@ pub fn recover_orphan() -> Result<(), String> {
         return Err("Topology file too large".into());
     }
     let saved = decode_snapshot(&std::fs::read(path).map_err(|e| e.to_string())?)?;
-    SudoVdaDriver::new().restore_topology(&saved)?;
+    if !query_display_config_snapshot(QDC_ONLY_ACTIVE_PATHS)
+        .is_ok_and(|active| already_restored(&saved, &active))
+    {
+        SudoVdaDriver::new().restore_topology(&saved)?;
+    }
     if let Some(active) = RETAINED.lock().unwrap_or_else(|e| e.into_inner()).take() {
         drop(active);
     } else if let Ok(handle) = SudoVdaDriver::open_device() {
@@ -1184,6 +1248,38 @@ mod tests {
             self.state.restored_count.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    #[test]
+    fn recovery_after_reboot_checks_physical_layout_without_old_adapter_ids() {
+        let (mut path, modes) = build_virtual_only_config(
+            MockDriver::target(),
+            VirtualDisplaySpec::sanitized(2560, 1440, 165),
+            Some(&[MockDriver::virtual_path()]),
+        )
+        .unwrap();
+        path.targetInfo.outputTechnology =
+            windows::Win32::Devices::Display::DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL;
+        let saved = DisplayTopologySnapshot {
+            paths: vec![path],
+            modes: modes.to_vec(),
+        };
+        let mut active = saved.clone();
+        active.paths[0].targetInfo.adapterId.LowPart += 1;
+        active.paths[0].sourceInfo.adapterId.LowPart += 1;
+        for mode in &mut active.modes {
+            mode.adapterId.LowPart += 1;
+        }
+        assert!(already_restored(&saved, &active));
+        active.paths[0].targetInfo.refreshRate.Numerator += 1;
+        assert!(!already_restored(&saved, &active));
+        active.paths[0].targetInfo.refreshRate.Numerator -= 1;
+        active.modes[0].Anonymous.sourceMode.position.x = 2560;
+        assert!(!already_restored(&saved, &active));
+        let mut virtual_only = saved.clone();
+        virtual_only.paths[0].targetInfo.outputTechnology =
+            windows::Win32::Devices::Display::DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
+        assert!(!already_restored(&virtual_only, &virtual_only));
     }
 
     #[test]

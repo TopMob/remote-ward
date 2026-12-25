@@ -1,5 +1,6 @@
 [package]
 name = "client-app"
+build = "../../scripts/windows-resource.rs"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

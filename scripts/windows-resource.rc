@@ -1,0 +1,25 @@
+1 ICON "app.ico"
+
+1 VERSIONINFO
+ FILEVERSION @NUMERIC_VERSION@
+ PRODUCTVERSION @NUMERIC_VERSION@
+ FILEOS 0x40004
+ FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "@DESCRIPTION@"
+            VALUE "FileVersion", "@VERSION@"
+            VALUE "InternalName", "@BIN@"
+            VALUE "OriginalFilename", "@BIN@.exe"
+            VALUE "ProductName", "Remote Ward"
+            VALUE "ProductVersion", "@VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

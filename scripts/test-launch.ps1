@@ -64,6 +64,9 @@ try {
     $first = Start-Process $release -WorkingDirectory $sandbox -WindowStyle Hidden -PassThru
     $clients += $first
     Wait-LauncherWindow $first 'RemoteWard.Launcher.Window.v1' $true
+    if ($first.MainModule.FileVersionInfo.FileDescription -cne 'Remote Ward') {
+        throw 'Missing Remote Ward process description'
+    }
     Assert-PrepareLaunch 10
     if (!$first.CloseMainWindow()) { throw 'Cannot hide release in the tray' }
     Wait-LauncherWindow $first 'RemoteWard.Launcher.Window.v1' $false

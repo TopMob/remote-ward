@@ -1,4 +1,5 @@
 use super::*;
+use crate::virtual_display::VirtualOutputId;
 #[derive(Default)]
 pub(crate) struct RestoreRetry {
     deadline: Option<Instant>,
@@ -377,6 +378,7 @@ impl RemoteWardHost {
         let capture_rate = Arc::new(AtomicU32::new(15));
         let mut capture_session: Option<ScreenCaptureSession> = match start_capture_blocking(
             initial_monitor,
+            None,
             !initial_cursor,
             false,
             Arc::clone(&capture_rate),
@@ -636,8 +638,10 @@ impl RemoteWardHost {
                 current_monitor = restored_mon;
                 capture_paused.store(false, Ordering::SeqCst);
 
+                let private_target = virtual_display.lock().active_target();
                 match start_capture_after_topology_change(
                     restored_mon,
+                    private_target,
                     !current_cursor,
                     Arc::clone(&capture_rate),
                     Arc::clone(&on_frame),
@@ -742,10 +746,13 @@ impl RemoteWardHost {
                     supervisor_state
                         .target_monitor_index
                         .store(target_mon, Ordering::SeqCst);
+                    current_monitor = target_mon;
                     capture_paused.store(false, Ordering::SeqCst);
 
+                    let private_target = virtual_display.lock().active_target();
                     match start_capture_after_topology_change(
                         target_mon,
+                        private_target,
                         !current_cursor,
                         Arc::clone(&capture_rate),
                         Arc::clone(&on_frame),
@@ -766,7 +773,6 @@ impl RemoteWardHost {
                                 new_session.height,
                             )
                             .await;
-                            current_monitor = target_mon;
                             capture_dead = false;
                             last_capture_started_at = Instant::now();
                             supervisor_state
@@ -814,6 +820,7 @@ impl RemoteWardHost {
                 }
             }
 
+            let private_target = virtual_display.lock().active_target();
             if closed
                 && capture_session
                     .as_ref()
@@ -851,6 +858,7 @@ impl RemoteWardHost {
                     .store(current_monitor, Ordering::Release);
                 match start_capture_blocking(
                     current_monitor,
+                    private_target,
                     !current_cursor,
                     force_dxgi,
                     Arc::clone(&capture_rate),
@@ -905,6 +913,9 @@ impl RemoteWardHost {
                 .local_cursor_enabled
                 .load(Ordering::Relaxed);
 
+            if private_target.is_some() && capture_dead && Instant::now() < next_capture_retry {
+                continue;
+            }
             if target_monitor != current_monitor || target_cursor != current_cursor {
                 tracing::info!(
                     "Динамическое переключение источника захвата: монитор #{} -> #{}, аппаратный курсор клиента: {} -> {}",
@@ -930,6 +941,7 @@ impl RemoteWardHost {
                 capture_paused.store(false, Ordering::SeqCst);
                 match start_capture_blocking(
                     target_monitor,
+                    private_target,
                     !target_cursor,
                     false,
                     Arc::clone(&capture_rate),
@@ -999,6 +1011,7 @@ impl RemoteWardHost {
                             .store(current_monitor, Ordering::Relaxed);
                         match start_capture_blocking(
                             current_monitor,
+                            private_target,
                             !current_cursor,
                             false,
                             Arc::clone(&capture_rate),
@@ -1044,6 +1057,7 @@ impl RemoteWardHost {
                     .store(current_monitor, Ordering::Release);
                 match start_capture_blocking(
                     current_monitor,
+                    private_target,
                     !current_cursor,
                     false,
                     Arc::clone(&capture_rate),
@@ -1188,6 +1202,7 @@ async fn resolve_physical_monitor_index(preferred: u32) -> u32 {
 
 async fn start_capture_after_topology_change(
     monitor_index: u32,
+    private_target: Option<VirtualOutputId>,
     with_cursor: bool,
     target_fps: Arc<AtomicU32>,
     on_frame: FrameCallback,
@@ -1196,6 +1211,7 @@ async fn start_capture_after_topology_change(
     for attempt in 0..6 {
         match start_capture_blocking(
             monitor_index,
+            private_target,
             with_cursor,
             false,
             Arc::clone(&target_fps),
@@ -1241,24 +1257,98 @@ async fn send_privacy_ack(
 
 async fn start_capture_blocking(
     monitor_index: u32,
+    private_target: Option<VirtualOutputId>,
     with_cursor: bool,
     force_dxgi: bool,
     target_fps: Arc<AtomicU32>,
     on_frame: FrameCallback,
 ) -> Result<ScreenCaptureSession, host_capture::CaptureError> {
     tokio::task::spawn_blocking(move || {
-        ScreenCaptureSession::start_timed(
-            monitor_index as usize,
-            with_cursor,
-            force_dxgi,
-            Some(target_fps),
-            on_frame,
-        )
+        let open = |callback| {
+            ScreenCaptureSession::start_timed(
+                monitor_index as usize,
+                with_cursor,
+                force_dxgi,
+                Some(target_fps),
+                callback,
+            )
+        };
+        match private_target {
+            Some(target) => {
+                open_private_capture(|| target.verify_capture(monitor_index), open, on_frame)
+            }
+            None => open(on_frame),
+        }
     })
     .await
     .map_err(|e| {
         host_capture::CaptureError::InitializationFailed(format!("spawn_blocking failed: {e}"))
     })?
+}
+
+fn open_private_capture<T>(
+    mut verify: impl FnMut() -> Result<(), String>,
+    open: impl FnOnce(FrameCallback) -> Result<T, host_capture::CaptureError>,
+    on_frame: FrameCallback,
+) -> Result<T, host_capture::CaptureError> {
+    verify().map_err(host_capture::CaptureError::InitializationFailed)?;
+    let ready = Arc::new(AtomicBool::new(false));
+    let gate = Arc::clone(&ready);
+    let session = open(Arc::new(
+        move |texture, device, width, height, backend, time| {
+            if !gate.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            on_frame(texture, device, width, height, backend, time)
+        },
+    ))?;
+    verify().map_err(host_capture::CaptureError::InitializationFailed)?;
+    ready.store(true, Ordering::Release);
+    Ok(session)
+}
+
+#[test]
+fn private_capture_suppresses_frames_until_topology_is_rechecked() {
+    let frame = |callback: &FrameCallback| {
+        callback(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            2,
+            2,
+            CaptureBackend::Wgc,
+            host_capture::FrameTime::Wgc(0),
+        )
+        .unwrap()
+    };
+    for fail_at in [1, 2, 3] {
+        let mut checks = 0;
+        let seen = Arc::new(AtomicBool::new(false));
+        let output = Arc::clone(&seen);
+        let result = open_private_capture(
+            || {
+                checks += 1;
+                if checks == fail_at {
+                    Err("topology changed".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |callback| {
+                frame(&callback);
+                Ok(callback)
+            },
+            Arc::new(move |_, _, _, _, _, _| {
+                output.store(true, Ordering::Release);
+                Ok(())
+            }),
+        );
+        assert!(!seen.load(Ordering::Acquire));
+        assert_eq!(result.is_ok(), fail_at == 3);
+        if let Ok(callback) = result {
+            frame(&callback);
+            assert!(seen.load(Ordering::Acquire));
+        }
+    }
 }
 
 async fn stop_capture_blocking(session: Option<ScreenCaptureSession>) {

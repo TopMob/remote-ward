@@ -161,6 +161,23 @@ pub struct VirtualOutputId {
     pub target_id: u32,
 }
 
+impl VirtualOutputId {
+    fn is_only_output(self, paths: &[DISPLAYCONFIG_PATH_INFO]) -> bool {
+        paths.len() == 1
+            && paths[0].flags & DISPLAYCONFIG_PATH_ACTIVE != 0
+            && find_virtual_path(paths, self).is_some()
+    }
+
+    pub(crate) fn verify_capture(self, index: u32) -> Result<(), String> {
+        if index != 0
+            || !self.is_only_output(&query_display_config_snapshot(QDC_ONLY_ACTIVE_PATHS)?.paths)
+        {
+            return Err("Не подтверждён единственный активный приватный дисплей".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct DisplayTopologySnapshot {
     pub paths: Vec<DISPLAYCONFIG_PATH_INFO>,
@@ -596,6 +613,10 @@ impl<D: PrivacyDisplayDriver> VirtualDisplayManager<D> {
 
     pub fn is_virtual_active(&self) -> bool {
         self.mode == PrivacyDisplayMode::VirtualActive
+    }
+
+    pub(crate) fn active_target(&self) -> Option<VirtualOutputId> {
+        self.active_target
     }
 
     /// Включает приватный виртуальный дисплей и отключает физические мониторы.
@@ -1189,6 +1210,23 @@ mod tests {
             p.targetInfo.targetAvailable = true.into();
             p
         }
+    }
+
+    #[test]
+    fn privacy_requires_one_active_matching_output() {
+        let target = MockDriver::target();
+        let mut path = MockDriver::virtual_path();
+        assert!(!target.is_only_output(&[]));
+        assert!(!target.is_only_output(&[path]));
+        path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+        assert!(target.is_only_output(&[path]));
+        assert!(!target.is_only_output(&[MockDriver::physical_path()]));
+        assert!(!target.is_only_output(&[path, MockDriver::physical_path()]));
+        path.targetInfo.adapterId.LowPart ^= 1;
+        assert!(!target.is_only_output(&[path]));
+        path.targetInfo.adapterId = target.adapter_luid;
+        path.targetInfo.id += 1;
+        assert!(!target.is_only_output(&[path]));
     }
 
     impl PrivacyDisplayDriver for MockDriver {

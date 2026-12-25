@@ -133,14 +133,11 @@ impl D3D11EguiPainter {
         unsafe {
             device.CreateInputLayout(
                 &input_elements,
-                std::slice::from_raw_parts(
-                    vs_code.GetBufferPointer() as *const u8,
-                    vs_code.GetBufferSize(),
-                ),
+                shader_bytes(&vs_code)?,
                 Some(&mut input_layout),
             )?;
         }
-        let input_layout = input_layout.unwrap();
+        let input_layout = input_layout.ok_or(E_POINTER)?;
 
         // 2. Constant Buffer для передачи разрешения экрана (16 байт)
         let cb_desc = D3D11_BUFFER_DESC {
@@ -154,7 +151,7 @@ impl D3D11EguiPainter {
         unsafe {
             device.CreateBuffer(&cb_desc, None, Some(&mut constant_buffer))?;
         }
-        let constant_buffer = constant_buffer.unwrap();
+        let constant_buffer = constant_buffer.ok_or(E_POINTER)?;
 
         // 3. Начальные динамические буферы вершин и индексов
         let initial_vb_capacity = 16384;
@@ -187,7 +184,7 @@ impl D3D11EguiPainter {
         unsafe {
             device.CreateBlendState(&blend_desc, Some(&mut blend_state))?;
         }
-        let blend_state = blend_state.unwrap();
+        let blend_state = blend_state.ok_or(E_POINTER)?;
 
         // 5. Rasterizer State со включенным Scissor Enable и без отсечения граней (Cull None)
         let raster_desc = D3D11_RASTERIZER_DESC {
@@ -206,7 +203,7 @@ impl D3D11EguiPainter {
         unsafe {
             device.CreateRasterizerState(&raster_desc, Some(&mut rasterizer_state))?;
         }
-        let rasterizer_state = rasterizer_state.unwrap();
+        let rasterizer_state = rasterizer_state.ok_or(E_POINTER)?;
 
         // 6. Sampler State для шрифтов (Linear + Clamp)
         let sampler_desc = D3D11_SAMPLER_DESC {
@@ -223,7 +220,7 @@ impl D3D11EguiPainter {
         unsafe {
             device.CreateSamplerState(&sampler_desc, Some(&mut sampler_state))?;
         }
-        let sampler_state = sampler_state.unwrap();
+        let sampler_state = sampler_state.ok_or(E_POINTER)?;
 
         Ok(Self {
             device: device.clone(),
@@ -256,13 +253,20 @@ impl D3D11EguiPainter {
         &mut self,
         textures_delta: &egui::TexturesDelta,
     ) -> Result<(), windows::core::Error> {
+        let mut result = Ok(());
         for (id, delta) in &textures_delta.set {
-            self.set_texture(*id, delta)?;
+            if let Err(error) = self.set_texture(*id, delta) {
+                self.textures.remove(id);
+                result = Err(error);
+            }
         }
-        for id in &textures_delta.free {
+        result
+    }
+
+    pub fn free_textures(&mut self, ids: &[egui::TextureId]) {
+        for id in ids {
             self.textures.remove(id);
         }
-        Ok(())
     }
 
     fn set_texture(
@@ -290,9 +294,25 @@ impl D3D11EguiPainter {
             }
         };
 
+        if !(1..=16384).contains(&width)
+            || !(1..=16384).contains(&height)
+            || rgba_data.len() != width * height * 4
+        {
+            return Err(E_INVALIDARG.into());
+        }
         if let Some([origin_x, origin_y]) = delta.pos {
             // Частичное обновление уже существующей текстуры
             if let Some((tex, _)) = self.textures.get(&id) {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                // SAFETY: tex is retained in the texture map for the entire update.
+                unsafe { tex.GetDesc(&mut desc) };
+                if !fits_texture(
+                    [origin_x, origin_y],
+                    [width, height],
+                    [desc.Width, desc.Height],
+                ) {
+                    return Err(E_INVALIDARG.into());
+                }
                 let sub_box = D3D11_BOX {
                     left: origin_x as u32,
                     top: origin_y as u32,
@@ -311,6 +331,8 @@ impl D3D11EguiPainter {
                         0,
                     );
                 }
+            } else {
+                return Err(E_INVALIDARG.into());
             }
         } else {
             // Полное создание новой текстуры
@@ -340,14 +362,14 @@ impl D3D11EguiPainter {
                 self.device
                     .CreateTexture2D(&desc, Some(&init_data), Some(&mut tex))?;
             }
-            let tex = tex.unwrap();
+            let tex = tex.ok_or(E_POINTER)?;
 
             let mut srv = None;
             unsafe {
                 self.device
                     .CreateShaderResourceView(&tex, None, Some(&mut srv))?;
             }
-            let srv = srv.unwrap();
+            let srv = srv.ok_or(E_POINTER)?;
 
             self.textures.insert(id, (tex, srv));
         }
@@ -573,13 +595,12 @@ impl D3D11EguiPainter {
                         if let Some((_, srv)) = self.textures.get(&mesh.texture_id) {
                             self.context
                                 .PSSetShaderResources(0, Some(&[Some(srv.clone())]));
+                            self.context.DrawIndexed(
+                                mesh.indices.len() as u32,
+                                index_offset,
+                                vertex_offset,
+                            );
                         }
-
-                        self.context.DrawIndexed(
-                            mesh.indices.len() as u32,
-                            index_offset,
-                            vertex_offset,
-                        );
                     }
 
                     vertex_offset += mesh.vertices.len() as i32;
@@ -643,6 +664,68 @@ fn create_dynamic_buffer(
     buffer.ok_or_else(windows::core::Error::from_win32)
 }
 
+fn fits_texture(origin: [usize; 2], size: [usize; 2], bounds: [u32; 2]) -> bool {
+    (0..2).all(|i| {
+        origin[i]
+            .checked_add(size[i])
+            .is_some_and(|end| end <= bounds[i] as usize)
+    })
+}
+
+#[test]
+fn partial_texture_updates_stay_in_bounds() {
+    assert!(fits_texture([2, 1], [6, 3], [8, 4]));
+    assert!(!fits_texture([2, 2], [6, 3], [8, 4]));
+    assert!(!fits_texture([usize::MAX, 1], [6, 3], [8, 4]));
+}
+
+#[test]
+#[ignore = "requires a D3D11 device"]
+fn texture_delta_keeps_drawable_textures_until_free() {
+    use egui::{epaint::ImageDelta, Color32, ColorImage, TextureId, TextureOptions};
+    let device = crate::decoder::create_video_d3d11_device().unwrap();
+    // SAFETY: The device stays alive and only this thread uses the context.
+    let context = unsafe { device.GetImmediateContext().unwrap() };
+    let mut painter = D3D11EguiPainter::new(&device, &context).unwrap();
+    let full = ImageDelta::full(
+        ColorImage::new([2, 2], Color32::WHITE),
+        TextureOptions::LINEAR,
+    );
+    let invalid = ImageDelta::partial(
+        [1, 0],
+        ColorImage::new([2, 2], Color32::BLACK),
+        TextureOptions::LINEAR,
+    );
+    let bad = TextureId::Managed(1);
+    let good = TextureId::Managed(2);
+    let delta = egui::TexturesDelta {
+        set: vec![(bad, full.clone()), (bad, invalid), (good, full)],
+        free: vec![good],
+    };
+    assert_eq!(
+        painter.update_textures(&delta).unwrap_err().code(),
+        E_INVALIDARG
+    );
+    assert!(!painter.textures.contains_key(&bad));
+    assert!(painter.textures.contains_key(&good));
+    painter.free_textures(&delta.free);
+    assert!(painter.textures.is_empty());
+}
+
+pub(crate) fn shader_bytes(
+    blob: &windows::Win32::Graphics::Direct3D::ID3DBlob,
+) -> windows::core::Result<&[u8]> {
+    // SAFETY: The D3D compiler owns the bytecode for the lifetime of the borrowed blob.
+    unsafe {
+        let ptr = blob.GetBufferPointer().cast::<u8>();
+        let len = blob.GetBufferSize();
+        if ptr.is_null() || len == 0 || len > isize::MAX as usize {
+            return Err(E_POINTER.into());
+        }
+        Ok(std::slice::from_raw_parts(ptr, len))
+    }
+}
+
 pub(crate) fn compile_hlsl_shader(
     source: &str,
     target: windows::core::PCSTR,
@@ -666,11 +749,7 @@ pub(crate) fn compile_hlsl_shader(
             Some(&mut error),
         );
         if let Err(e) = hr {
-            if let Some(ref err_blob) = error {
-                let msg = std::slice::from_raw_parts(
-                    err_blob.GetBufferPointer() as *const u8,
-                    err_blob.GetBufferSize(),
-                );
+            if let Some(msg) = error.as_ref().and_then(|blob| shader_bytes(blob).ok()) {
                 tracing::error!("{} compile error: {}", label, String::from_utf8_lossy(msg));
             }
             return Err(e);
@@ -693,11 +772,7 @@ fn compile_vertex_shader_with_code(
     let mut vs = None;
     // SAFETY: code содержит валидный байткод скомпилированного вершинного шейдера.
     unsafe {
-        device.CreateVertexShader(
-            std::slice::from_raw_parts(code.GetBufferPointer() as *const u8, code.GetBufferSize()),
-            None,
-            Some(&mut vs),
-        )?;
+        device.CreateVertexShader(shader_bytes(&code)?, None, Some(&mut vs))?;
     }
     let vs = vs.ok_or_else(windows::core::Error::from_win32)?;
     Ok((vs, code))
@@ -711,11 +786,7 @@ fn compile_pixel_shader(
     let mut ps = None;
     // SAFETY: code содержит валидный байткод скомпилированного пиксельного шейдера.
     unsafe {
-        device.CreatePixelShader(
-            std::slice::from_raw_parts(code.GetBufferPointer() as *const u8, code.GetBufferSize()),
-            None,
-            Some(&mut ps),
-        )?;
+        device.CreatePixelShader(shader_bytes(&code)?, None, Some(&mut ps))?;
     }
     ps.ok_or_else(windows::core::Error::from_win32)
 }

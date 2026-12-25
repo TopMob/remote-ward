@@ -359,7 +359,7 @@ pub struct MftVideoDecoder {
     _com_guard: ComInitGuard,
 }
 
-fn create_video_d3d11_device() -> Result<ID3D11Device, windows::core::Error> {
+pub(crate) fn create_video_d3d11_device() -> Result<ID3D11Device, windows::core::Error> {
     let mut device = None;
     let mut context = None;
     // SAFETY: Создаём локальное D3D11-устройство с VIDEO_SUPPORT для аппаратного декодирования MFT.
@@ -1161,6 +1161,9 @@ mod tests {
     fn real_nv12_render_copy() {
         use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::*};
         let device = create_video_d3d11_device().unwrap();
+        for width in [0, 321, u32::MAX] {
+            assert!(crate::renderer::nv12_target(&device, width, 240).is_err());
+        }
         let other = create_video_d3d11_device().unwrap();
         let desc = D3D11_TEXTURE2D_DESC {
             Width: 324,

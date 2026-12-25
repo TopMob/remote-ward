@@ -8,20 +8,20 @@
 //! 3. Полное отсутствие разрывов кадров (tearing) и нулевая нагрузка на CPU при выводе.
 
 use windows::core::{s, Interface};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, HWND};
 use windows::Win32::Graphics::Direct3D::{
     D3D11_SRV_DIMENSION_TEXTURE2D, D3D_DRIVER_TYPE_HARDWARE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
-    ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
-    ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_BOX, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_FLAG,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_MAP_WRITE_DISCARD, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV,
-    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
-    D3D11_VIEWPORT,
+    ID3D11PixelShader, ID3D11RenderTargetView, ID3D11Resource, ID3D11SamplerState,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE,
+    D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_MAP, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD, D3D11_SAMPLER_DESC,
+    D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM,
@@ -215,6 +215,90 @@ pub(crate) fn copy_nv12(
     Ok(())
 }
 
+pub(crate) struct Mapping<'a> {
+    context: &'a ID3D11DeviceContext,
+    resource: &'a ID3D11Resource,
+    pub(crate) data: std::ptr::NonNull<u8>,
+    pitch: usize,
+}
+
+impl<'a> Mapping<'a> {
+    pub(crate) fn new(
+        context: &'a ID3D11DeviceContext,
+        resource: &'a ID3D11Resource,
+        mode: D3D11_MAP,
+    ) -> windows::core::Result<Self> {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: Both borrowed interfaces outlive the mapping of subresource zero.
+        unsafe { context.Map(resource, 0, mode, 0, Some(&mut mapped))? };
+        let Some(data) = std::ptr::NonNull::new(mapped.pData.cast()) else {
+            // SAFETY: Map succeeded, but no guard can take ownership of a null pointer.
+            unsafe { context.Unmap(resource, 0) };
+            return Err(E_POINTER.into());
+        };
+        Ok(Self {
+            context,
+            resource,
+            data,
+            pitch: mapped.RowPitch as usize,
+        })
+    }
+}
+
+impl Drop for Mapping<'_> {
+    fn drop(&mut self) {
+        // SAFETY: Each successful mapping is released once, on the same context.
+        unsafe { self.context.Unmap(self.resource, 0) };
+    }
+}
+
+/// # Safety
+/// The destination must hold the visible bytes of every row at the supplied pitch,
+/// be writable for the duration of the copy and not overlap the source.
+unsafe fn copy_plane(
+    dst: std::ptr::NonNull<u8>,
+    pitch: usize,
+    src: &[u8],
+    width: usize,
+) -> windows::core::Result<()> {
+    if width == 0 || pitch < width || src.is_empty() || !src.len().is_multiple_of(width) {
+        return Err(E_INVALIDARG.into());
+    }
+    let rows = src.len() / width;
+    if (rows - 1)
+        .checked_mul(pitch)
+        .and_then(|n| n.checked_add(width))
+        .is_none_or(|n| n > isize::MAX as usize)
+    {
+        return Err(E_INVALIDARG.into());
+    }
+    if width == pitch {
+        // SAFETY: Tightly packed rows cover exactly src.len() bytes.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_ptr(), src.len()) };
+    } else {
+        for (i, row) in src.chunks_exact(width).enumerate() {
+            // SAFETY: The checked range ends at the last visible byte, excluding padding.
+            unsafe {
+                std::ptr::copy_nonoverlapping(row.as_ptr(), dst.as_ptr().add(i * pitch), width)
+            };
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn plane_copy_preserves_padding_and_rejects_bad_pitch() {
+    let mut buffer = [255; 6];
+    let data = std::ptr::NonNull::new(buffer.as_mut_ptr()).unwrap();
+    // SAFETY: Valid layouts fit in the array. Invalid strides are rejected before use.
+    unsafe {
+        copy_plane(data, 4, &[1, 2, 3, 4], 2).unwrap();
+        assert!(copy_plane(data, 1, &[1, 2, 3, 4], 2).is_err());
+        assert!(copy_plane(data, usize::MAX, &[1, 2, 3, 4], 2).is_err());
+    }
+    assert_eq!(buffer, [1, 2, 255, 255, 3, 4]);
+}
+
 pub(crate) fn nv12_target(
     device: &ID3D11Device,
     w: u32,
@@ -224,12 +308,13 @@ pub(crate) fn nv12_target(
     ID3D11ShaderResourceView,
     ID3D11ShaderResourceView,
 )> {
-    let alloc_w = (w.max(2) + 1) & !1;
-    let alloc_h = (h.max(2) + 1) & !1;
+    if !core_protocol::valid_stream_size(w, h) {
+        return Err(E_INVALIDARG.into());
+    }
 
     let desc = D3D11_TEXTURE2D_DESC {
-        Width: alloc_w,
-        Height: alloc_h,
+        Width: w,
+        Height: h,
         MipLevels: 1,
         ArraySize: 1,
         Format: DXGI_FORMAT_NV12,
@@ -529,6 +614,10 @@ impl D3D11Renderer {
         self.egui_painter.update_textures(textures_delta)
     }
 
+    pub fn free_egui_textures(&mut self, ids: &[egui::TextureId]) {
+        self.egui_painter.free_textures(ids);
+    }
+
     /// Отрисовать элементы интерфейса egui поверх текущего SwapChain
     pub fn paint_egui(
         &mut self,
@@ -605,67 +694,15 @@ impl D3D11Renderer {
             self.create_nv12_textures(frame_w, frame_h)?;
         }
 
-        // Загружаем Y-плоскость (R8_UNORM)
-        if let Some(ref tex_y) = self.tex_y {
-            // SAFETY: tex_y создан с флагом D3D11_CPU_ACCESS_WRITE и D3D11_USAGE_DYNAMIC.
-            // Map с D3D11_MAP_WRITE_DISCARD возвращает валидный pData размером dst_pitch * frame_h.
-            unsafe {
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                self.context
-                    .Map(tex_y, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
-                let dst_pitch = mapped.RowPitch as usize;
-                let src_pitch = frame_w as usize;
-                let dst_slice = std::slice::from_raw_parts_mut(
-                    mapped.pData as *mut u8,
-                    dst_pitch * frame_h as usize,
-                );
-
-                if dst_pitch == src_pitch {
-                    // Аппаратно-векторизованное (AVX2/rep movsb) непрерывное копирование всей плоскости
-                    let total_bytes = src_pitch * frame_h as usize;
-                    dst_slice[..total_bytes].copy_from_slice(&y_plane[..total_bytes]);
-                } else {
-                    for row in 0..frame_h as usize {
-                        let src_start = row * src_pitch;
-                        let dst_start = row * dst_pitch;
-                        dst_slice[dst_start..dst_start + src_pitch]
-                            .copy_from_slice(&y_plane[src_start..src_start + src_pitch]);
-                    }
-                }
-                self.context.Unmap(tex_y, 0);
-            }
-        }
-
-        // Загружаем UV-плоскость (R8G8_UNORM, полувысота)
-        if let Some(ref tex_uv) = self.tex_uv {
-            let uv_h = frame_h / 2;
-            // SAFETY: tex_uv создан с D3D11_USAGE_DYNAMIC и D3D11_CPU_ACCESS_WRITE.
-            // Map возвращает валидный pData размером dst_pitch * uv_h.
-            unsafe {
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                self.context
-                    .Map(tex_uv, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
-                let dst_pitch = mapped.RowPitch as usize;
-                let src_pitch = frame_w as usize;
-                let dst_slice = std::slice::from_raw_parts_mut(
-                    mapped.pData as *mut u8,
-                    dst_pitch * uv_h as usize,
-                );
-
-                if dst_pitch == src_pitch {
-                    // Непрерывное копирование UV-плоскости в один проход
-                    let total_bytes = src_pitch * uv_h as usize;
-                    dst_slice[..total_bytes].copy_from_slice(&uv_plane[..total_bytes]);
-                } else {
-                    for row in 0..uv_h as usize {
-                        let src_start = row * src_pitch;
-                        let dst_start = row * dst_pitch;
-                        dst_slice[dst_start..dst_start + src_pitch]
-                            .copy_from_slice(&uv_plane[src_start..src_start + src_pitch]);
-                    }
-                }
-                self.context.Unmap(tex_uv, 0);
-            }
+        for (texture, plane) in [(&self.tex_y, y_plane), (&self.tex_uv, &uv_plane[..uv_size])] {
+            let mapped = Mapping::new(
+                &self.context,
+                texture.as_ref().ok_or(E_POINTER)?,
+                D3D11_MAP_WRITE_DISCARD,
+            )?;
+            // SAFETY: The dynamic R8 and R8G8 textures are created for these dimensions.
+            // Each visible row has frame_w bytes, with half as many rows for chroma.
+            unsafe { copy_plane(mapped.data, mapped.pitch, plane, frame_w as usize)? };
         }
 
         // Рендерим через NV12 пиксельный шейдер
@@ -682,7 +719,7 @@ impl D3D11Renderer {
         frame_w: u32,
         frame_h: u32,
     ) -> Result<bool, windows::core::Error> {
-        if frame_w == 0 || frame_h == 0 {
+        if !core_protocol::valid_stream_size(frame_w, frame_h) {
             return Ok(false);
         }
 
@@ -794,21 +831,11 @@ impl D3D11Renderer {
             self.context
                 .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
 
-            let mut mapped_cb = D3D11_MAPPED_SUBRESOURCE::default();
-            if self
-                .context
-                .Map(
-                    &self.cas_cb,
-                    0,
-                    D3D11_MAP_WRITE_DISCARD,
-                    0,
-                    Some(&mut mapped_cb),
-                )
-                .is_ok()
             {
+                let mapped = Mapping::new(&self.context, &self.cas_cb, D3D11_MAP_WRITE_DISCARD)?;
                 let data = [self.cas_strength, 0.0f32, 0.0f32, 0.0f32];
-                std::ptr::copy_nonoverlapping(data.as_ptr(), mapped_cb.pData as *mut f32, 4);
-                self.context.Unmap(&self.cas_cb, 0);
+                // SAFETY: The mapped constant buffer is 16 bytes, with no alignment requirement for u8.
+                std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), mapped.data.as_ptr(), 16);
             }
             self.context.PSSetShader(&self.ps_nv12, None);
             self.context
@@ -909,7 +936,7 @@ fn compile_vertex_shader(
     // SAFETY: code содержит валидный байткод скомпилированного вершинного шейдера.
     unsafe {
         device.CreateVertexShader(
-            std::slice::from_raw_parts(code.GetBufferPointer() as *const u8, code.GetBufferSize()),
+            crate::egui_painter::shader_bytes(&code)?,
             None,
             Some(&mut vs),
         )?;
@@ -926,7 +953,7 @@ fn compile_pixel_shader(
     // SAFETY: code содержит валидный байткод скомпилированного пиксельного шейдера.
     unsafe {
         device.CreatePixelShader(
-            std::slice::from_raw_parts(code.GetBufferPointer() as *const u8, code.GetBufferSize()),
+            crate::egui_painter::shader_bytes(&code)?,
             None,
             Some(&mut ps),
         )?;

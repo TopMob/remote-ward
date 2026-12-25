@@ -2,8 +2,7 @@ use super::*;
 use std::sync::Mutex;
 use std::time::Duration;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_STAGING,
+    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 
 // Output location does not establish whether the transform used hardware decode.
@@ -159,11 +158,8 @@ pub(super) fn texture_level(
             windows::Win32::Foundation::E_FAIL,
         ))?;
         context.CopyResource(&staging, &target);
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-        let level = *mapped.pData.cast::<u8>();
-        context.Unmap(&staging, 0);
-        Ok(level)
+        let mapped = crate::renderer::Mapping::new(&context, &staging, D3D11_MAP_READ)?;
+        Ok(mapped.data.as_ptr().read())
     }
 }
 

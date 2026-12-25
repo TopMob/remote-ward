@@ -259,7 +259,9 @@ impl RemoteWardClientApp {
                 if let Err(e) = d3d11.update_egui_textures(&data.textures_delta) {
                     tracing::debug!("Ошибка обновления текстур egui ({}): {:?}", context, e);
                 }
-                d3d11.paint_egui(screen_w, screen_h, data.pixels_per_point, &clipped)
+                let result = d3d11.paint_egui(screen_w, screen_h, data.pixels_per_point, &clipped);
+                d3d11.free_egui_textures(&data.textures_delta.free);
+                result
             } else {
                 return false;
             };

@@ -3,10 +3,11 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $target = Join-Path $root 'target'
 $triple = 'x86_64-pc-windows-msvc'
-if (Test-Path -LiteralPath "$target\$triple\release\client-app.exe" -PathType Leaf) {
+$releaseExe = Join-Path $target "$triple\release\client-app.exe"
+if (Test-Path -LiteralPath $releaseExe -PathType Leaf) {
     $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
     if (Get-Process -Name client-app -ErrorAction SilentlyContinue |
-        Where-Object { $_.SessionId -eq $sessionId }) {
+        Where-Object { $_.SessionId -eq $sessionId -and $_.Path -eq $releaseExe }) {
         exit 10
     }
 }

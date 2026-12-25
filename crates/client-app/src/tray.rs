@@ -18,7 +18,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use winit::event_loop::EventLoopProxy;
 
+#[cfg(debug_assertions)]
+pub const WINDOW_CLASS: &str = "RemoteWard.Launcher.Window.Debug.v1";
+#[cfg(debug_assertions)]
+const MUTEX_NAME: PCWSTR = w!("Local\\RemoteWard.Launcher.Instance.Debug.v1");
+#[cfg(not(debug_assertions))]
 pub const WINDOW_CLASS: &str = "RemoteWard.Launcher.Window.v1";
+#[cfg(not(debug_assertions))]
 const MUTEX_NAME: PCWSTR = w!("Local\\RemoteWard.Launcher.Instance.v1");
 const ACTIVATION_MESSAGE: PCWSTR = w!("RemoteWard.Launcher.Activate.v1");
 const CALLBACK: u32 = WM_APP + 0x33;

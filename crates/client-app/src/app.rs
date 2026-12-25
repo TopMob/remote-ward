@@ -1,4 +1,6 @@
 mod input_controller;
+#[cfg(test)]
+mod peer_baseline;
 mod resolution;
 mod session_runtime;
 mod window;

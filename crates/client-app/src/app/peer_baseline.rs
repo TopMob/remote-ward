@@ -146,9 +146,10 @@ async fn sample_video(
         if sample.reported_at != report {
             report = sample.reported_at;
             println!(
-                "t_ms={} rtt_us={} jitter_ms={:.2} expected={} missing={} repaired={} nacks={} capture_us={} encode_us={}",
+                "t_ms={} rtt_us={} jitter_ms={:.2} accepted_media={} invalid_media={} expected={} missing={} repaired={} nacks={} capture_us={} encode_us={}",
                 start.elapsed().as_millis(), session.current_rtt_us.load(Ordering::Relaxed),
-                sample.jitter_ms, sample.expected, sample.missing, sample.repaired,
+                sample.jitter_ms, sample.accepted_media, sample.invalid_media,
+                sample.expected, sample.missing, sample.repaired,
                 sample.nacks, sample.capture_us, sample.encode_us
             );
         }

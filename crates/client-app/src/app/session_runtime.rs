@@ -1,4 +1,48 @@
 use super::*;
+
+#[derive(Default)]
+struct MediaReads {
+    accepted: u64,
+    invalid: u64,
+    socket_errors: u64,
+}
+
+#[cfg(test)]
+mod media_stress;
+
+impl MediaReads {
+    fn needs_backoff(&mut self, kind: std::io::ErrorKind) -> bool {
+        use std::io::ErrorKind;
+        match kind {
+            ErrorKind::InvalidData => self.invalid += 1,
+            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted => {}
+            _ => {
+                self.socket_errors += 1;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[test]
+fn rejected_datagrams_do_not_delay_the_next_read() {
+    use std::io::ErrorKind;
+    let mut reads = MediaReads::default();
+    for _ in 0..5000 {
+        assert!(!reads.needs_backoff(ErrorKind::InvalidData));
+    }
+    for kind in [
+        ErrorKind::WouldBlock,
+        ErrorKind::TimedOut,
+        ErrorKind::Interrupted,
+    ] {
+        assert!(!reads.needs_backoff(kind));
+    }
+    assert!(reads.needs_backoff(ErrorKind::ConnectionReset));
+    assert_eq!((reads.invalid, reads.socket_errors), (5000, 1));
+}
+
 pub(super) fn create_mft_decoder(
     width: u32,
     height: u32,
@@ -1069,6 +1113,7 @@ pub(super) async fn spawn_streaming_pipeline(
             let mut window = ReceiveWindow::default();
             let mut previous_complete = None;
             let mut sequence_gaps = 0u64;
+            let mut reads = MediaReads::default();
             let mut nack_sent_window = 0u32;
             let mut last_stats_sent = Instant::now();
             let mut last_nack_instant = Instant::now() - Duration::from_millis(50);
@@ -1114,6 +1159,7 @@ pub(super) async fn spawn_streaming_pipeline(
                     let (packets_lost_window, repaired_pkts, total_pkts) =
                         reassembler.take_loss_counts();
                     let kbps = window.take_kbps(last_stats_sent.elapsed());
+                    let completed_reads = std::mem::take(&mut reads);
                     rx_metrics.kbps.store(kbps, Ordering::Relaxed);
                     let render_latency_us = rx_metrics.render_us.swap(0, Ordering::Relaxed);
                     {
@@ -1121,6 +1167,8 @@ pub(super) async fn spawn_streaming_pipeline(
                         sample.render_us = render_latency_us;
                         sample.nacks = nack_sent_window;
                         sample.expected = total_pkts;
+                        sample.invalid_media = completed_reads.invalid;
+                        sample.accepted_media = completed_reads.accepted;
                         sample.missing = packets_lost_window;
                         sample.repaired = repaired_pkts;
                         sample.jitter_ms = window.jitter_us / 1000.;
@@ -1129,6 +1177,9 @@ pub(super) async fn spawn_streaming_pipeline(
                     tracing::debug!(
                         kbps,
                         gaps,
+                        accepted_media = completed_reads.accepted,
+                        invalid_media = completed_reads.invalid,
+                        socket_errors = completed_reads.socket_errors,
                         missing = packets_lost_window,
                         repaired = repaired_pkts,
                         nack_reqs = nack_sent_window,
@@ -1176,6 +1227,7 @@ pub(super) async fn spawn_streaming_pipeline(
                 }
                 match video_socket_task.recv_from(&mut buf) {
                     Ok((len, src)) => {
+                        reads.accepted += 1;
                         if src.ip() != host_ctrl_addr.ip() {
                             continue;
                         }
@@ -1287,12 +1339,7 @@ pub(super) async fn spawn_streaming_pipeline(
                             Err(_) => {}
                         }
                     }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) =>
-                    {
+                    Err(e) if !reads.needs_backoff(e.kind()) => {
                         send_pending_nacks(
                             &mut reassembler,
                             session_id,
@@ -1302,7 +1349,6 @@ pub(super) async fn spawn_streaming_pipeline(
                             &mut nack_sent_window,
                             &control_cmd_tx_rx,
                         );
-                        continue;
                     }
                     Err(_) => {
                         std::thread::sleep(Duration::from_millis(1));

@@ -14,6 +14,8 @@ mod hud;
 #[derive(Default, Clone, Copy)]
 pub(crate) struct NetworkSample {
     pub expected: u64,
+    pub accepted_media: u64,
+    pub invalid_media: u64,
     pub nacks: u32,
     pub codec: Option<core_protocol::VideoCodec>,
     pub missing: u64,

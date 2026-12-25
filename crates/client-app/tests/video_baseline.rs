@@ -25,14 +25,15 @@ fn nearest_rank() {
 }
 
 fn baseline(backend: CaptureBackend, codec: VideoCodec) {
+    host_server::init_dpi();
     let (tx, rx) = mpsc::sync_channel(4);
     let overflow = Arc::new(AtomicBool::new(false));
     let ready = Arc::new(AtomicBool::new(false));
     let enabled = ready.clone();
     let full = overflow.clone();
-    let state = Mutex::new(Pipeline::default());
-    let threaded = backend == CaptureBackend::Wgc
-        && std::env::var("REMOTE_WARD_ENCODE_WORKER").as_deref() == Ok("1");
+    let pipeline = Pipeline::default();
+    let threaded = backend == CaptureBackend::Wgc && pipeline.is_threaded();
+    let state = Mutex::new(pipeline);
     let skips = Arc::new(AtomicU64::new(0));
     let skipped = skips.clone();
     let clock = Instant::now();
@@ -135,7 +136,7 @@ fn baseline(backend: CaptureBackend, codec: VideoCodec) {
 macro_rules! route {
     ($name:ident,$backend:ident,$codec:ident) => {
         #[test]
-        #[ignore = "requires NVIDIA display, moving desktop and matching MFT"]
+        #[ignore = "requires a moving Windows desktop and matching video codecs"]
         fn $name() {
             baseline(CaptureBackend::$backend, VideoCodec::$codec);
         }

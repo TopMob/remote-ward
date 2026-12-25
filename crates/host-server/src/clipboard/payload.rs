@@ -229,17 +229,62 @@ pub(super) enum Snapshot {
     Unsupported,
 }
 
+struct PrivacyFormats {
+    exclude: u32,
+    ignore: u32,
+    history: u32,
+    cloud: u32,
+}
+
+impl PrivacyFormats {
+    fn registered() -> Option<&'static Self> {
+        static FORMATS: std::sync::OnceLock<Option<PrivacyFormats>> = std::sync::OnceLock::new();
+        FORMATS
+            .get_or_init(|| {
+                Some(Self {
+                    exclude: raw::register_format("ExcludeClipboardContentFromMonitorProcessing")?
+                        .get(),
+                    ignore: raw::register_format("Clipboard Viewer Ignore")?.get(),
+                    history: raw::register_format("CanIncludeInClipboardHistory")?.get(),
+                    cloud: raw::register_format("CanUploadToCloudClipboard")?.get(),
+                })
+            })
+            .as_ref()
+    }
+
+    fn permits_copy(
+        &self,
+        available: impl Fn(u32) -> bool,
+        flag: impl Fn(u32) -> Option<u32>,
+    ) -> bool {
+        !available(self.exclude)
+            && !available(self.ignore)
+            && [self.history, self.cloud]
+                .into_iter()
+                .all(|id| !available(id) || flag(id) == Some(1))
+    }
+}
+
 pub(super) fn snapshot(
     expected: NonZeroU32,
     files: bool,
     marker: Option<Marker>,
 ) -> Option<Snapshot> {
+    let formats = PrivacyFormats::registered();
     let guard = Clipboard::new_attempts(5).ok()?;
     if seq_num() != Some(expected) {
         return None;
     }
     if marker.is_some_and(Marker::matches) {
         return Some(Snapshot::Own);
+    }
+    if !formats.is_some_and(|formats| {
+        formats.permits_copy(is_format_avail, |id| {
+            let mut value = [0; 4];
+            (raw::get(id, &mut value).ok()? == value.len()).then(|| u32::from_le_bytes(value))
+        })
+    }) {
+        return Some(Snapshot::Unsupported);
     }
     Some(match read(guard, files) {
         Some((kind, bytes)) => Snapshot::Copy(kind, bytes),
@@ -430,6 +475,39 @@ mod tests {
             data[4..8].fill(255);
             assert!(dib_len(&data, kind).is_none());
         }
+    }
+
+    #[test]
+    fn clipboard_privacy_markers_and_dword_flags_are_checked_before_copy() {
+        let formats = PrivacyFormats {
+            exclude: 1,
+            ignore: 2,
+            history: 3,
+            cloud: 4,
+        };
+        assert!(formats.permits_copy(|_| false, |_| panic!()));
+        for marker in [formats.exclude, formats.ignore] {
+            assert!(!formats.permits_copy(|id| id == marker, |_| panic!()));
+        }
+        for flag in [formats.history, formats.cloud] {
+            for value in [None, Some(0), Some(2)] {
+                assert!(!formats.permits_copy(|id| id == flag, |_| value));
+            }
+        }
+        assert!(formats.permits_copy(|id| id >= 3, |_| Some(1)));
+        assert!(!formats.permits_copy(|id| id >= 3, |id| Some(u32::from(id == 3))));
+    }
+
+    #[test]
+    fn long_filename_survives_collection_and_staging() {
+        let name = format!("{}.txt", "ф".repeat(226));
+        let src = tempfile::tempdir().unwrap();
+        let path = src.path().join(&name);
+        std::fs::write(&path, b"example").unwrap();
+        let data = collect(vec![path]).unwrap();
+        let (_dir, files) = stage(&data).unwrap();
+        assert_eq!(Path::new(&files[0]).file_name().unwrap(), name.as_str());
+        assert_eq!(std::fs::read(&files[0]).unwrap(), b"example");
     }
 
     #[test]

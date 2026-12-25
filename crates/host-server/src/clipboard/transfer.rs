@@ -95,35 +95,47 @@ impl Incoming {
     pub fn new(meta: Meta, now: Instant) -> Self {
         Self {
             meta,
-            bytes: vec![0; meta.size as usize],
+            bytes: Vec::new(),
             next: 0,
             mask: 0,
             progress: now,
         }
     }
     pub fn percent(&self) -> u32 {
-        (self.next * 100 / self.bytes.len().div_ceil(CHUNK)) as u32
+        (self.next * 100 / (self.meta.size as usize).div_ceil(CHUNK)) as u32
     }
     pub fn push(&mut self, index: usize, bytes: &[u8], now: Instant) -> bool {
         if index < self.next || index >= self.next + WINDOW {
             return false;
         }
+        let total = self.meta.size as usize;
         let start = index * CHUNK;
         let bit = 1 << (index - self.next);
-        if self.mask & bit != 0
-            || start >= self.bytes.len()
-            || bytes.len() != CHUNK.min(self.bytes.len() - start)
-        {
+        if self.mask & bit != 0 || start >= total || bytes.len() != CHUNK.min(total - start) {
             return false;
         }
-        self.bytes[start..start + bytes.len()].copy_from_slice(bytes);
+        let end = start + bytes.len();
+        if end > self.bytes.capacity() {
+            let capacity = end.max(self.bytes.capacity() * 2).min(total);
+            if self
+                .bytes
+                .try_reserve_exact(capacity - self.bytes.len())
+                .is_err()
+            {
+                return false;
+            }
+        }
+        if end > self.bytes.len() {
+            self.bytes.resize(end, 0);
+        }
+        self.bytes[start..end].copy_from_slice(bytes);
         self.mask |= bit;
         self.progress = now;
         while self.mask & 1 != 0 {
             self.mask >>= 1;
             self.next += 1;
         }
-        self.next * CHUNK >= self.bytes.len()
+        self.next * CHUNK >= total
     }
     pub fn ack(&self) -> Packet {
         Packet::Ack {
@@ -140,6 +152,38 @@ mod tests {
     use crate::{clipboard::Kind, server::video_payload_kbps};
     use core_protocol::ControlMessage;
     use std::cell::RefCell;
+
+    #[test]
+    fn incoming_grows_only_for_valid_chunks_and_waits_for_the_declared_end() {
+        let now = Instant::now();
+        let meta = Meta {
+            id: 1,
+            base: 0,
+            size: 20 << 20,
+            raw: 128 << 20,
+            crc: 0,
+            kind: Kind::Dib,
+        };
+        assert!(super::super::payload::allowed(meta, false));
+        let mut rx = Incoming::new(meta, now);
+        assert!(!rx.push(WINDOW, &[1; CHUNK], now));
+        assert!(!rx.push(0, &[1; CHUNK - 1], now));
+        assert_eq!(rx.bytes.capacity(), 0);
+        assert!(!rx.push(1, &[2; CHUNK], now));
+        assert!(!rx.push(0, &[1; CHUNK], now));
+        assert_eq!(rx.bytes.len(), 2 * CHUNK);
+        assert!(rx.bytes.capacity() < WINDOW * CHUNK);
+        assert_eq!(rx.bytes[CHUNK], 2);
+        assert_eq!(rx.percent(), 0);
+        assert!(matches!(
+            rx.ack(),
+            Packet::Ack {
+                next: 2,
+                mask: 0,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn video_and_clipboard_fit_after_packetization() {

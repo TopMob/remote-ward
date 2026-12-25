@@ -1,4 +1,29 @@
 use super::*;
+use crate::log_buffer::LogEntry;
+
+fn log_filter(query: &str) -> impl Fn(&LogEntry) -> bool {
+    let needle = query.trim().to_lowercase();
+    move |entry| {
+        needle.is_empty()
+            || entry.message.to_lowercase().contains(&needle)
+            || entry.target.to_lowercase().contains(&needle)
+    }
+}
+
+#[test]
+fn log_filter_matches_russian_messages_and_mixed_case_targets() {
+    let entry = LogEntry {
+        level: tracing::Level::ERROR,
+        target: "host_server::Захват".into(),
+        message: "Ошибка при приёме кадра".into(),
+    };
+    assert!(log_filter("ошибка")(&entry));
+    assert!(log_filter("  ПРИЁМ  ")(&entry));
+    assert!(log_filter("SERVER::захват")(&entry));
+    assert!(log_filter("  ")(&entry));
+    assert!(!log_filter("звук")(&entry));
+}
+
 impl LauncherUI {
     pub(super) fn draw_diagnostics_tab(&mut self, ui: &mut egui::Ui) {
         // Верхняя карточка: система, кодеки и мониторы
@@ -78,7 +103,7 @@ impl LauncherUI {
             ui.add(
                 egui::TextEdit::singleline(&mut self.log_filter)
                     .desired_width(filter_w)
-                    .hint_text("Фильтр"),
+                    .hint_text("Поиск по журналу"),
             );
             if ui.button("Копировать всё").clicked() {
                 let dump = logs
@@ -88,7 +113,7 @@ impl LauncherUI {
                     .join("\n");
                 ui.output_mut(|o| o.copied_text = dump);
             }
-            if ui.button("Очистить").clicked() {
+            if ui.button("Очистить журнал").clicked() {
                 crate::log_buffer::clear_logs();
             }
         });
@@ -103,13 +128,10 @@ impl LauncherUI {
                 .stick_to_bottom(true)
                 .max_height(ui.available_height().max(180.0))
                 .show(ui, |ui| {
-                    let needle = self.log_filter.trim().to_ascii_lowercase();
+                    let matches = log_filter(&self.log_filter);
                     let mut shown = 0usize;
                     for entry in &logs {
-                        if !needle.is_empty()
-                            && !entry.message.to_ascii_lowercase().contains(&needle)
-                            && !entry.target.to_ascii_lowercase().contains(&needle)
-                        {
+                        if !matches(entry) {
                             continue;
                         }
                         shown += 1;
@@ -135,11 +157,12 @@ impl LauncherUI {
                         });
                     }
                     if shown == 0 {
-                        ui.label(
-                            RichText::new("Записей нет.")
-                                .size(14.0)
-                                .color(theme::TEXT_FAINT),
-                        );
+                        let message = if logs.is_empty() {
+                            "Записей нет."
+                        } else {
+                            "Совпадений нет. Измените запрос или очистите поле поиска."
+                        };
+                        ui.label(RichText::new(message).size(14.0).color(theme::TEXT_FAINT));
                     }
                 });
         });

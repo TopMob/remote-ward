@@ -12,7 +12,7 @@ use windows::core::{GUID, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eRender, IAudioCaptureClient, IAudioClient,
-    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_E_DEVICE_INVALIDATED,
+    IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_E_DEVICE_INVALIDATED,
     AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
@@ -101,11 +101,98 @@ impl Drop for ComInitGuard {
 struct EventHandleGuard(HANDLE);
 
 pub struct RenderStream {
-    pub client: IAudioClient,
+    render: IAudioRenderClient,
+    client: IAudioClient,
     event: Option<EventHandleGuard>,
+    block_align: usize,
+}
+
+struct PendingRender<'a> {
+    release: &'a dyn Fn(u32) -> windows::core::Result<()>,
+    pending: bool,
+}
+
+impl Drop for PendingRender<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            let _ = (self.release)(0);
+        }
+    }
+}
+
+// SAFETY: get must return exclusive storage for frames * block_align bytes.
+// release ends that access on the same thread, with zero discarding a shared-mode packet.
+unsafe fn write_render_packet(
+    frames: u32,
+    block_align: usize,
+    get: impl FnOnce(u32) -> windows::core::Result<*mut u8>,
+    release: impl Fn(u32) -> windows::core::Result<()>,
+    fill: impl FnOnce(&mut [u8]),
+) -> windows::core::Result<()> {
+    if frames == 0 {
+        return Ok(());
+    }
+    let len = (frames as usize)
+        .checked_mul(block_align)
+        .filter(|&n| n > 0 && n <= isize::MAX as usize)
+        .ok_or(windows::Win32::Foundation::E_INVALIDARG)?;
+    let ptr = get(frames)?;
+    let mut packet = PendingRender {
+        release: &release,
+        pending: true,
+    };
+    if ptr.is_null() {
+        return Err(windows::Win32::Foundation::E_POINTER.into());
+    }
+    // SAFETY: GetBuffer grants this exact writable range until ReleaseBuffer.
+    // Initialize it before constructing a Rust reference, including any unused channels.
+    let bytes = unsafe {
+        ptr.write_bytes(0, len);
+        std::slice::from_raw_parts_mut(ptr, len)
+    };
+    fill(bytes);
+    packet.pending = false;
+    release(frames)
 }
 
 impl RenderStream {
+    pub fn start(&self, label: &str, log_volume: bool) -> windows::core::Result<u32> {
+        // SAFETY: open initialized this shared-mode client and owns its event and service.
+        unsafe {
+            crate::audio::disable_session_ducking(&self.client, label, log_volume);
+            let frames = self.client.GetBufferSize()?;
+            self.client.Start()?;
+            Ok(frames)
+        }
+    }
+
+    pub fn padding(&self) -> windows::core::Result<u32> {
+        // SAFETY: the initialized client stays alive for the entire call.
+        unsafe { self.client.GetCurrentPadding() }
+    }
+
+    pub fn stop(&self) -> windows::core::Result<()> {
+        // SAFETY: the initialized client stays alive for the entire call.
+        unsafe { self.client.Stop() }
+    }
+
+    pub fn write(
+        &mut self,
+        frames: u32,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> windows::core::Result<()> {
+        // SAFETY: block_align comes from the format passed to Initialize. Both
+        // operations use the same exclusive borrow of the shared-mode stream.
+        unsafe {
+            write_render_packet(
+                frames,
+                self.block_align,
+                |n| self.render.GetBuffer(n),
+                |n| self.render.ReleaseBuffer(n, 0),
+                fill,
+            )
+        }
+    }
     pub fn wait(&self) {
         if let Some(event) = &self.event {
             event.wait();
@@ -181,7 +268,17 @@ impl RenderStream {
                         }
                     }
                     let fmt = if mix { parse(ptr)? } else { canonical };
-                    return Ok((Self { client, event }, fmt));
+                    let block_align = usize::from((*ptr).nBlockAlign);
+                    let render = client.GetService()?;
+                    return Ok((
+                        Self {
+                            render,
+                            client,
+                            event,
+                            block_align,
+                        },
+                        fmt,
+                    ));
                 }
             }
         }
@@ -1191,6 +1288,114 @@ impl Drop for WasapiAudioCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_initializes_only_requested_frames_and_releases_once() {
+        use std::cell::Cell;
+        use std::mem::MaybeUninit;
+        let mut memory = [MaybeUninit::uninit(); 10];
+        memory[0].write(0x55_u8);
+        memory[9].write(0x55);
+        let released = Cell::new(None);
+        // SAFETY: The mock exposes exactly eight writable bytes between two sentinels.
+        unsafe {
+            write_render_packet(
+                2,
+                4,
+                |frames| {
+                    assert_eq!(frames, 2);
+                    Ok(memory[1..].as_mut_ptr().cast())
+                },
+                |frames| {
+                    assert_eq!(released.replace(Some(frames)), None);
+                    Ok(())
+                },
+                |dst| {
+                    assert_eq!(released.get(), None);
+                    assert_eq!(dst, [0; 8]);
+                    dst[0] = 17;
+                },
+            )
+            .unwrap();
+            assert_eq!(released.get(), Some(2));
+            assert_eq!(
+                memory.map(|byte| byte.assume_init()),
+                [0x55, 17, 0, 0, 0, 0, 0, 0, 0, 0x55]
+            );
+        }
+    }
+
+    #[test]
+    fn render_skips_empty_packets_and_does_not_retry_failed_release() {
+        use std::cell::Cell;
+        let mut bytes = [0_u8; 4];
+        let releases = Cell::new(0);
+        // SAFETY: Only the final call returns a packet, backed by four writable bytes.
+        unsafe {
+            write_render_packet(
+                0,
+                4,
+                |_| unreachable!(),
+                |_| unreachable!(),
+                |_| unreachable!(),
+            )
+            .unwrap();
+            assert!(write_render_packet(
+                2,
+                usize::MAX,
+                |_| unreachable!(),
+                |_| unreachable!(),
+                |_| unreachable!()
+            )
+            .is_err());
+            assert!(write_render_packet(
+                1,
+                4,
+                |_| Err(AUDCLNT_E_DEVICE_INVALIDATED.into()),
+                |_| unreachable!(),
+                |_| unreachable!()
+            )
+            .is_err());
+            let failed = write_render_packet(
+                1,
+                4,
+                |_| Ok(bytes.as_mut_ptr()),
+                |frames| {
+                    releases.set(releases.get() + 1);
+                    assert_eq!(frames, 1);
+                    Err(AUDCLNT_E_DEVICE_INVALIDATED.into())
+                },
+                |_| {},
+            );
+            assert_eq!(failed.unwrap_err().code(), AUDCLNT_E_DEVICE_INVALIDATED);
+        }
+        assert_eq!(releases.get(), 1);
+    }
+
+    #[test]
+    fn render_discards_unfinished_packet_on_unwind() {
+        use std::cell::Cell;
+        let released = Cell::new(None);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut bytes = [0_u8; 4];
+            // SAFETY: The packet stays valid until the guard runs during unwinding.
+            unsafe {
+                write_render_packet(
+                    1,
+                    4,
+                    |_| Ok(bytes.as_mut_ptr()),
+                    |frames| {
+                        released.set(Some(frames));
+                        Ok(())
+                    },
+                    |_| panic!("interrupted render"),
+                )
+                .unwrap();
+            }
+        }));
+        assert!(result.is_err());
+        assert_eq!(released.get(), Some(0));
+    }
 
     #[test]
     fn capture_releases_source_before_decoding_and_emitting() {

@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use windows::core::GUID;
 use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER};
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_E_UNSUPPORTED_FORMAT, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_E_UNSUPPORTED_FORMAT,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -282,7 +282,6 @@ fn write_pcm_frames(queue: &mut VecDeque<u8>, dst_bytes: &mut [u8], format: Audi
 }
 
 struct ActiveAudioEndpoint {
-    render_client: IAudioRenderClient,
     stream: host_server::audio_capture::RenderStream,
     buffer_frame_count: u32,
     device_id: String,
@@ -308,15 +307,10 @@ unsafe fn init_endpoint(
         AudioOutputFormat::CANONICAL,
         |ptr| parse_wave_format(ptr),
     )?;
-    let audio_client = &stream.client;
-    host_server::audio::disable_session_ducking(audio_client, "audio-player", true);
-    let buffer_frame_count = audio_client.GetBufferSize()?;
-    let render_client: IAudioRenderClient = audio_client.GetService()?;
-    audio_client.Start()?;
+    let buffer_frame_count = stream.start("audio-player", true)?;
 
     Ok(ActiveAudioEndpoint {
         stream,
-        render_client,
         buffer_frame_count,
         device_id,
         format,
@@ -454,7 +448,7 @@ impl WasapiAudioPlayer {
                 }
 
                 if !need_reinit {
-                    let pad_res = active.stream.client.GetCurrentPadding();
+                    let pad_res = active.stream.padding();
                     match pad_res {
                         Ok(padding) => {
                             let mut queue = audio_queue.lock();
@@ -485,22 +479,16 @@ impl WasapiAudioPlayer {
                                         );
                                     }
                                 }
-                                match active.render_client.GetBuffer(n) {
-                                    Ok(ptr) if !ptr.is_null() => {
-                                        let dst = std::slice::from_raw_parts_mut(
-                                            ptr,
-                                            n as usize * active.format.block_align,
-                                        );
+                                need_reinit = active
+                                    .stream
+                                    .write(n, |dst| {
                                         write_pcm_frames_from_slice(
                                             playback.samples.make_contiguous(),
                                             dst,
                                             active.format,
                                         );
-                                        need_reinit =
-                                            active.render_client.ReleaseBuffer(n, 0).is_err();
-                                    }
-                                    _ => need_reinit = true,
-                                }
+                                    })
+                                    .is_err();
                             }
                         }
                         Err(e) => {
@@ -514,7 +502,7 @@ impl WasapiAudioPlayer {
                 }
 
                 if need_reinit {
-                    let _ = active.stream.client.Stop();
+                    let _ = active.stream.stop();
                     selected = sound.output.lock().clone();
                     if let Ok(new_ep) = init_endpoint(&enumerator, selected.as_deref()) {
                         tracing::info!(
@@ -529,7 +517,7 @@ impl WasapiAudioPlayer {
                 }
             }
 
-            let _ = active.stream.client.Stop();
+            let _ = active.stream.stop();
         }
 
         Ok(())

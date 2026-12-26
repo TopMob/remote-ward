@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use windows::core::GUID;
 use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER};
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+    eConsole, eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_E_UNSUPPORTED_FORMAT, DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{
@@ -441,24 +441,16 @@ impl VirtualMicPlayer {
             let (_registration, changed) =
                 crate::audio_capture::watch_output(&enumerator).map_err(|e| e.to_string())?;
             let (device, dev_name) = find_virtual_cable_render_device(&enumerator)?;
-            let (stream, active_fmt) = crate::audio_capture::RenderStream::open(
+            let (mut stream, active_fmt) = crate::audio_capture::RenderStream::open(
                 &device,
                 250_000,
                 AudioOutputFormat::CANONICAL,
                 |ptr| parse_wave_format(ptr),
             )
             .map_err(|e| e.to_string())?;
-            let audio_client = &stream.client;
-            crate::audio::disable_session_ducking(audio_client, "virtual-mic", false);
-            let buffer_frames = audio_client
-                .GetBufferSize()
-                .map_err(|e| format!("GetBufferSize: {e}"))?;
-            let render_client: IAudioRenderClient = audio_client
-                .GetService()
-                .map_err(|e| format!("GetService(IAudioRenderClient): {e}"))?;
-            audio_client
-                .Start()
-                .map_err(|e| format!("IAudioClient::Start: {e}"))?;
+            let buffer_frames = stream
+                .start("virtual-mic", false)
+                .map_err(|e| format!("WASAPI start: {e}"))?;
 
             tracing::info!(
                 "Виртуальный микрофон хоста запущен -> '{}' ({} Гц, {} кан.)",
@@ -471,11 +463,11 @@ impl VirtualMicPlayer {
             while is_running.load(Ordering::Relaxed) {
                 stream.wait();
                 if changed.load(Ordering::Acquire) {
-                    let _ = audio_client.Stop();
+                    let _ = stream.stop();
                     return Err("Изменился системный выход Windows".into());
                 }
-                let padding = audio_client
-                    .GetCurrentPadding()
+                let padding = stream
+                    .padding()
                     .map_err(|e| format!("GetCurrentPadding: {e}"))?;
                 let available = buffer_frames.saturating_sub(padding);
                 if available > 0 {
@@ -487,25 +479,16 @@ impl VirtualMicPlayer {
                         Instant::now(),
                     );
                     if n > 0 {
-                        let ptr = render_client
-                            .GetBuffer(n)
-                            .map_err(|e| format!("GetBuffer: {e}"))?;
-                        if ptr.is_null() {
-                            return Err("Пустой буфер WASAPI".into());
-                        }
-                        let dst = std::slice::from_raw_parts_mut(
-                            ptr,
-                            n as usize * active_fmt.block_align,
-                        );
-                        write_pcm_frames(&mut playback.samples, dst, active_fmt);
-                        render_client
-                            .ReleaseBuffer(n, 0)
-                            .map_err(|e| format!("ReleaseBuffer: {e}"))?;
+                        stream
+                            .write(n, |dst| {
+                                write_pcm_frames(&mut playback.samples, dst, active_fmt);
+                            })
+                            .map_err(|e| format!("WASAPI render: {e}"))?;
                     }
                 }
             }
 
-            let _ = audio_client.Stop();
+            let _ = stream.stop();
             Ok(())
         }
     }

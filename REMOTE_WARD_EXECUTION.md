@@ -123,7 +123,7 @@ Review the current Remote-Ward diff read-only against the affected audit IDs, th
 | `REND-06` | 1447 | Medium | 0+4 | 0+4 | В фазе 0 проверить границы и ошибки COM. Затем проверить освобождение текстур после рисования. | Частично |
 | `ENC-04` | 778 | High | 2 | 0+2 | Сначала проверить длины и освобождение буферов. В фазе 2 проверить выравнивание, шаг строк и управление битрейтом. | Открыто |
 | `ENC-06` | 804 | High | 0+2 | 0+2 | Развести безопасную загрузку и время жизни NVENC с экспериментами над режимами качества и задержки. | Открыто |
-| `AUD-06` | 1191 | Medium | 4 | 0+4 | Сначала проверить инициализацию выходной памяти. Затем проверить опрос устройств, приоритеты и очистку. | Открыто |
+| `AUD-06` | 1191 | Medium | 4 | 0+4 | Сначала проверить инициализацию выходной памяти. Затем проверить опрос устройств, приоритеты и очистку. | Частично |
 | `AUD-02` | 1140 | High | 0 | 0 | Проверить время удержания непустого буфера и корректность пары вызовов. Уточнение по нулю дано выше. | Частично |
 | `CLIP-01` | 1224 | High | 0 | 0+4 | Сначала проверить валидацию и резервирование памяти. Затем разделить обработку файлов и обслуживание канала. | Частично |
 | `CLIP-02` | 1237 | High | 0 | 0 | Проверить ограничения длины пути при передаче файла и поддержку путей во всей цепочке. | Частично |
@@ -439,5 +439,11 @@ Review the current Remote-Ward diff read-only against the affected audit IDs, th
 На `54c2962` оба пути (supervisor и session_runtime) могли выполнять Opus и UDP между GetBuffer и ReleaseBuffer. [Нулевой пакет](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer) разрешалось освобождать. Гипотеза о нарушении контракта одним вызовом ReleaseBuffer(0) отклонена. Теперь пустой пакет завершает чтение до следующего пробуждения. Непустой освобождается один раз в том же потоке, включая тишину. До [освобождения](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-releasebuffer) данные только копируются в память, выделенную до Start по [GetBufferSize](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getbuffersize). Чтение сэмплов из байтов, проверка активности, ресемплинг и вызов обработчика выполняются после. Очередь не добавлена.
 
 `cargo test --locked -p host-server --lib audio_capture` — 7 прошли, включая перезапись исходного буфера при освобождении, PCM16/24/32 и Float32 со смещением, пустой, тихий и слишком большой пакеты, передачу ошибки освобождения. Clippy host-server прошёл. Измерения длительности удержания и потерь звука на реальных устройствах, проверка перезапуска в AUD-04 остаются открыты.
+
+### 26.12.2026 · AUD-06 · память вывода WASAPI
+
+У плеера клиента и виртуального микрофона был общий риск. [GetBuffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-getbuffer) предоставляет место для записи, а [создание среза Rust](https://doc.rust-lang.org/std/slice/fn.from_raw_parts_mut.html) требует уже инициализированных байтов. Оба пути переведены на RenderStream::write. Размер проверяется по nBlockAlign формата Initialize. Память обнуляется до создания среза. При раскрутке стека незавершённый пакет [отменяется в shared mode](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-releasebuffer). RenderStream владеет сервисом, клиентом и событием в порядке освобождения, вынести поле client больше нельзя.
+
+`cargo test --locked -p host-server -p client-app --lib -- audio mic_output` — 27 прошли. Тесты на MaybeUninit с контрольными байтами, переполнении, ошибках GetBuffer и ReleaseBuffer, отказе внутри заполнения. Clippy обеих библиотек со всеми целями прошёл. Реальные устройства не открывались.
 
 Записывайте только воспроизводимые результаты без токенов, содержимого буфера обмена и пользовательских данных.

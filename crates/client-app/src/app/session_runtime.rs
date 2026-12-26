@@ -718,6 +718,8 @@ pub(super) async fn spawn_streaming_pipeline(
     });
     let clipboard = clip.as_ref().map(|exchange| exchange.progress.clone());
     let current_rtt_rx = Arc::clone(&current_rtt_us);
+    let feedback_rtt = Arc::new(AtomicU32::new(0));
+    let feedback_pong = feedback_rtt.clone();
     tasks.push(tokio::spawn(async move {
         let mut buf = [0u8; 2048];
         loop {
@@ -954,6 +956,7 @@ pub(super) async fn spawn_streaming_pipeline(
                                     Instant::now(),
                                 ) {
                                     current_rtt_rx.store(rtt, Ordering::Relaxed);
+                                    feedback_pong.store(rtt, Ordering::Relaxed);
                                 }
                             }
                             ControlMessage::Disconnect { reason, .. } => {
@@ -1275,7 +1278,7 @@ pub(super) async fn spawn_streaming_pipeline(
                     let nack_repaired = repaired_pkts.min(u32::MAX as u64) as u32;
                     let _ = control_cmd_tx_rx.send(ControlMessage::ClientStats {
                         session_id,
-                        rtt_us: current_rtt_stats.load(Ordering::Relaxed),
+                        rtt_us: feedback_rtt.swap(0, Ordering::Relaxed),
                         jitter_us: window.jitter_us.round() as u32,
                         decode_latency_us: rx_metrics.decode_us.swap(0, Ordering::Relaxed),
                         render_latency_us,

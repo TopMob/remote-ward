@@ -756,7 +756,8 @@ impl RemoteWardHost {
                                             .swap(0, Ordering::Relaxed);
                                         let (new_bitrate, want_keyframe) = {
                                             slow.store(
-                                                rtt_us > 80_000
+                                                rtt_us == 0
+                                                    || rtt_us > 80_000
                                                     || packet_loss_rate > 0.01
                                                     || nack_sent_count > 2,
                                                 Ordering::Relaxed,

@@ -34,7 +34,11 @@ pub struct CongestionController {
     min_rtt_set_at: Instant,
     candidate_min_rtt_us: u32,
     candidate_window_started_at: Instant,
+    low_rate_since: Option<Instant>,
     needs_keyframe: bool,
+    previous_backoff: bool,
+    severe_loss: bool,
+    clean_reports: u32,
 }
 
 impl CongestionController {
@@ -55,7 +59,11 @@ impl CongestionController {
             min_rtt_set_at: now,
             candidate_min_rtt_us: u32::MAX,
             candidate_window_started_at: now,
+            low_rate_since: None,
             needs_keyframe: false,
+            previous_backoff: false,
+            severe_loss: false,
+            clean_reports: 0,
         }
     }
 
@@ -175,6 +183,17 @@ impl CongestionController {
         let raw_loss_rate = packet_loss_rate.clamp(0.0, 1.0);
         let denom = sent_packets.max(200) as f32;
         let repaired_rate = (nack_repaired_packets as f32 / denom).clamp(0.0, 1.0);
+        let repair_pressure = nack_repaired_packets >= 4 && repaired_rate > 0.03;
+        let loss_pressure = raw_loss_rate > 0.02;
+        let active = sent_packets >= 50;
+        let old_bitrate = self.current_bitrate_kbps;
+        let floor = self.config.min_bitrate_kbps;
+        let near_floor = old_bitrate <= floor.saturating_add((floor / 2).min(4_000));
+        if near_floor && !repair_pressure && !loss_pressure && rtt_us > 0 {
+            self.low_rate_since.get_or_insert(now);
+        } else {
+            self.low_rate_since = None;
+        }
 
         if rtt_us > 0 {
             if self.min_rtt_us == u32::MAX || rtt_us < self.min_rtt_us {
@@ -186,7 +205,16 @@ impl CongestionController {
                 // Promote the accumulated candidate BEFORE starting a new candidate window,
                 // so a transient spike exactly on the window boundary cannot wipe it.
                 let promoted = self.candidate_min_rtt_us.min(rtt_us);
-                self.min_rtt_us = promoted;
+                let threshold = self
+                    .min_rtt_us
+                    .saturating_add(self.config.bufferbloat_threshold_us);
+                let elevated = promoted > threshold && self.smoothed_rtt_us > threshold as f32;
+                let drained = self
+                    .low_rate_since
+                    .is_some_and(|at| now.saturating_duration_since(at) >= self.min_rtt_window);
+                if !loss_pressure && !repair_pressure && (!active || !elevated || drained) {
+                    self.min_rtt_us = promoted;
+                }
                 self.min_rtt_set_at = now;
                 self.candidate_min_rtt_us = rtt_us;
                 self.candidate_window_started_at = now;
@@ -209,80 +237,73 @@ impl CongestionController {
         }
 
         let smoothed_rtt = self.smoothed_rtt_us.round() as u32;
-        let is_bufferbloat = self.min_rtt_us != u32::MAX
-            && self.smoothed_rtt_us > 0.0
-            && smoothed_rtt
-                > self
-                    .min_rtt_us
-                    .saturating_add(self.config.bufferbloat_threshold_us);
-
-        let old_bitrate = self.current_bitrate_kbps;
-
-        // 1. Невосстановленные потери пакетов
-        if raw_loss_rate > 0.02 {
-            // Мультипликативное снижение битрейта пропорционально потерям
-            let backoff_factor = (1.0 - (raw_loss_rate * 2.0).min(0.35)).max(0.65);
-            let target = (self.current_bitrate_kbps as f32 * backoff_factor) as u32;
-            self.current_bitrate_kbps = target.max(self.config.min_bitrate_kbps);
-
-            if raw_loss_rate >= 0.05 {
-                self.needs_keyframe = true;
-            }
-
-            tracing::debug!(
-                "[ABR] Потери {:.1}% (repaired={}/{}), снижаем битрейт: {} -> {} кбит/с",
-                raw_loss_rate * 100.0,
-                nack_repaired_packets,
-                sent_packets,
-                old_bitrate,
-                self.current_bitrate_kbps
-            );
+        let threshold = self
+            .min_rtt_us
+            .saturating_add(self.config.bufferbloat_threshold_us);
+        let is_bufferbloat = smoothed_rtt > threshold;
+        let delay_pressure = active && is_bufferbloat && rtt_us > threshold;
+        let mut reduction = if loss_pressure {
+            (raw_loss_rate * 2.0).min(0.35)
+        } else {
+            0.0
+        };
+        if repair_pressure {
+            reduction = reduction.max(repaired_rate.min(0.20));
         }
-        // 1б. Высокая доля NACK-восстановлений при низких невосстановленных потерях
-        else if nack_repaired_packets >= 4 && repaired_rate > 0.03 {
-            let backoff_factor = (1.0 - repaired_rate.min(0.20)).max(0.80);
-            let target = (self.current_bitrate_kbps as f32 * backoff_factor) as u32;
-            self.current_bitrate_kbps = target.max(self.config.min_bitrate_kbps);
+        if !self.previous_backoff && (1..=threshold).contains(&rtt_us) && reduction <= 0.10 {
+            reduction *= 0.5;
+        }
+        let mut target = (old_bitrate as f32 * (1.0 - reduction)) as u32;
+        if delay_pressure && !near_floor {
+            target = target.min(old_bitrate.saturating_sub((old_bitrate / 10).clamp(1, 2_000)));
+        }
 
-            tracing::debug!(
-                "[ABR] NACK-давление {:.1}% ({}/{}), мягкое снижение: {} -> {} кбит/с",
-                repaired_rate * 100.0,
-                nack_repaired_packets,
-                sent_packets,
-                old_bitrate,
-                self.current_bitrate_kbps
-            );
+        if raw_loss_rate >= 0.05 {
+            self.needs_keyframe |= !self.severe_loss;
+            self.severe_loss = true;
+        } else if active && !loss_pressure {
+            self.severe_loss = false;
         }
-        // 2. Предотвращение Bufferbloat (сглаженный RTT вырос, пакеты пока не теряются)
-        else if is_bufferbloat {
-            let floor = self.config.min_bitrate_kbps;
-            if old_bitrate > floor.saturating_add((floor / 2).min(4_000)) {
-                let target = old_bitrate.saturating_sub((old_bitrate / 10).clamp(1, 2_000));
-                self.current_bitrate_kbps = target.max(self.config.min_bitrate_kbps);
-                tracing::debug!(
-                    "[ABR] Bufferbloat (smoothed RTT {} > {} + {} мкс), плавный откат: {} -> {} кбит/с",
-                    smoothed_rtt,
-                    self.min_rtt_us,
-                    self.config.bufferbloat_threshold_us,
-                    old_bitrate,
-                    self.current_bitrate_kbps
-                );
-            }
+        self.previous_backoff = loss_pressure || repair_pressure || delay_pressure;
+        let estimated_packets = old_bitrate / 10;
+        let can_grow = active
+            && sent_packets >= estimated_packets / 4
+            && rtt_us != 0
+            && !is_bufferbloat
+            && rtt_us <= threshold.saturating_add(self.config.bufferbloat_threshold_us)
+            && raw_loss_rate < 0.005
+            && repaired_rate < 0.01;
+        if can_grow && rtt_us <= threshold {
+            self.clean_reports = self.clean_reports.saturating_add(1);
+        } else {
+            self.clean_reports = 0;
         }
-        // 3. Сеть стабильна и свободна — AIMD рост (единичные ретрансмиты < 1% не блокируют восстановление)
-        else if raw_loss_rate < 0.005
-            && repaired_rate < 0.01
-            && self.current_bitrate_kbps < self.config.max_bitrate_kbps
-        {
-            let increment = (self.config.max_bitrate_kbps / 20).clamp(1, 1_000);
-            self.current_bitrate_kbps = self
-                .current_bitrate_kbps
+        if self.previous_backoff {
+            self.current_bitrate_kbps = target.max(floor);
+        } else if can_grow && old_bitrate < self.config.max_bitrate_kbps {
+            let step = (self.config.max_bitrate_kbps / 20).clamp(1, 1_000);
+            let queue_us = smoothed_rtt.saturating_sub(self.min_rtt_us);
+            let increment =
+                if self.clean_reports < 3 && queue_us > self.config.bufferbloat_threshold_us / 2 {
+                    (step / 2).max(1)
+                } else if self.clean_reports >= 5 {
+                    step.saturating_mul(2).min(old_bitrate / 4).max(step)
+                } else {
+                    step
+                };
+            self.current_bitrate_kbps = old_bitrate
                 .saturating_add(increment)
                 .min(self.config.max_bitrate_kbps);
-            tracing::trace!(
-                "[ABR] Сеть свободна, повышение битрейта: {} -> {} кбит/с",
+        }
+        if old_bitrate != self.current_bitrate_kbps {
+            tracing::debug!(
                 old_bitrate,
-                self.current_bitrate_kbps
+                new_bitrate = self.current_bitrate_kbps,
+                loss_pressure,
+                repair_pressure,
+                delay_pressure,
+                smoothed_rtt,
+                "ABR"
             );
         }
 
@@ -293,6 +314,140 @@ impl CongestionController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stream() -> CongestionController {
+        CongestionController::new(CongestionConfig {
+            initial_bitrate_kbps: 15_000,
+            max_bitrate_kbps: 15_000,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn growing_loss_cannot_weaken_backoff_with_repairs() {
+        for repairs in [0, 40, 100, 180] {
+            let mut previous = 15_000;
+            for loss in 0..=200 {
+                let rate = stream().update_feedback_with_packet_stats(
+                    5000,
+                    loss as f32 / 1000.,
+                    repairs,
+                    1000,
+                );
+                assert!(rate <= previous, "{loss} {repairs} {rate} > {previous}");
+                previous = rate;
+            }
+        }
+    }
+
+    #[test]
+    fn idle_or_missing_feedback_cannot_raise_the_target() {
+        let mut cc = stream();
+        cc.set_target_bitrate(6000);
+        for (rtt, packets) in [(5000, 0), (5000, 49), (5000, 120), (0, 1000)] {
+            assert_eq!(
+                cc.update_feedback_with_packet_stats(rtt, 0., 0, packets),
+                6000
+            );
+        }
+        assert_eq!(
+            cc.update_feedback_with_packet_stats(5000, 0., 0, 1000),
+            6750
+        );
+        assert!(cc.update_feedback_with_packet_stats(0, 0.10, 0, 1000) < 6750);
+    }
+
+    #[test]
+    fn single_spike_recovers_next_report_and_persistent_loss_requests_one_refresh() {
+        let mut cc = stream();
+        let t = Instant::now();
+        for (i, loss, rate, refresh) in [
+            (0, 0.05, 14250, true),
+            (1, 0., 15000, false),
+            (2, 0.05, 14250, true),
+            (3, 0.05, 12825, false),
+            (4, 0.05, 11542, false),
+        ] {
+            assert_eq!(
+                cc.update_feedback_with_packet_stats_at(
+                    5000,
+                    loss,
+                    0,
+                    1000,
+                    t + Duration::from_secs(i)
+                ),
+                rate
+            );
+            assert_eq!(cc.take_keyframe_request(), refresh);
+        }
+        for i in 5..=7 {
+            cc.update_feedback_with_packet_stats_at(5000, 0., 0, 1000, t + Duration::from_secs(i));
+        }
+        assert_eq!(cc.current_bitrate_kbps(), 13792);
+        for i in 8..=9 {
+            cc.update_feedback_with_packet_stats_at(5000, 0., 0, 1000, t + Duration::from_secs(i));
+        }
+        assert_eq!(cc.current_bitrate_kbps(), 15000);
+    }
+
+    #[test]
+    fn a_large_rtt_jump_stops_growth_before_the_smoothed_value_catches_up() {
+        let mut cc = stream();
+        cc.update_feedback(5000, 0.);
+        cc.set_target_bitrate(8000);
+        assert_eq!(cc.update_feedback(55_000, 0.), 8000);
+        assert_eq!(cc.update_feedback(5000, 0.), 8375);
+        assert_eq!(cc.update_feedback(5000, 0.), 9125);
+    }
+
+    #[test]
+    fn a_permanent_route_shift_cannot_pin_a_busy_stream_to_the_floor() {
+        let mut cc = stream();
+        let t = Instant::now();
+        cc.update_feedback_at(5000, 0., t);
+        for i in 1..=75 {
+            cc.update_feedback_with_packet_stats_at(
+                35_000,
+                0.,
+                0,
+                1000,
+                t + Duration::from_secs(i),
+            );
+        }
+        assert_eq!(cc.min_rtt_us(), Some(35_000));
+        assert_eq!(cc.current_bitrate_kbps(), 15_000);
+    }
+
+    #[test]
+    fn busy_link_does_not_adopt_queue_delay_as_new_baseline() {
+        let mut cc = stream();
+        let t = Instant::now();
+        cc.update_feedback_at(5000, 0., t);
+        for i in 1..=32 {
+            let before = cc.current_bitrate_kbps();
+            let rate = cc.update_feedback_with_packet_stats_at(
+                35_000,
+                0.,
+                0,
+                1000,
+                t + Duration::from_secs(i),
+            );
+            assert!(rate <= before);
+            assert_eq!(cc.min_rtt_us(), Some(5000));
+        }
+        let lowest = cc.current_bitrate_kbps();
+        for i in 33..=56 {
+            let rate = cc.update_feedback_with_packet_stats_at(
+                5000,
+                0.,
+                0,
+                1000,
+                t + Duration::from_secs(i),
+            );
+            assert!(rate >= lowest);
+        }
+        assert_eq!(cc.current_bitrate_kbps(), 15_000);
+    }
 
     #[test]
     fn test_congestion_controller_reactions() {

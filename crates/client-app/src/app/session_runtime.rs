@@ -1086,15 +1086,15 @@ pub(super) async fn spawn_streaming_pipeline(
     let video_socket_task = Arc::clone(&video_socket);
     let control_cmd_tx_rx = control_cmd_tx.clone();
     let current_rtt_stats = Arc::clone(&current_rtt_us);
-    let audio_player_task = crate::audio_player::WasapiAudioPlayer::new(sound.clone()).ok();
-    let sound_rx = sound.clone();
+    let audio_player_task = crate::audio_player::WasapiAudioPlayer::new(sound.clone())
+        .map_err(|e| tracing::warn!(%e, "Audio playback thread unavailable"))
+        .ok();
     let recovery_epoch_rx = Arc::clone(&recovery_epoch);
 
     let raw_frame_queue_rx = raw_frame_queue.clone();
     let receiver = std::thread::Builder::new()
         .name("video-receiver".into())
         .spawn(move || {
-            let mut audio_rx = host_server::audio::AudioRx::default();
             let (recycle, returned) = crossbeam_channel::bounded(4);
             let mut reassembler = FrameReassembler::new(Duration::from_millis(50));
             reassembler.set_expected_session_id(Some(session_id));
@@ -1215,16 +1215,6 @@ pub(super) async fn spawn_streaming_pipeline(
                     last_stats_sent = Instant::now();
                 }
 
-                if audio_rx.pending_session().is_some() {
-                    if !sound_rx.enabled.load(Ordering::Acquire) {
-                        audio_rx = Default::default();
-                    } else if let Some(player) = &audio_player_task {
-                        audio_rx.flush_due(Instant::now(), |pcm| player.queue_pcm(pcm));
-                        sound_rx
-                            .concealed
-                            .store(audio_rx.concealed, Ordering::Relaxed);
-                    }
-                }
                 match video_socket_task.recv_from(&mut buf) {
                     Ok((len, src)) => {
                         reads.accepted += 1;
@@ -1256,16 +1246,18 @@ pub(super) async fn spawn_streaming_pipeline(
                             hdr.get_channel(),
                             Ok(core_protocol::ChannelId::AudioHostToClient)
                         ) {
-                            if !sound_rx.enabled.load(Ordering::Acquire) {
-                                audio_rx = Default::default();
-                                continue;
-                            }
                             if let Some(ref player) = audio_player_task {
-                                audio_rx.receive(hdr, payload, |pcm| player.queue_pcm(pcm));
-                                sound_rx
-                                    .concealed
-                                    .store(audio_rx.concealed, Ordering::Relaxed);
+                                player.packets.push(hdr, payload, Instant::now());
                             }
+                            send_pending_nacks(
+                                &mut reassembler,
+                                session_id,
+                                latest_rx_frame_id,
+                                rtt_us,
+                                &mut last_nack_instant,
+                                &mut nack_sent_window,
+                                &control_cmd_tx_rx,
+                            );
                             continue;
                         }
 

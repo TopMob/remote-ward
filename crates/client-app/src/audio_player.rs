@@ -4,9 +4,11 @@
 //! напрямую в стандартные динамики/наушники клиента с ультранизкой задержкой (<15 мс)
 //! и защитой от опустошения буфера (underflow concealment).
 
+mod packets;
+use packets::{AudioInbox, AudioSender};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -360,10 +362,25 @@ pub struct Sound {
     pub volume: std::sync::atomic::AtomicU32,
     pub queue_ms: std::sync::atomic::AtomicU32,
     pub concealed: std::sync::atomic::AtomicU32,
+    pub dropped: AtomicU32,
+    pub decode_errors: AtomicU32,
+    pub discontinuities: AtomicU32,
+    generation: AtomicU32,
     pub ready: AtomicBool,
 }
 
+impl Sound {
+    pub(crate) fn toggle(&self) -> bool {
+        let enabled = !self.enabled.fetch_xor(true, Ordering::AcqRel);
+        if !enabled {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
+        enabled
+    }
+}
+
 pub struct WasapiAudioPlayer {
+    pub(crate) packets: AudioSender,
     is_running: Arc<AtomicBool>,
     audio_queue: Arc<Mutex<VecDeque<u8>>>,
     thread_handle: Option<std::thread::JoinHandle<()>>,
@@ -376,6 +393,7 @@ impl WasapiAudioPlayer {
         let is_running_clone = Arc::clone(&is_running);
         let audio_queue = Arc::new(Mutex::new(VecDeque::with_capacity(32768)));
         let audio_queue_clone = Arc::clone(&audio_queue);
+        let (packets, inbox) = packets::channel(sound.clone());
 
         let thread_handle = std::thread::Builder::new()
             .name("audio-player".into())
@@ -393,8 +411,12 @@ impl WasapiAudioPlayer {
                         std::thread::park_timeout(Duration::from_millis(50));
                         continue;
                     }
-                    let result =
-                        Self::run_playback_loop(&is_running_clone, &audio_queue_clone, &sound);
+                    let result = Self::run_playback_loop(
+                        &is_running_clone,
+                        &audio_queue_clone,
+                        &sound,
+                        &inbox,
+                    );
                     sound.ready.store(false, Ordering::Release);
                     sound.queue_ms.store(0, Ordering::Relaxed);
                     audio_queue_clone.lock().clear();
@@ -406,6 +428,7 @@ impl WasapiAudioPlayer {
             })?;
 
         Ok(Self {
+            packets,
             is_running,
             audio_queue,
             thread_handle: Some(thread_handle),
@@ -425,6 +448,7 @@ impl WasapiAudioPlayer {
         is_running: &AtomicBool,
         audio_queue: &Mutex<VecDeque<u8>>,
         sound: &Sound,
+        inbox: &AudioInbox,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         unsafe {
             let enumerator: IMMDeviceEnumerator =
@@ -446,9 +470,17 @@ impl WasapiAudioPlayer {
             );
 
             let mut playback = host_server::audio::Playback::default();
+            let mut decoder = host_server::audio::AudioRx::default();
+            let generation = sound.generation.load(Ordering::Acquire);
             sound.ready.store(true, Ordering::Release);
             while is_running.load(Ordering::Relaxed) && sound.enabled.load(Ordering::Acquire) {
                 active.stream.wait();
+                if !is_running.load(Ordering::Acquire)
+                    || !sound.enabled.load(Ordering::Acquire)
+                    || generation != sound.generation.load(Ordering::Acquire)
+                {
+                    break;
+                }
 
                 let mut need_reinit = selected != *sound.output.lock();
                 if !need_reinit && selected.is_none() {
@@ -460,6 +492,9 @@ impl WasapiAudioPlayer {
                 }
 
                 if !need_reinit {
+                    inbox.drain(&mut decoder, generation, sound, |pcm| {
+                        push_pcm_to_queue(&mut audio_queue.lock(), pcm);
+                    });
                     let pad_res = active.stream.padding();
                     match pad_res {
                         Ok(padding) => {
@@ -469,6 +504,7 @@ impl WasapiAudioPlayer {
                                     + padding.saturating_mul(1000) / active.format.sample_rate,
                                 Ordering::Relaxed,
                             );
+                            let before = playback.underruns;
                             let n = playback.render(
                                 &mut queue,
                                 active.buffer_frame_count.saturating_sub(padding),
@@ -476,7 +512,9 @@ impl WasapiAudioPlayer {
                                 active.format.sample_rate,
                                 Instant::now(),
                             );
-                            sound.underruns.store(playback.underruns, Ordering::Relaxed);
+                            if playback.underruns != before {
+                                sound.underruns.fetch_add(1, Ordering::Relaxed);
+                            }
                             drop(queue);
                             if n > 0 {
                                 let volume = sound.volume.load(Ordering::Relaxed).min(100) as i32;
@@ -515,6 +553,8 @@ impl WasapiAudioPlayer {
 
                 if need_reinit {
                     let _ = active.stream.stop();
+                    audio_queue.lock().clear();
+                    decoder = Default::default();
                     selected = sound.output.lock().clone();
                     active = init_endpoint(&enumerator, selected.as_deref())?;
                     tracing::info!("[WASAPI] Звук переключен на актуальное устройство");

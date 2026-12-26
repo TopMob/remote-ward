@@ -913,7 +913,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                     }
                     LauncherAction::ToggleSound => {
                         if let Some(session) = &app.session {
-                            let enabled = !session.sound.enabled.fetch_xor(true, Ordering::AcqRel);
+                            let enabled = session.sound.toggle();
                             session.sound.confirmed.store(false, Ordering::Release);
                             let _ = session
                                 .control_tx

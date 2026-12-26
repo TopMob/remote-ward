@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 const SAMPLES: usize = 480 * 2;
 const KBPS: u32 = 160;
 const MIC_KBPS: u32 = 64;
-const MAX_OPUS_PACKET_BYTES: usize = 1024;
+pub const MAX_OPUS_PACKET_BYTES: usize = 1024;
 const MAX_PLC_FRAMES: u32 = 3;
 // Include IP/UDP, media header and space for authentication, at 100 packets/s.
 pub const WIRE_KBPS: u32 = KBPS + (48 + DatagramHeader::SIZE as u32 + 32) * 8 / 10 + 1;
@@ -286,7 +286,7 @@ impl AudioRx {
         self.receive_at(hdr, data, Instant::now(), play);
     }
 
-    fn receive_at(
+    pub fn receive_at(
         &mut self,
         hdr: &DatagramHeader,
         data: &[u8],

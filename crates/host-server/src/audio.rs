@@ -102,9 +102,10 @@ impl Playback {
         let starting = !self.playing;
         if starting {
             if let Some(at) = self.starved.take() {
-                if now.duration_since(at) <= Duration::from_millis(100) {
+                let pause = now.duration_since(at);
+                if pause <= Duration::from_millis(100) {
                     self.extra_ms = (self.extra_ms + 10).min(40);
-                } else {
+                } else if pause >= Duration::from_secs(1) {
                     self.extra_ms = 0;
                 }
             }
@@ -262,6 +263,7 @@ impl AudioTx {
 }
 
 const REORDER_WAIT: Duration = Duration::from_millis(10);
+const MAX_REORDER_DISTANCE: u32 = 8;
 struct PendingAudio {
     seq: u32,
     received: Instant,
@@ -276,6 +278,8 @@ pub struct AudioRx {
     sid: u64,
     last: Option<u32>,
     pub concealed: u32,
+    pub decode_errors: u32,
+    pub discontinuities: u32,
 }
 impl AudioRx {
     pub fn receive(&mut self, hdr: &DatagramHeader, data: &[u8], play: impl FnMut(&[u8])) {
@@ -307,9 +311,8 @@ impl AudioRx {
                 return;
             }
             let gap = seq.wrapping_sub(last) - 1;
-            if gap > MAX_PLC_FRAMES {
-                self.pending.clear();
-                self.decoder = None;
+            if gap > MAX_REORDER_DISTANCE || (gap > MAX_PLC_FRAMES && self.pending.is_empty()) {
+                self.drain_pending(None, &mut play);
             } else if gap > 0 {
                 let mut packet = PendingAudio {
                     seq,
@@ -331,6 +334,10 @@ impl AudioRx {
     }
 
     pub fn flush_due(&mut self, now: Instant, mut play: impl FnMut(&[u8])) {
+        self.drain_pending(Some(now), &mut play);
+    }
+
+    fn drain_pending(&mut self, now: Option<Instant>, play: &mut impl FnMut(&[u8])) {
         while let Some(last) = self.last {
             let Some((pos, head)) = self
                 .pending
@@ -341,38 +348,49 @@ impl AudioRx {
                 break;
             };
             if head.seq != last.wrapping_add(1)
-                && self
-                    .pending
-                    .iter()
-                    .all(|p| now.saturating_duration_since(p.received) < REORDER_WAIT)
+                && now.is_some_and(|now| {
+                    self.pending
+                        .iter()
+                        .all(|p| now.saturating_duration_since(p.received) < REORDER_WAIT)
+                })
             {
                 break;
             }
             let packet = self.pending.swap_remove(pos);
-            self.decode(packet.seq, &packet.bytes[..packet.len], &mut play);
+            self.decode(packet.seq, &packet.bytes[..packet.len], play);
         }
     }
 
     fn decode(&mut self, seq: u32, data: &[u8], play: &mut impl FnMut(&[u8])) {
+        let gap = self
+            .last
+            .map_or(0, |last| seq.wrapping_sub(last).saturating_sub(1));
+        if gap > MAX_PLC_FRAMES {
+            self.discontinuities = self.discontinuities.saturating_add(1);
+            self.decoder = None;
+        }
         if self.decoder.is_none() {
             self.decoder = opus::Decoder::new(48000, opus::Channels::Stereo).ok();
         }
         let mut pcm = [0i16; SAMPLES];
         if let Some(decoder) = self.decoder.as_mut() {
-            if let Some(last) = self.last {
-                let gap = seq.wrapping_sub(last).saturating_sub(1);
-                if (1..=MAX_PLC_FRAMES).contains(&gap) {
-                    for _ in 0..gap {
-                        if matches!(decoder.decode(&[], &mut pcm, false), Ok(480)) {
-                            self.concealed = self.concealed.saturating_add(1);
-                            play(bytemuck::cast_slice(&pcm));
-                        }
-                    }
+            let mut conceal = |decoder: &mut opus::Decoder, pcm: &mut [i16]| {
+                if matches!(decoder.decode(&[], pcm, false), Ok(480)) {
+                    self.concealed = self.concealed.saturating_add(1);
+                    play(bytemuck::cast_slice(pcm));
+                }
+            };
+            if gap <= MAX_PLC_FRAMES {
+                for _ in 0..gap {
+                    conceal(decoder, &mut pcm);
                 }
             }
+            self.last = Some(seq);
             if matches!(decoder.decode(data, &mut pcm, false), Ok(480)) {
-                self.last = Some(seq);
                 play(bytemuck::cast_slice(&pcm));
+            } else {
+                self.decode_errors = self.decode_errors.saturating_add(1);
+                conceal(decoder, &mut pcm);
             }
         }
     }
@@ -463,6 +481,26 @@ mod tests {
             960
         );
         assert_eq!(b.extra_ms, 0);
+    }
+
+    #[test]
+    fn moderate_pause_preserves_reserve_until_recovery() {
+        let now = Instant::now();
+        let mut playback = Playback {
+            extra_ms: 30,
+            starved: Some(now),
+            ..Default::default()
+        };
+        let mut queue = VecDeque::from(vec![1; 3840]);
+        assert_eq!(
+            playback.render(&mut queue, 3000, 0, 48000, now + Duration::from_millis(101)),
+            0
+        );
+        assert_eq!(playback.extra_ms, 30);
+        assert_eq!(
+            playback.render(&mut queue, 3000, 0, 48000, now + Duration::from_millis(146)),
+            960
+        );
     }
 
     #[test]
@@ -607,6 +645,51 @@ mod tests {
             let (h, data) = DatagramHeader::parse(&packets[11]).unwrap();
             rx.receive_at(h, data, now + Duration::from_secs(2), |_| count += 1);
             assert_eq!((count, rx.concealed), (6, 1));
+        }
+    }
+
+    #[test]
+    fn burst_preserves_pending_audio_and_conceals_each_gap_once() {
+        for channel in [ChannelId::AudioHostToClient, ChannelId::AudioClientToHost] {
+            let mut packet = Vec::new();
+            AudioTx::default().send(7, channel, 0, &[42; 1920], |data| packet = data.to_vec());
+            let (_, data) = DatagramHeader::parse(&packet).unwrap();
+            for start in [1_u32, u32::MAX - 2] {
+                for (order, bad, expected) in [
+                    (&[0, 2, 3, 4, 5][..], None, (6, 1)),
+                    (&[0, 2, 3, 4, 5, 1, 3][..], None, (6, 0)),
+                    (&[0, 2, 3, 4, 5][..], Some(2), (6, 2)),
+                    (&[0, 2, 3, 4, 5, 20][..], None, (7, 1)),
+                ] {
+                    let mut rx = AudioRx::default();
+                    let mut count = 0;
+                    let now = Instant::now();
+                    for &idx in order {
+                        let header = DatagramHeader::new(
+                            7,
+                            channel,
+                            0,
+                            start.wrapping_add(idx),
+                            0,
+                            1,
+                            0,
+                            data.len() as u16,
+                        );
+                        rx.receive_at(
+                            &header,
+                            if bad == Some(idx) { &[0xff] } else { data },
+                            now,
+                            |_| count += 1,
+                        );
+                        assert!(rx.pending.len() <= MAX_REORDER_DISTANCE as usize);
+                    }
+                    rx.flush_due(now + REORDER_WAIT, |_| count += 1);
+                    assert_eq!((count, rx.concealed), expected);
+                    assert_eq!(rx.decode_errors, u32::from(bad.is_some()));
+                    assert_eq!(rx.discontinuities, u32::from(order.contains(&20)));
+                    assert!(rx.pending.is_empty());
+                }
+            }
         }
     }
 

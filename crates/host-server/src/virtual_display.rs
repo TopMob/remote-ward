@@ -539,7 +539,11 @@ impl PrivacyDisplayDriver for SudoVdaDriver {
         if let Some(session) = self.active_session.take() {
             drop(session);
         }
-        clear_snapshot();
+        if let Err(error) = query_display_config_snapshot(QDC_ONLY_ACTIVE_PATHS)
+            .and_then(|active| snapshot::finish_live(&snapshot_path(), &active))
+        {
+            tracing::warn!(%error, "Display recovery snapshot retained");
+        }
     }
 
     fn query_active_topology(&self) -> Result<DisplayTopologySnapshot, String> {
@@ -573,6 +577,10 @@ impl PrivacyDisplayDriver for SudoVdaDriver {
         }
 
         // Fallback: позволяем Windows автоматически подобрать зарегистрированный режим виртуального монитора
+        tracing::warn!(
+            status,
+            "Retrying private display with Windows-selected timings"
+        );
         let mut auto_path = path_with_modes;
         auto_path.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
         auto_path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
@@ -589,7 +597,8 @@ impl PrivacyDisplayDriver for SudoVdaDriver {
 
     fn restore_topology(&self, snapshot: &DisplayTopologySnapshot) -> Result<(), String> {
         let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
-        // SAFETY: `snapshot.paths` and `snapshot.modes` came directly from QueryDisplayConfig.
+        // SAFETY: Both slices remain live during SetDisplayConfig. Saved mode
+        // references are checked on load before restoring an on-disk snapshot.
         let status =
             unsafe { SetDisplayConfig(Some(&snapshot.paths), Some(&snapshot.modes), flags) };
         if status == 0 {
@@ -608,6 +617,11 @@ impl PrivacyDisplayDriver for SudoVdaDriver {
             // SAFETY: Calling SetDisplayConfig with a system topology flag and None buffers.
             let fb =
                 unsafe { SetDisplayConfig(None, None, SDC_APPLY | topo_flag | SDC_ALLOW_CHANGES) };
+            tracing::warn!(
+                topology = topo_flag.0,
+                status = fb,
+                "Display restore fallback"
+            );
             if fb == 0 {
                 return Ok(());
             }
@@ -774,38 +788,51 @@ static RETAINED: Mutex<Option<ActiveSudoVdaSession>> = Mutex::new(None);
 fn snapshot_path() -> std::path::PathBuf {
     crate::HostConfig::config_path().with_file_name("physical-v1.bin")
 }
-fn clear_snapshot() {
-    let _ = std::fs::remove_file(snapshot_path());
-}
 #[derive(PartialEq, Eq)]
 struct PhysicalOutput {
+    id: u32,
     technology: windows::Win32::Devices::Display::DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY,
     rotation: windows::Win32::Devices::Display::DISPLAYCONFIG_ROTATION,
     refresh_rate: DISPLAYCONFIG_RATIONAL,
     source: DISPLAYCONFIG_SOURCE_MODE,
 }
 
+fn normalized_rate(mut rate: DISPLAYCONFIG_RATIONAL) -> DISPLAYCONFIG_RATIONAL {
+    if rate.Denominator != 0 {
+        let (mut a, mut b) = (rate.Numerator, rate.Denominator);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        rate.Numerator /= a;
+        rate.Denominator /= a;
+    }
+    rate
+}
+
 fn physical_layout(
     snapshot: &DisplayTopologySnapshot,
-) -> Option<std::collections::BTreeMap<u32, PhysicalOutput>> {
+    allow_indirect_wired: bool,
+) -> Option<Vec<PhysicalOutput>> {
     use windows::Win32::Devices::Display::*;
 
-    let mut outputs = std::collections::BTreeMap::new();
+    let mut outputs = Vec::with_capacity(snapshot.paths.len());
     for path in &snapshot.paths {
         let target = &path.targetInfo;
         if path.flags & DISPLAYCONFIG_PATH_ACTIVE == 0
             || !target.targetAvailable.as_bool()
-            || !matches!(
-                target.outputTechnology,
-                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL
-                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
-                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL
-                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI
-                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI
-                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15
-                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
-                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
-            )
+            || !(allow_indirect_wired
+                && target.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED
+                || matches!(
+                    target.outputTechnology,
+                    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL
+                        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+                        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL
+                        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI
+                        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI
+                        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15
+                        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+                        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+                ))
         {
             return None;
         }
@@ -819,48 +846,56 @@ fn physical_layout(
         {
             return None;
         }
-        let output = PhysicalOutput {
+        outputs.push(PhysicalOutput {
+            id: target.id,
             technology: target.outputTechnology,
             rotation: target.rotation,
-            refresh_rate: target.refreshRate,
+            refresh_rate: normalized_rate(target.refreshRate),
             // SAFETY: The mode type was checked above.
             source: unsafe { mode.Anonymous.sourceMode },
-        };
-        if outputs.insert(target.id, output).is_some() {
-            return None;
-        }
+        });
     }
     (!outputs.is_empty()).then_some(outputs)
 }
 
 fn already_restored(saved: &DisplayTopologySnapshot, active: &DisplayTopologySnapshot) -> bool {
-    physical_layout(saved).is_some_and(|layout| Some(layout) == physical_layout(active))
+    let (Some(saved), Some(mut active)) =
+        (physical_layout(saved, true), physical_layout(active, true))
+    else {
+        return false;
+    };
+    if saved.len() != active.len() {
+        return false;
+    }
+    for output in saved {
+        let Some(index) = active.iter().position(|candidate| candidate == &output) else {
+            return false;
+        };
+        active.swap_remove(index);
+    }
+    true
 }
 
 pub fn recover_orphan() -> Result<(), String> {
-    let path = snapshot_path();
-    let Some(bytes) = snapshot::read(&path).map_err(|e| e.to_string())? else {
-        return Ok(());
-    };
-    let saved = snapshot::decode(&bytes)?;
-    if !query_display_config_snapshot(QDC_ONLY_ACTIVE_PATHS)
-        .is_ok_and(|active| already_restored(&saved, &active))
-    {
-        SudoVdaDriver::new().restore_topology(&saved)?;
-    }
-    if let Some(active) = RETAINED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    snapshot::recover(
+        &snapshot_path(),
+        || query_display_config_snapshot(QDC_ONLY_ACTIVE_PATHS),
+        |saved| SudoVdaDriver::new().restore_topology(saved),
+        remove_orphan,
+    )
+}
+
+fn remove_orphan() -> Result<(), String> {
+    let retained = RETAINED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(active) = retained {
         drop(active);
     } else if let Ok(handle) = SudoVdaDriver::open_device() {
         SudoVdaDriver::verify_protocol(handle.0)?;
         let params = VirtualDisplayRemoveParams {
             monitor_guid: REMOTE_WARD_MONITOR_GUID,
         };
-        // The driver can already have timed the orphan out.
-        if let Err(e) = ioctl_in_only(handle.0, IOCTL_REMOVE_VIRTUAL_DISPLAY, &params) {
-            tracing::debug!(%e,"orphan removal");
-        }
+        ioctl_in_only(handle.0, IOCTL_REMOVE_VIRTUAL_DISPLAY, &params)?;
     }
-    clear_snapshot();
     Ok(())
 }
 unsafe extern "system" fn console_close(kind: u32) -> windows::Win32::Foundation::BOOL {
@@ -948,8 +983,9 @@ fn query_display_config(
             &bytemuck::cast_slice::<u64, u8>(&modes)
                 [..mode_count as usize * size_of::<DISPLAYCONFIG_MODE_INFO>()],
         );
-        let snapshot = snapshot::decode(&bytes)?;
+        let mut snapshot = snapshot::decode(&bytes)?;
         if save {
+            snapshot = snapshot::validate_saved(snapshot)?;
             snapshot::save(&snapshot_path(), bytes)
                 .map_err(|e| format!("Cannot save physical topology: {e}"))?;
         }
@@ -1287,6 +1323,19 @@ mod tests {
             mode.adapterId.LowPart += 1;
         }
         assert!(already_restored(&saved, &active));
+        active.paths[0].targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
+            Numerator: 60_000,
+            Denominator: 1_000,
+        };
+        let mut at_sixty = saved.clone();
+        at_sixty.paths[0].targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
+            Numerator: 60,
+            Denominator: 1,
+        };
+        assert!(already_restored(&at_sixty, &active));
+        active.paths[0].targetInfo.refreshRate.Denominator = 1_001;
+        assert!(!already_restored(&at_sixty, &active));
+        active.paths[0].targetInfo.refreshRate = saved.paths[0].targetInfo.refreshRate;
         active.paths[0].targetInfo.refreshRate.Numerator += 1;
         assert!(!already_restored(&saved, &active));
         active.paths[0].targetInfo.refreshRate.Numerator -= 1;

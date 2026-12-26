@@ -5,7 +5,9 @@
 //! виртуальный дисплей (физические мониторы гаснут и уходят в сон) и гарантированно
 //! восстановить исходную топологию при выключении, отключении клиента или краше.
 
+mod shutdown;
 mod snapshot;
+pub use shutdown::ConsoleGuard;
 
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex};
@@ -242,9 +244,43 @@ impl Drop for DevInfoGuard {
     }
 }
 
+type StopSignal = (Mutex<bool>, Condvar);
+
+fn keepalive(
+    signal: &StopSignal,
+    interval: Duration,
+    mut ping: impl FnMut() -> Result<(), String>,
+) {
+    let (lock, cvar) = signal;
+    let mut failed = false;
+    loop {
+        if *lock.lock().unwrap_or_else(|e| e.into_inner()) {
+            break;
+        }
+        match ping() {
+            Err(error) if !failed => {
+                tracing::warn!(%error, "SudoVDA keepalive failed, retrying");
+                failed = true;
+            }
+            Ok(()) if failed => {
+                tracing::info!("SudoVDA keepalive recovered");
+                failed = false;
+            }
+            _ => {}
+        }
+        let stop = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (stop, _) = cvar
+            .wait_timeout_while(stop, interval, |stop| !*stop)
+            .unwrap_or_else(|e| e.into_inner());
+        if *stop {
+            break;
+        }
+    }
+}
+
 struct ActiveSudoVdaSession {
     handle: Arc<OwnedHandle>,
-    stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    stop_signal: Arc<StopSignal>,
     keepalive_thread: Option<JoinHandle<()>>,
 }
 
@@ -252,10 +288,8 @@ impl Drop for ActiveSudoVdaSession {
     fn drop(&mut self) {
         {
             let (lock, cvar) = &*self.stop_signal;
-            if let Ok(mut stop) = lock.lock() {
-                *stop = true;
-                cvar.notify_all();
-            }
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
         }
         if let Some(handle) = self.keepalive_thread.take() {
             let _ = handle.join();
@@ -502,22 +536,9 @@ impl PrivacyDisplayDriver for SudoVdaDriver {
         let keepalive_thread = std::thread::Builder::new()
             .name("sudovda-keepalive".into())
             .spawn(move || {
-                let (lock, cvar) = &*ping_signal;
-                let mut guard = match lock.lock() {
-                    Ok(g) => g,
-                    Err(_) => return,
-                };
-                while !*guard {
-                    if let Err(err) = ioctl_empty(ping_handle.0, IOCTL_DRIVER_PING) {
-                        tracing::warn!("SudoVDA keepalive ping failed: {}", err);
-                        break;
-                    }
-                    let (new_guard, _) = match cvar.wait_timeout(guard, KEEPALIVE_INTERVAL) {
-                        Ok(res) => res,
-                        Err(_) => break,
-                    };
-                    guard = new_guard;
-                }
+                keepalive(&ping_signal, KEEPALIVE_INTERVAL, || {
+                    ioctl_empty(ping_handle.0, IOCTL_DRIVER_PING)
+                });
             })
             .map_err(|e| format!("Не удалось запустить поток keepalive SudoVDA: {e}"))?;
 
@@ -532,7 +553,11 @@ impl PrivacyDisplayDriver for SudoVdaDriver {
 
     fn preserve_display(&mut self) {
         if let Some(session) = self.active_session.take() {
-            *RETAINED.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+            let previous = RETAINED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replace(session);
+            drop(previous);
         }
     }
     fn remove_virtual_display(&mut self) {
@@ -691,7 +716,7 @@ impl<D: PrivacyDisplayDriver> VirtualDisplayManager<D> {
         let matching_paths = loop {
             match self.driver.query_all_paths() {
                 Ok(paths) if find_virtual_path(&paths, target).is_some() => break paths,
-                Ok(_) if Instant::now() < deadline => {
+                _ if Instant::now() < deadline && !ConsoleGuard::closing() => {
                     std::thread::sleep(TOPOLOGY_POLL_INTERVAL);
                 }
                 Ok(_) => {
@@ -898,33 +923,6 @@ fn remove_orphan() -> Result<(), String> {
     }
     Ok(())
 }
-unsafe extern "system" fn console_close(kind: u32) -> windows::Win32::Foundation::BOOL {
-    use windows::Win32::System::Console::*;
-    if matches!(
-        kind,
-        CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
-    ) {
-        let _ = recover_orphan();
-    }
-    false.into()
-}
-pub struct ConsoleGuard;
-impl ConsoleGuard {
-    pub fn install() -> windows::core::Result<Self> {
-        unsafe {
-            windows::Win32::System::Console::SetConsoleCtrlHandler(Some(console_close), true)?;
-        }
-        Ok(Self)
-    }
-}
-impl Drop for ConsoleGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ =
-                windows::Win32::System::Console::SetConsoleCtrlHandler(Some(console_close), false);
-        }
-    }
-}
 fn query_display_config(
     flags: QUERY_DISPLAY_CONFIG_FLAGS,
     save: bool,
@@ -936,6 +934,7 @@ fn query_display_config(
         let size_status =
             unsafe { GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) };
         if size_status.0 == 122 {
+            std::thread::sleep(Duration::from_millis(10));
             continue;
         }
         if size_status.0 != 0 {
@@ -964,6 +963,7 @@ fn query_display_config(
             )
         };
         if query_status.0 == 122 {
+            std::thread::sleep(Duration::from_millis(10));
             continue;
         }
         if query_status.0 != 0 {
@@ -1169,6 +1169,7 @@ mod tests {
         fail_restore: AtomicBool,
         fail_apply_virtual: AtomicBool,
         virtual_available_after_polls: AtomicUsize,
+        fail_first_query: AtomicBool,
         poll_count: AtomicUsize,
     }
 
@@ -1182,6 +1183,7 @@ mod tests {
                 fail_restore: AtomicBool::new(false),
                 fail_apply_virtual: AtomicBool::new(false),
                 virtual_available_after_polls: AtomicUsize::new(1),
+                fail_first_query: AtomicBool::new(false),
                 poll_count: AtomicUsize::new(0),
             }
         }
@@ -1265,6 +1267,9 @@ mod tests {
 
         fn query_all_paths(&self) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, String> {
             let n = self.state.poll_count.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 && self.state.fail_first_query.load(Ordering::SeqCst) {
+                return Err("test transient error".into());
+            }
             let mut paths = vec![Self::physical_path()];
             if n >= self
                 .state
@@ -1439,6 +1444,35 @@ mod tests {
                 60
             );
         }
+    }
+
+    #[test]
+    fn transient_enumeration_error_is_retried_before_rollback() {
+        let state = Arc::new(MockState::default());
+        state.fail_first_query.store(true, Ordering::Release);
+        let mut manager = VirtualDisplayManager::new(MockDriver {
+            state: state.clone(),
+        });
+        manager.enable_privacy_display(1920, 1080, 60).unwrap();
+        assert_eq!(state.poll_count.load(Ordering::Acquire), 2);
+        assert_eq!(state.removed_count.load(Ordering::Acquire), 0);
+        manager.disable_privacy_display().unwrap();
+    }
+
+    #[test]
+    fn keepalive_retries_and_stop_can_be_set_during_ping() {
+        let signal = (Mutex::new(false), Condvar::new());
+        let mut attempts = 0;
+        keepalive(&signal, Duration::from_millis(1), || {
+            attempts += 1;
+            if attempts == 1 {
+                return Err("temporary".into());
+            }
+            *signal.0.try_lock().expect("stop was locked during ping") = true;
+            Ok(())
+        });
+        assert_eq!(attempts, 2);
+        keepalive(&signal, KEEPALIVE_INTERVAL, || unreachable!());
     }
 
     #[test]

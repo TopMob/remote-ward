@@ -457,7 +457,10 @@ impl RemoteWardHost {
                 _ = supervisor_state.keyframe_notify.notified() => false,
                 _ = tokio::time::sleep(Duration::from_millis(100)) => false,
             };
-            if should_stop || !supervisor_state.is_running.load(Ordering::Relaxed) {
+            if should_stop
+                || crate::virtual_display::ConsoleGuard::closing()
+                || !supervisor_state.is_running.load(Ordering::Relaxed)
+            {
                 break;
             }
 

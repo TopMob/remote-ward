@@ -5,6 +5,8 @@
 //! виртуальный дисплей (физические мониторы гаснут и уходят в сон) и гарантированно
 //! восстановить исходную топологию при выключении, отключении клиента или краше.
 
+mod snapshot;
+
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -775,45 +777,6 @@ fn snapshot_path() -> std::path::PathBuf {
 fn clear_snapshot() {
     let _ = std::fs::remove_file(snapshot_path());
 }
-fn decode_snapshot(bytes: &[u8]) -> Result<DisplayTopologySnapshot, String> {
-    if bytes.len() < 12 || &bytes[..4] != b"RWD1" {
-        return Err("Invalid topology header".into());
-    }
-    let np = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-    let nm = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    if !(1..=256).contains(&np)
-        || nm > 1024
-        || bytes.len()
-            != 12
-                + np * size_of::<DISPLAYCONFIG_PATH_INFO>()
-                + nm * size_of::<DISPLAYCONFIG_MODE_INFO>()
-    {
-        return Err("Invalid topology size".into());
-    }
-    let (a, b) = bytes[12..].split_at(np * size_of::<DISPLAYCONFIG_PATH_INFO>());
-    // SAFETY: Both Win32 structures consist solely of integer fields, integer
-    // newtypes and unions. All bit patterns are valid. Sizes were checked above.
-    unsafe {
-        Ok(DisplayTopologySnapshot {
-            paths: a
-                .chunks_exact(size_of::<DISPLAYCONFIG_PATH_INFO>())
-                .map(|x| {
-                    x.as_ptr()
-                        .cast::<DISPLAYCONFIG_PATH_INFO>()
-                        .read_unaligned()
-                })
-                .collect(),
-            modes: b
-                .chunks_exact(size_of::<DISPLAYCONFIG_MODE_INFO>())
-                .map(|x| {
-                    x.as_ptr()
-                        .cast::<DISPLAYCONFIG_MODE_INFO>()
-                        .read_unaligned()
-                })
-                .collect(),
-        })
-    }
-}
 #[derive(PartialEq, Eq)]
 struct PhysicalOutput {
     technology: windows::Win32::Devices::Display::DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY,
@@ -876,13 +839,10 @@ fn already_restored(saved: &DisplayTopologySnapshot, active: &DisplayTopologySna
 
 pub fn recover_orphan() -> Result<(), String> {
     let path = snapshot_path();
-    if !path.exists() {
+    let Some(bytes) = snapshot::read(&path).map_err(|e| e.to_string())? else {
         return Ok(());
-    }
-    if path.metadata().map_err(|e| e.to_string())?.len() > 256 * 1024 {
-        return Err("Topology file too large".into());
-    }
-    let saved = decode_snapshot(&std::fs::read(path).map_err(|e| e.to_string())?)?;
+    };
+    let saved = snapshot::decode(&bytes)?;
     if !query_display_config_snapshot(QDC_ONLY_ACTIVE_PATHS)
         .is_ok_and(|active| already_restored(&saved, &active))
     {
@@ -957,6 +917,7 @@ fn query_display_config(
             vec![0u64; (path_count as usize * size_of::<DISPLAYCONFIG_PATH_INFO>()).div_ceil(8)];
         let mut modes =
             vec![0u64; (mode_count as usize * size_of::<DISPLAYCONFIG_MODE_INFO>()).div_ceil(8)];
+        // SAFETY: Both zeroed, aligned arrays hold the requested counts, in elements.
         let query_status = unsafe {
             QueryDisplayConfig(
                 flags,
@@ -987,21 +948,10 @@ fn query_display_config(
             &bytemuck::cast_slice::<u64, u8>(&modes)
                 [..mode_count as usize * size_of::<DISPLAYCONFIG_MODE_INFO>()],
         );
-        let snapshot = decode_snapshot(&bytes)?;
+        let snapshot = snapshot::decode(&bytes)?;
         if save {
-            use std::{fs, io::Write};
-            let path = snapshot_path();
-            if path.exists() {
-                return Err("Previous topology recovery still pending".into());
-            }
-            fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-            let tmp = path.with_extension("tmp");
-            let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-            f.write_all(&bytes)
-                .and_then(|_| f.sync_all())
-                .map_err(|e| e.to_string())?;
-            drop(f);
-            fs::rename(tmp, path).map_err(|e| e.to_string())?;
+            snapshot::save(&snapshot_path(), bytes)
+                .map_err(|e| format!("Cannot save physical topology: {e}"))?;
         }
         return Ok(snapshot);
     }

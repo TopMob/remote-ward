@@ -92,7 +92,9 @@ fn default_refresh_rate() -> u32 {
     60
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+mod debug;
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ClientHello {
     pub client_name: String,
     pub client_version: String,
@@ -175,7 +177,7 @@ impl Default for ServerHello {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum ClipboardPacket {
     Hello {
         files: bool,
@@ -218,7 +220,7 @@ pub struct ClipboardMeta {
     pub crc: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum ControlMessage {
     ClientHello(ClientHello),
     ServerHello(ServerHello),
@@ -499,6 +501,97 @@ impl ControlMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_redacts_credentials_and_clipboard_without_changing_packets() {
+        const TOKEN: u64 = 0x1234_5678_9012_3456;
+        const SECRET: &str = "private fixture";
+        let hello = ClientHello {
+            client_token: TOKEN,
+            ..Default::default()
+        };
+        let data = ClipboardPacket::Data {
+            meta: ClipboardMeta {
+                id: 1,
+                base: 0,
+                kind: ClipboardKind::Text,
+                raw: SECRET.len() as u32,
+                size: SECRET.len() as u32,
+                crc: 0,
+            },
+            index: 0,
+            bytes: SECRET.as_bytes().to_vec(),
+        };
+        let check = |value: &dyn std::fmt::Debug| {
+            for output in [
+                format!("{value:?}"),
+                format!("{value:#?}"),
+                format!("{value:x?}"),
+            ] {
+                assert!(output.contains("redacted"));
+                assert!(!output.contains(&TOKEN.to_string()));
+                assert!(!output.contains(&format!("{TOKEN:x}")));
+                assert!(!output.contains(SECRET));
+                assert!(!output.contains("112, 114"));
+            }
+        };
+        check(&hello);
+        check(&data);
+        for (index, message) in [
+            (0u32, ControlMessage::ClientHello(hello.clone())),
+            (
+                12,
+                ControlMessage::Clipboard {
+                    session_id: 1,
+                    serial: 2,
+                    ack: 0,
+                    text: Some(SECRET.into()),
+                },
+            ),
+            (
+                13,
+                ControlMessage::ClientHelloWithRate {
+                    hello: hello.clone(),
+                    video_kbps: 1000,
+                },
+            ),
+            (
+                14,
+                ControlMessage::ClientHelloWithSize {
+                    hello,
+                    video_kbps: 1000,
+                    size: StreamSize::P540,
+                },
+            ),
+            (
+                24,
+                ControlMessage::ClipboardSync {
+                    session_id: 1,
+                    packet: data,
+                },
+            ),
+        ] {
+            check(&message);
+            let bytes = message.to_bytes().unwrap();
+            assert_eq!(bytes[..4], index.to_le_bytes());
+            let decoded = ControlMessage::from_bytes(&bytes).unwrap();
+            check(&decoded);
+            assert_eq!(decoded.to_bytes().unwrap(), bytes);
+            match decoded {
+                ControlMessage::ClientHello(h)
+                | ControlMessage::ClientHelloWithRate { hello: h, .. }
+                | ControlMessage::ClientHelloWithSize { hello: h, .. } => {
+                    assert_eq!(h.client_token, TOKEN)
+                }
+                ControlMessage::Clipboard { text, .. } => assert_eq!(text.as_deref(), Some(SECRET)),
+                ControlMessage::ClipboardSync {
+                    packet: ClipboardPacket::Data { bytes, .. },
+                    ..
+                } => assert_eq!(bytes, SECRET.as_bytes()),
+                _ => panic!("unexpected packet"),
+            }
+        }
+    }
 
     #[test]
     fn hello_version_matches_media_version() {

@@ -446,4 +446,14 @@ Review the current Remote-Ward diff read-only against the affected audit IDs, th
 
 `cargo test --locked -p host-server -p client-app --lib -- audio mic_output` — 27 прошли. Тесты на MaybeUninit с контрольными байтами, переполнении, ошибках GetBuffer и ReleaseBuffer, отказе внутри заполнения. Clippy обеих библиотек со всеми целями прошёл. Реальные устройства не открывались.
 
+### 26.12.2026 · AUD-06 · уведомления и освобождение COM
+
+На `2f398a0` плеер опрашивал стандартный выход раз в 400 мс до получения буфера, вне пары GetBuffer/ReleaseBuffer. При штатной [регистрации уведомлений](https://learn.microsoft.com/en-us/windows/win32/api/mmdeviceapi/nf-mmdeviceapi-immdeviceenumerator-registerendpointnotificationcallback) теперь проверяется ID по сигналу eRender/eConsole. Резервный опрос остался при отказе регистрации или до успешного чтения после ошибки. Для явно выбранного выхода стандартный не подставляется. Событие во время проверки ID сохраняется до следующей итерации. ID убраны из сообщений плеера, при ошибке открытия сохраняется HRESULT.
+
+Аудиомодули используют общие типы с Drop для освобождения памяти [GetId](https://learn.microsoft.com/en-us/windows/win32/api/mmdeviceapi/nf-mmdeviceapi-immdevice-getid) и завершения [работы с COM](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex). В тесте на отдельном потоке Windows две инициализации MTA с последующей раскруткой стека позволили открыть STA на том же потоке. На локальном обработчике и подставных запросах проверены отбор событий, отсутствие штатного опроса, повторный сигнал, ошибка чтения и резервный режим.
+
+Открыты аппаратная проверка переключения устройств и восстановления, политика повторов для отключённого выхода, MMCSS и таймеры, счётчики, разделение каналов и временные метки. Проверки аудио не измеряют задержку ввода и пропуски видео.
+
+После правок аудио прошли `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --lib -- --skip tests::test_injector_creation` (281 прошёл, 19 ignored, исключён 1 с SendInput). Сборка `scripts\build-release.bat --workspace --locked --target-dir target\verified` прошла. Префиксы SHA-256 в этом прогоне — client-app.exe `823D3F817B67B297`, host-server.exe `720CEB12D18661DE`. Проверены FileDescription «Remote Ward» и «Remote Ward Host». Запущенный до сборки клиент оставлен без изменений.
+
 Записывайте только воспроизводимые результаты без токенов, содержимого буфера обмена и пользовательских данных.

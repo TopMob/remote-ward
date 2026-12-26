@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::audio_capture::{device_id, ComInitGuard};
 use parking_lot::Mutex;
 use windows::core::GUID;
 use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER};
@@ -16,10 +17,7 @@ use windows::Win32::Media::Audio::{
     eConsole, eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_E_UNSUPPORTED_FORMAT, DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED, STGM_READ,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL, STGM_READ};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
 
 const WAVE_FORMAT_PCM_TAG: u16 = 0x0001;
@@ -86,40 +84,6 @@ impl AudioOutputFormat {
     };
 }
 
-struct ComInitGuard(bool);
-
-impl ComInitGuard {
-    fn init_mta() -> Self {
-        // SAFETY: Инициализируем MTA-апартамент в выделенном потоке WASAPI.
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Self(hr.is_ok())
-    }
-}
-
-impl Drop for ComInitGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            // SAFETY: Парный CoUninitialize для успешного CoInitializeEx.
-            unsafe {
-                CoUninitialize();
-            }
-        }
-    }
-}
-
-struct CoTaskMemGuard(*mut std::ffi::c_void);
-
-impl Drop for CoTaskMemGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: Указатель выделен COM-аллокатором (GetMixFormat).
-            unsafe {
-                CoTaskMemFree(Some(self.0));
-            }
-        }
-    }
-}
-
 pub fn is_virtual_cable_name(name: &str) -> bool {
     let lower = name.to_lowercase();
     VIRTUAL_CABLE_PATTERNS.iter().any(|pat| lower.contains(pat))
@@ -139,15 +103,6 @@ pub(crate) fn read_device_friendly_name(device: &IMMDevice) -> Option<String> {
     }
 }
 
-pub(crate) fn device_id(device: &IMMDevice) -> Result<String, String> {
-    // SAFETY: GetId returns a COM-owned null-terminated string.
-    unsafe {
-        let raw = device.GetId().map_err(|e| e.to_string())?;
-        let _guard = CoTaskMemGuard(raw.as_ptr().cast());
-        raw.to_string().map_err(|e| e.to_string())
-    }
-}
-
 fn find_virtual_cable_render_device(
     enumerator: &IMMDeviceEnumerator,
 ) -> Result<(IMMDevice, String), String> {
@@ -163,7 +118,7 @@ fn find_virtual_cable_render_device(
         let desktop = enumerator
             .GetDefaultAudioEndpoint(eRender, eConsole)
             .map_err(|e| e.to_string())?;
-        let output = device_id(&desktop)?;
+        let output = device_id(&desktop).map_err(|e| e.to_string())?;
         let preferred = std::env::var("REMOTE_WARD_MIC_CABLE").ok();
         let mut conflict = false;
         for idx in 0..count {
@@ -178,7 +133,7 @@ fn find_virtual_cable_render_device(
                     .as_ref()
                     .is_none_or(|value| name.eq_ignore_ascii_case(value))
             {
-                if device_id(&device)? == output {
+                if device_id(&device).map_err(|e| e.to_string())? == output {
                     conflict = true;
                     continue;
                 }
@@ -381,7 +336,13 @@ impl VirtualMicPlayer {
         let thread_handle = std::thread::Builder::new()
             .name("virtual-mic-output".into())
             .spawn(move || {
-                let _com = ComInitGuard::init_mta();
+                let _com = match ComInitGuard::init_mta() {
+                    Ok(guard) => guard,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(format!("CoInitializeEx: {e}")));
+                        return;
+                    }
+                };
                 supervise_output(
                     &is_running_clone,
                     &worker_ready,

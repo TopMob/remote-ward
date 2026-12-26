@@ -10,16 +10,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use host_server::audio_capture::{device_id, watch_output, ComInitGuard};
 use windows::core::GUID;
 use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER};
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_E_UNSUPPORTED_FORMAT,
     WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
 const WAVE_FORMAT_PCM_TAG: u16 = 0x0001;
 const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
@@ -281,6 +279,40 @@ fn write_pcm_frames(queue: &mut VecDeque<u8>, dst_bytes: &mut [u8], format: Audi
     }
 }
 
+struct DefaultOutputCheck {
+    changed: Option<Arc<AtomicBool>>,
+    retry_at: Option<Instant>,
+}
+
+impl DefaultOutputCheck {
+    const POLL_DELAY: Duration = Duration::from_millis(400);
+
+    fn new(changed: Option<Arc<AtomicBool>>, now: Instant) -> Self {
+        Self {
+            retry_at: changed.is_none().then(|| now + Self::POLL_DELAY),
+            changed,
+        }
+    }
+
+    fn needs_reopen(
+        &mut self,
+        now: Instant,
+        active_id: &str,
+        current_id: impl FnOnce() -> windows::core::Result<String>,
+    ) -> bool {
+        let notified = self
+            .changed
+            .as_ref()
+            .is_some_and(|flag| flag.swap(false, Ordering::AcqRel));
+        if !notified && self.retry_at.is_none_or(|due| now < due) {
+            return false;
+        }
+        let id = current_id();
+        self.retry_at = (self.changed.is_none() || id.is_err()).then(|| now + Self::POLL_DELAY);
+        id.is_ok_and(|id| id != active_id)
+    }
+}
+
 struct ActiveAudioEndpoint {
     stream: host_server::audio_capture::RenderStream,
     buffer_frame_count: u32,
@@ -296,10 +328,7 @@ unsafe fn init_endpoint(
         Some(id) => enumerator.GetDevice(&windows::core::HSTRING::from(id))?,
         None => enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?,
     };
-    let id_pwstr = device.GetId()?;
-    let device_id = id_pwstr.to_string().unwrap_or_default();
-    // SAFETY: id_pwstr выделен IMMDevice::GetId в куче COM и подлежит освобождению через CoTaskMemFree.
-    CoTaskMemFree(Some(id_pwstr.as_ptr() as *const _));
+    let device_id = device_id(&device)?;
 
     let (stream, format) = host_server::audio_capture::RenderStream::open(
         &device,
@@ -351,10 +380,13 @@ impl WasapiAudioPlayer {
         let thread_handle = std::thread::Builder::new()
             .name("audio-player".into())
             .spawn(move || {
-                // SAFETY: this dedicated thread owns the MTA initialization until exit.
-                if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
-                    return;
-                }
+                let _com = match ComInitGuard::init_mta() {
+                    Ok(guard) => guard,
+                    Err(e) => {
+                        tracing::warn!(%e, "WASAPI player COM initialization failed");
+                        return;
+                    }
+                };
 
                 while is_running_clone.load(Ordering::Acquire) {
                     if !sound.enabled.load(Ordering::Acquire) {
@@ -370,10 +402,6 @@ impl WasapiAudioPlayer {
                         tracing::warn!(%e,"Retrying WASAPI playback");
                         std::thread::park_timeout(Duration::from_millis(250));
                     }
-                }
-
-                unsafe {
-                    CoUninitialize();
                 }
             })?;
 
@@ -402,49 +430,33 @@ impl WasapiAudioPlayer {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
 
-            let mut selected = sound.output.lock().clone();
-            let mut active = match init_endpoint(&enumerator, selected.as_deref()) {
-                Ok(ep) => {
-                    tracing::info!(
-                        "WASAPI Audio Player успешно запущен (устройство: {}, буфер: {} фреймов)",
-                        ep.device_id,
-                        ep.buffer_frame_count
-                    );
-                    ep
-                }
+            let (_registration, changed) = match watch_output(&enumerator) {
+                Ok((registration, flag)) => (Some(registration), Some(flag)),
                 Err(e) => {
-                    return Err(Box::new(std::io::Error::other(format!(
-                        "Ошибка инициализации начального аудио-устройства: {:?}",
-                        e
-                    ))));
+                    tracing::warn!(%e, "WASAPI output notifications unavailable, using polling");
+                    (None, None)
                 }
             };
+            let mut output_check = DefaultOutputCheck::new(changed, Instant::now());
+            let mut selected = sound.output.lock().clone();
+            let mut active = init_endpoint(&enumerator, selected.as_deref())?;
+            tracing::info!(
+                "WASAPI Audio Player успешно запущен (буфер {} фреймов)",
+                active.buffer_frame_count
+            );
 
-            let mut last_check = Instant::now();
             let mut playback = host_server::audio::Playback::default();
             sound.ready.store(true, Ordering::Release);
             while is_running.load(Ordering::Relaxed) && sound.enabled.load(Ordering::Acquire) {
                 active.stream.wait();
 
-                // Проверяем смену стандартного аудиоустройства (например, подключили наушники) каждые 400 мс
                 let mut need_reinit = selected != *sound.output.lock();
-                if selected.is_none() && last_check.elapsed() >= Duration::from_millis(400) {
-                    last_check = Instant::now();
-                    if let Ok(cur_dev) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
-                        if let Ok(id_pwstr) = cur_dev.GetId() {
-                            let cur_id = id_pwstr.to_string().unwrap_or_default();
-                            windows::Win32::System::Com::CoTaskMemFree(Some(
-                                id_pwstr.as_ptr() as *const _
-                            ));
-                            if cur_id != active.device_id {
-                                tracing::info!(
-                                    "[WASAPI] Обнаружена смена аудиоустройства Windows: {} -> {}. Переключение звука на наушники/гарнитуру...",
-                                    active.device_id, cur_id
-                                );
-                                need_reinit = true;
-                            }
-                        }
-                    }
+                if !need_reinit && selected.is_none() {
+                    need_reinit =
+                        output_check.needs_reopen(Instant::now(), &active.device_id, || {
+                            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+                            device_id(&device)
+                        });
                 }
 
                 if !need_reinit {
@@ -504,16 +516,9 @@ impl WasapiAudioPlayer {
                 if need_reinit {
                     let _ = active.stream.stop();
                     selected = sound.output.lock().clone();
-                    if let Ok(new_ep) = init_endpoint(&enumerator, selected.as_deref()) {
-                        tracing::info!(
-                            "[WASAPI] Звук успешно переключен на актуальное устройство: {}",
-                            new_ep.device_id
-                        );
-                        active = new_ep;
-                        playback = Default::default();
-                    } else {
-                        return Err(std::io::Error::other("endpoint unavailable").into());
-                    }
+                    active = init_endpoint(&enumerator, selected.as_deref())?;
+                    tracing::info!("[WASAPI] Звук переключен на актуальное устройство");
+                    playback = Default::default();
                 }
             }
 
@@ -538,6 +543,47 @@ impl Drop for WasapiAudioPlayer {
 mod tests {
     use super::*;
     use windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE_0;
+
+    #[test]
+    fn output_notifications_avoid_polling_and_keep_changes_during_lookup() {
+        let now = Instant::now();
+        let changed = Arc::new(AtomicBool::new(false));
+        let mut check = DefaultOutputCheck::new(Some(changed.clone()), now);
+        let later = now + Duration::from_secs(60);
+        assert!(!check.needs_reopen(later, "a", || unreachable!()));
+        changed.store(true, Ordering::Release);
+        assert!(!check.needs_reopen(later, "a", || {
+            changed.store(true, Ordering::Release);
+            Ok("a".into())
+        }));
+        assert!(check.needs_reopen(later, "a", || Ok("b".into())));
+        assert!(!check.needs_reopen(later + Duration::from_secs(60), "b", || unreachable!()));
+    }
+
+    #[test]
+    fn output_lookup_retries_only_until_success_unless_registration_failed() {
+        let now = Instant::now();
+        let later = now + DefaultOutputCheck::POLL_DELAY;
+        let mut check = DefaultOutputCheck::new(Some(Arc::new(AtomicBool::new(true))), now);
+        assert!(!check.needs_reopen(now, "a", || Err(E_POINTER.into())));
+        assert!(!check.needs_reopen(now, "a", || unreachable!()));
+        assert!(check.needs_reopen(later, "a", || Ok("b".into())));
+        assert!(!check.needs_reopen(
+            later + DefaultOutputCheck::POLL_DELAY,
+            "b",
+            || unreachable!()
+        ));
+
+        let mut fallback = DefaultOutputCheck::new(None, now);
+        assert!(!fallback.needs_reopen(now, "a", || unreachable!()));
+        assert!(!fallback.needs_reopen(later, "a", || Ok("a".into())));
+        assert!(!fallback.needs_reopen(later, "a", || unreachable!()));
+        assert!(
+            fallback.needs_reopen(later + DefaultOutputCheck::POLL_DELAY, "a", || Ok(
+                "b".into()
+            ))
+        );
+    }
 
     fn make_extensible(
         channels: u16,

@@ -65,7 +65,7 @@ struct CoTaskMemGuard(*mut std::ffi::c_void);
 impl Drop for CoTaskMemGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: Указатель получен из `IAudioClient::GetMixFormat()` и выделен COM-аллокатором.
+            // SAFETY: GetMixFormat and GetId return storage allocated by the COM allocator.
             unsafe {
                 CoTaskMemFree(Some(self.0));
             }
@@ -73,28 +73,35 @@ impl Drop for CoTaskMemGuard {
     }
 }
 
-struct ComInitGuard {
-    initialized: bool,
+pub fn device_id(
+    device: &windows::Win32::Media::Audio::IMMDevice,
+) -> windows::core::Result<String> {
+    // SAFETY: GetId returns a COM-allocated, null-terminated string owned by the guard.
+    unsafe {
+        let raw = device.GetId()?;
+        if raw.is_null() {
+            return Err(windows::Win32::Foundation::E_POINTER.into());
+        }
+        let _guard = CoTaskMemGuard(raw.as_ptr().cast());
+        raw.to_string()
+            .map_err(|_| windows::Win32::Foundation::E_INVALIDARG.into())
+    }
 }
 
+pub struct ComInitGuard(std::marker::PhantomData<*mut ()>);
+
 impl ComInitGuard {
-    fn init_mta() -> Self {
-        // SAFETY: Инициализируем MTA-апартамент в выделенном рабочем потоке WASAPI.
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Self {
-            initialized: hr.is_ok(),
-        }
+    pub fn init_mta() -> windows::core::Result<Self> {
+        // SAFETY: Initialize this worker's apartment. The guard cannot move to a different thread.
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
+        Ok(Self(std::marker::PhantomData))
     }
 }
 
 impl Drop for ComInitGuard {
     fn drop(&mut self) {
-        if self.initialized {
-            // SAFETY: Вызываем CoUninitialize строго парно только при успешном CoInitializeEx.
-            unsafe {
-                CoUninitialize();
-            }
-        }
+        // SAFETY: Both S_OK and S_FALSE require a matching CoUninitialize on this thread.
+        unsafe { CoUninitialize() };
     }
 }
 
@@ -193,6 +200,7 @@ impl RenderStream {
             )
         }
     }
+
     pub fn wait(&self) {
         if let Some(event) = &self.event {
             event.wait();
@@ -744,7 +752,7 @@ impl IMMNotificationClient_Impl for DeviceChanged_Impl {
         Ok(())
     }
 }
-pub(crate) fn watch_output(
+pub fn watch_output(
     enumerator: &IMMDeviceEnumerator,
 ) -> windows::core::Result<(Registration, Arc<AtomicBool>)> {
     let changed = Arc::new(AtomicBool::new(false));
@@ -759,7 +767,7 @@ pub(crate) fn watch_output(
     }
     Ok((Registration(enumerator.clone(), sink), changed))
 }
-pub(crate) struct Registration(IMMDeviceEnumerator, IMMNotificationClient);
+pub struct Registration(IMMDeviceEnumerator, IMMNotificationClient);
 impl Drop for Registration {
     fn drop(&mut self) {
         unsafe {
@@ -775,7 +783,7 @@ pub struct Devices {
 impl Devices {
     pub fn enumerate() -> windows::core::Result<Self> {
         use windows::Win32::Media::Audio::DEVICE_STATE_ACTIVE;
-        let _com = ComInitGuard::init_mta();
+        let _com = ComInitGuard::init_mta()?;
         // SAFETY: enumeration and property access stay in this COM apartment.
         unsafe {
             let enumerator: IMMDeviceEnumerator =
@@ -786,7 +794,7 @@ impl Devices {
                     .filter_map(|index| {
                         let device = devices.Item(index).ok()?;
                         Some((
-                            crate::mic_output::device_id(&device).ok()?,
+                            device_id(&device).ok()?,
                             crate::mic_output::read_device_friendly_name(&device)?,
                         ))
                     })
@@ -873,7 +881,13 @@ impl WasapiAudioCapture {
         let thread_handle = std::thread::Builder::new()
             .name(source.thread_name().into())
             .spawn(move || {
-                let _com_guard = ComInitGuard::init_mta();
+                let _com_guard = match ComInitGuard::init_mta() {
+                    Ok(guard) => guard,
+                    Err(e) => {
+                        tracing::warn!(%e, "WASAPI capture COM initialization failed");
+                        return;
+                    }
+                };
 
                 if let Err(e) = Self::run_capture_loop(
                     source,
@@ -1288,6 +1302,47 @@ impl Drop for WasapiAudioCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn com_guards_balance_nested_initialization_during_unwind() {
+        use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+
+        std::thread::spawn(|| {
+            let outer = ComInitGuard::init_mta().unwrap();
+            let inner = ComInitGuard::init_mta().unwrap();
+            let result = std::panic::catch_unwind(move || {
+                let _guards = (inner, outer);
+                panic!("interrupted audio thread");
+            });
+            assert!(result.is_err());
+            // SAFETY: This fresh test thread can enter STA only after both MTA calls were balanced.
+            unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+                CoUninitialize();
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn output_listener_tracks_only_default_console_render_changes() {
+        let changed = Arc::new(AtomicBool::new(false));
+        let sink: IMMNotificationClient = DeviceChanged {
+            source: CaptureSource::SystemLoopback,
+            changed: changed.clone(),
+        }
+        .into();
+        for (flow, role, expected) in [
+            (eCapture, eConsole, false),
+            (eRender, eCommunications, false),
+            (eRender, eConsole, true),
+        ] {
+            // SAFETY: Invoke only this local sink. A null ID denotes no default device.
+            unsafe { sink.OnDefaultDeviceChanged(flow, role, PCWSTR::null()) }.unwrap();
+            assert_eq!(changed.swap(false, Ordering::AcqRel), expected);
+        }
+    }
 
     #[test]
     fn render_initializes_only_requested_frames_and_releases_once() {

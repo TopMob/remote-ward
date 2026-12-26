@@ -423,6 +423,59 @@ impl LinearStereoResampler {
     }
 }
 
+// SAFETY: For a non-silent packet, data must be readable for frames * block_align
+// bytes until release is called, and must not overlap the scratch buffer.
+unsafe fn copy_capture_packet(
+    scratch: &mut [u8],
+    block_align: usize,
+    data: *const u8,
+    frames: u32,
+    flags: u32,
+    release: impl FnOnce(u32) -> windows::core::Result<()>,
+) -> windows::core::Result<&[u8]> {
+    if frames == 0 {
+        return Ok(&[]);
+    }
+    if flags & AUDCLNT_BUFFERFLAGS_SILENT_FLAG != 0 || data.is_null() {
+        release(frames)?;
+        return Ok(&[]);
+    }
+    let Some(dst) = (frames as usize)
+        .checked_mul(block_align)
+        .and_then(|len| scratch.get_mut(..len))
+    else {
+        release(frames)?;
+        return Err(windows::Win32::Foundation::E_UNEXPECTED.into());
+    };
+    // SAFETY: The WASAPI packet is still held. A byte slice requires no sample alignment.
+    dst.copy_from_slice(unsafe { std::slice::from_raw_parts(data, dst.len()) });
+    release(frames)?;
+    Ok(dst)
+}
+
+fn decode_capture_packet(bytes: &[u8], fmt: ValidatedWaveFormat, stereo: &mut Vec<i16>) {
+    let sample = |src: &[u8]| match fmt.sample_format {
+        SampleFormat::Float32 => {
+            let value = f32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+            (value.clamp(-1.0, 1.0) * 32767.0) as i16
+        }
+        SampleFormat::Pcm16 => i16::from_le_bytes([src[0], src[1]]),
+        SampleFormat::Pcm24 => i16::from_le_bytes([src[1], src[2]]),
+        SampleFormat::Pcm32 => i16::from_le_bytes([src[2], src[3]]),
+    };
+    let stride = usize::from(fmt.bits_per_sample) / 8;
+    stereo.clear();
+    for frame in bytes.chunks_exact(fmt.block_align) {
+        let left = sample(frame);
+        let right = if fmt.channels == 1 {
+            left
+        } else {
+            sample(&frame[stride..])
+        };
+        stereo.extend_from_slice(&[left, right]);
+    }
+}
+
 #[inline]
 fn emit_audio_chunks<F>(pcm_i16: &[i16], base_timestamp_us: u64, callback: &mut F)
 where
@@ -962,6 +1015,25 @@ impl WasapiAudioCapture {
                 Err(e) => return SessionOutcome::Fatal(Box::new(e)),
             };
 
+            let buffer_frames = match audio_client.GetBufferSize() {
+                Ok(n) => n as usize,
+                Err(e) if is_recoverable_wasapi_hresult(e.code()) => {
+                    return SessionOutcome::Reinitialize {
+                        reason: format!("GetBufferSize: {:?}", e.code()),
+                        had_audio: false,
+                    };
+                }
+                Err(e) => return SessionOutcome::Fatal(Box::new(e)),
+            };
+            let Some(buffer_bytes) = buffer_frames.checked_mul(fmt.block_align) else {
+                return SessionOutcome::Fatal("WASAPI capture buffer size overflow".into());
+            };
+            let mut scratch = Vec::new();
+            if let Err(e) = scratch.try_reserve_exact(buffer_bytes) {
+                return SessionOutcome::Fatal(Box::new(e));
+            }
+            scratch.resize(buffer_bytes, 0);
+
             if let Err(e) = start_capture_stream(ready, || audio_client.Start()) {
                 if is_recoverable_wasapi_hresult(e.code()) {
                     return SessionOutcome::Reinitialize {
@@ -979,7 +1051,6 @@ impl WasapiAudioCapture {
 
             let mut resampler = LinearStereoResampler::new(fmt.sample_rate);
             let mut had_audio = false;
-            let ch_count = fmt.channels;
 
             while is_running.load(Ordering::Relaxed) {
                 if !is_active() {
@@ -1041,108 +1112,41 @@ impl WasapiAudioCapture {
                         return SessionOutcome::Fatal(Box::new(e));
                     }
 
-                    if frames_available > 0 {
-                        had_audio = true;
-                        if is_active() {
-                            let frames = frames_available as usize;
-                            stereo_i16_buf.clear();
-
-                            if flags & AUDCLNT_BUFFERFLAGS_SILENT_FLAG == 0 && !data_ptr.is_null() {
-                                match fmt.sample_format {
-                                    SampleFormat::Float32 => {
-                                        let float_slice = std::slice::from_raw_parts(
-                                            data_ptr as *const f32,
-                                            frames * ch_count,
-                                        );
-                                        for frame in float_slice.chunks_exact(ch_count) {
-                                            let l = (frame[0].clamp(-1.0, 1.0) * 32767.0) as i16;
-                                            let r = if ch_count >= 2 {
-                                                (frame[1].clamp(-1.0, 1.0) * 32767.0) as i16
-                                            } else {
-                                                l
-                                            };
-                                            stereo_i16_buf.push(l);
-                                            stereo_i16_buf.push(r);
-                                        }
-                                    }
-                                    SampleFormat::Pcm16 => {
-                                        let i16_slice = std::slice::from_raw_parts(
-                                            data_ptr as *const i16,
-                                            frames * ch_count,
-                                        );
-                                        for frame in i16_slice.chunks_exact(ch_count) {
-                                            let l = frame[0];
-                                            let r = if ch_count >= 2 { frame[1] } else { l };
-                                            stereo_i16_buf.push(l);
-                                            stereo_i16_buf.push(r);
-                                        }
-                                    }
-                                    SampleFormat::Pcm32 => {
-                                        let i32_slice = std::slice::from_raw_parts(
-                                            data_ptr as *const i32,
-                                            frames * ch_count,
-                                        );
-                                        for frame in i32_slice.chunks_exact(ch_count) {
-                                            let l = (frame[0] >> 16) as i16;
-                                            let r = if ch_count >= 2 {
-                                                (frame[1] >> 16) as i16
-                                            } else {
-                                                l
-                                            };
-                                            stereo_i16_buf.push(l);
-                                            stereo_i16_buf.push(r);
-                                        }
-                                    }
-                                    SampleFormat::Pcm24 => {
-                                        let byte_slice = std::slice::from_raw_parts(
-                                            data_ptr as *const u8,
-                                            frames * fmt.block_align,
-                                        );
-                                        for frame in byte_slice.chunks_exact(fmt.block_align) {
-                                            let l = i16::from_le_bytes([frame[1], frame[2]]);
-                                            let r = if ch_count >= 2 {
-                                                i16::from_le_bytes([frame[4], frame[5]])
-                                            } else {
-                                                l
-                                            };
-                                            stereo_i16_buf.push(l);
-                                            stereo_i16_buf.push(r);
-                                        }
-                                    }
-                                }
+                    // SAFETY: The validated mix format describes this packet. Only copy
+                    // the bytes before releasing it on this capture thread.
+                    let packet = match copy_capture_packet(
+                        &mut scratch,
+                        fmt.block_align,
+                        data_ptr,
+                        frames_available,
+                        flags,
+                        |frames| capture_client.ReleaseBuffer(frames),
+                    ) {
+                        Ok(_) if frames_available == 0 => break,
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            let _ = audio_client.Stop();
+                            if is_recoverable_wasapi_hresult(e.code()) {
+                                return SessionOutcome::Reinitialize {
+                                    reason: format!("ReleaseBuffer: {:?}", e.code()),
+                                    had_audio,
+                                };
                             }
-
-                            if !stereo_i16_buf.is_empty()
-                                && is_running.load(Ordering::Acquire)
-                                && is_active()
-                            {
-                                let timestamp_us = start_instant.elapsed().as_micros() as u64;
-
-                                if fmt.sample_rate == TARGET_SAMPLE_RATE {
-                                    emit_audio_chunks(stereo_i16_buf, timestamp_us, callback);
-                                } else {
-                                    resampler.resample_into(stereo_i16_buf, resampled_i16_buf);
-                                    if !resampled_i16_buf.is_empty() {
-                                        emit_audio_chunks(
-                                            resampled_i16_buf,
-                                            timestamp_us,
-                                            callback,
-                                        );
-                                    }
-                                }
+                            return SessionOutcome::Fatal(Box::new(e));
+                        }
+                    };
+                    had_audio = true;
+                    if !packet.is_empty() && is_active() {
+                        decode_capture_packet(packet, fmt, stereo_i16_buf);
+                        if is_running.load(Ordering::Acquire) && is_active() {
+                            let timestamp_us = start_instant.elapsed().as_micros() as u64;
+                            if fmt.sample_rate == TARGET_SAMPLE_RATE {
+                                emit_audio_chunks(stereo_i16_buf, timestamp_us, callback);
+                            } else {
+                                resampler.resample_into(stereo_i16_buf, resampled_i16_buf);
+                                emit_audio_chunks(resampled_i16_buf, timestamp_us, callback);
                             }
                         }
-                    }
-
-                    if let Err(e) = capture_client.ReleaseBuffer(frames_available) {
-                        let _ = audio_client.Stop();
-                        if is_recoverable_wasapi_hresult(e.code()) {
-                            return SessionOutcome::Reinitialize {
-                                reason: format!("ReleaseBuffer: {:?}", e.code()),
-                                had_audio,
-                            };
-                        }
-                        return SessionOutcome::Fatal(Box::new(e));
                     }
 
                     packet_size = match capture_client.GetNextPacketSize() {
@@ -1187,6 +1191,109 @@ impl Drop for WasapiAudioCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_releases_source_before_decoding_and_emitting() {
+        let mut source = [0, 0x34, 0x12, 0xff, 0xff, 1, 0, 2, 0];
+        let data = source[1..].as_mut_ptr();
+        let mut scratch = [0; 8];
+        let mut releases = Vec::new();
+        // SAFETY: Eight readable bytes after the prefix, invalidated by the mock release.
+        let bytes = unsafe {
+            copy_capture_packet(&mut scratch, 4, data, 2, 0, |n| {
+                releases.push(n);
+                data.write_bytes(0, 8);
+                Ok(())
+            })
+        }
+        .unwrap();
+        let fmt = ValidatedWaveFormat {
+            sample_rate: TARGET_SAMPLE_RATE,
+            channels: 2,
+            block_align: 4,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Pcm16,
+        };
+        let mut stereo = Vec::new();
+        decode_capture_packet(bytes, fmt, &mut stereo);
+        assert_eq!(stereo, [0x1234, -1, 1, 2]);
+        let mut emitted = false;
+        emit_audio_chunks(&stereo, 0, &mut |data, _| {
+            assert_eq!(releases, [2]);
+            assert_eq!(data, bytes);
+            emitted = true;
+        });
+        assert!(emitted);
+    }
+
+    #[test]
+    fn capture_skips_empty_and_releases_silent_or_invalid_packets_once() {
+        let src = [42_u8; 8];
+        let mut dst = [0; 4];
+        let mut releases = Vec::new();
+        for (frames, flags) in [(0, 0), (1, AUDCLNT_BUFFERFLAGS_SILENT_FLAG), (2, 0)] {
+            // SAFETY: src covers the largest packet, even when dst is too small.
+            let packet = unsafe {
+                copy_capture_packet(&mut dst, 4, src.as_ptr(), frames, flags, |n| {
+                    releases.push(n);
+                    Ok(())
+                })
+            };
+            if frames == 2 {
+                assert_eq!(
+                    packet.unwrap_err().code(),
+                    windows::Win32::Foundation::E_UNEXPECTED
+                );
+            } else {
+                assert!(packet.unwrap().is_empty());
+            }
+        }
+        assert_eq!(releases, [1, 2]);
+        assert_eq!(dst, [0; 4]);
+        // SAFETY: src contains a full stereo frame.
+        let failed = unsafe {
+            copy_capture_packet(&mut dst, 4, src.as_ptr(), 1, 0, |_| {
+                Err(AUDCLNT_E_DEVICE_INVALIDATED.into())
+            })
+        };
+        assert_eq!(failed.unwrap_err().code(), AUDCLNT_E_DEVICE_INVALIDATED);
+    }
+
+    #[test]
+    fn capture_decodes_packed_pcm_and_float_at_byte_offsets() {
+        for (sample_format, channels, bytes, expected) in [
+            (
+                SampleFormat::Pcm24,
+                1,
+                &[0x80, 0xff, 0x80, 0x7f][..],
+                [0x7f80, 0x7f80],
+            ),
+            (
+                SampleFormat::Pcm32,
+                2,
+                &[0, 1, 2, 0, 0x80, 0, 1, 0x34, 0x12],
+                [i16::MIN, 0x1234],
+            ),
+            (
+                SampleFormat::Float32,
+                3,
+                &[0, 0, 0, 0, 0x40, 0, 0, 0x80, 0xbf, 0, 0, 0, 0],
+                [32767, -32767],
+            ),
+        ] {
+            let block_align = bytes.len() - 1;
+            let fmt = ValidatedWaveFormat {
+                sample_rate: TARGET_SAMPLE_RATE,
+                channels,
+                block_align,
+                bits_per_sample: (block_align / channels * 8) as u16,
+                sample_format,
+            };
+            let mut stereo = vec![1, 2];
+            decode_capture_packet(&bytes[1..], fmt, &mut stereo);
+            assert_eq!(stereo, expected);
+        }
+    }
 
     #[test]
     fn test_validate_wave_format_rejects_short_extensible_cb_size() {

@@ -189,6 +189,7 @@ pub struct LauncherUI {
     pub cached_monitors: Vec<(usize, u32, u32)>,
     pub(crate) decoder_probe: Arc<DecoderProbe>,
     pub log_filter: String,
+    logs: diagnostics::LogView,
     pub tearing_supported: bool,
     pub privacy_display_state: PrivacyDisplayState,
     pub mic_state: MicState,
@@ -231,6 +232,7 @@ impl LauncherUI {
             cached_monitors,
             decoder_probe: Arc::default(),
             log_filter: String::new(),
+            logs: Default::default(),
             tearing_supported: true,
             privacy_display_state: PrivacyDisplayState::Off,
             mic_state: MicState::Off,
@@ -414,6 +416,9 @@ impl LauncherUI {
                 }
             });
 
+        if self.active_tab != LauncherTab::Diagnostics && !self.logs.is_empty() {
+            self.logs = Default::default();
+        }
         if exit_requested {
             LauncherAction::Exit
         } else if quick_start {
@@ -551,11 +556,84 @@ mod tests {
     use super::{compute_connect_column_widths, normalize_endpoint};
 
     #[tokio::test]
+    #[ignore = "isolated egui timing, run alone in release"]
+    async fn profile_idle_launcher() {
+        use super::{AppConfig, LauncherTab, LauncherUI};
+        use crate::log_buffer::{clear_logs, InAppLogLayer};
+        use std::time::Instant;
+        use tracing_subscriber::prelude::*;
+
+        let ctx = egui::Context::default();
+        LauncherUI::setup_theme(&ctx);
+        let mut config = AppConfig {
+            lan_discovery: false,
+            ..Default::default()
+        };
+        let mut launcher = LauncherUI::new(&config);
+        clear_logs();
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(InAppLogLayer),
+            || {
+                for index in 0..250 {
+                    tracing::info!(index, "Тестовая запись диагностики");
+                }
+            },
+        );
+        let mut clock = 0.0;
+        for (tab, filter) in [
+            (LauncherTab::Host, ""),
+            (LauncherTab::Diagnostics, ""),
+            (LauncherTab::Diagnostics, "ОШИБКА"),
+        ] {
+            launcher.active_tab = tab;
+            launcher.log_filter = filter.to_owned();
+            let mut samples = Vec::new();
+            let mut immediate = 0;
+            for frame in 0..220 {
+                clock += 1.0 / 30.0;
+                let start = Instant::now();
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(880., 580.),
+                        )),
+                        time: Some(clock),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        launcher.draw_launcher(ctx, &mut config);
+                    },
+                );
+                if frame >= 20 {
+                    samples.push(start.elapsed().as_micros());
+                    immediate += usize::from(
+                        output.viewport_output[&egui::ViewportId::ROOT]
+                            .repaint_delay
+                            .is_zero(),
+                    );
+                }
+            }
+            samples.sort_unstable();
+            println!(
+                "{tab:?} filtered={} egui_us p50={} p95={} immediate={immediate}/200",
+                !filter.is_empty(),
+                samples[99],
+                samples[189]
+            );
+        }
+        clear_logs();
+    }
+
+    #[tokio::test]
     async fn launcher_tabs_fit_supported_widths() {
         use super::{AppConfig, LauncherAction, LauncherTab, LauncherUI};
         let ctx = egui::Context::default();
         LauncherUI::setup_theme(&ctx);
-        let mut config = AppConfig::default();
+        let mut config = AppConfig {
+            lan_discovery: false,
+            ..Default::default()
+        };
         let mut launcher = LauncherUI::new(&config);
         for size in [egui::vec2(880., 580.), egui::vec2(1080., 700.)] {
             for tab in [

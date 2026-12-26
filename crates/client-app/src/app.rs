@@ -581,6 +581,7 @@ pub struct RemoteWardClientApp {
     window_hidden: bool,
     windows_launch: bool,
     last_startup_refresh: Option<Instant>,
+    launcher_next_draw: Option<Instant>,
     clear_stream_notice: bool,
     hud_dirty: bool,
     pub host_handle: Option<HostHandle>,
@@ -602,6 +603,14 @@ pub struct RemoteWardClientApp {
     pub last_decode_ms: f64,
     pub last_frame_size: (u32, u32),
     pub last_egui_paint_err_log: Option<Instant>,
+}
+
+fn launcher_wait(connecting: bool, requested: Duration) -> Duration {
+    if connecting {
+        Duration::from_millis(16)
+    } else {
+        requested.clamp(Duration::from_millis(33), Duration::from_millis(250))
+    }
 }
 
 fn launcher_scrolling(input: &egui::InputState) -> bool {
@@ -644,6 +653,7 @@ impl RemoteWardClientApp {
             window_hidden: false,
             windows_launch: false,
             last_startup_refresh: None,
+            launcher_next_draw: None,
             clear_stream_notice: false,
             hud_dirty: false,
             host_handle: None,
@@ -917,6 +927,7 @@ impl RemoteWardClientApp {
     fn show_launcher(&mut self) {
         if let Some(window) = self.window.as_ref() {
             self.window_hidden = false;
+            self.launcher_next_draw = None;
             window.set_visible(true);
             window.set_minimized(false);
             window.focus_window();
@@ -1308,6 +1319,22 @@ mod tests {
         assert!(mic.accepts(mic.generation, false, false));
         mic.pending = Some((true, Instant::now() - Duration::from_secs(6)));
         assert!(!mic.accepts(mic.generation, true, false));
+    }
+
+    #[test]
+    fn launcher_keeps_connection_and_animation_cadence_but_sleeps_when_idle() {
+        use std::time::Duration;
+        for (connecting, requested, expected) in [
+            (true, Duration::MAX, 16),
+            (false, Duration::ZERO, 33),
+            (false, Duration::from_millis(100), 100),
+            (false, Duration::MAX, 250),
+        ] {
+            assert_eq!(
+                super::launcher_wait(connecting, requested),
+                Duration::from_millis(expected)
+            );
+        }
     }
 
     #[test]

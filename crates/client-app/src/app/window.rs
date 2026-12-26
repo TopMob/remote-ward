@@ -387,6 +387,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: tray::Event) {
+        self.launcher_next_draw = None;
         if self.closing {
             return;
         }
@@ -454,6 +455,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        self.launcher_next_draw = None;
         if matches!(&event, WindowEvent::CloseRequested) {
             if !self.closing
                 && self.session.is_none()
@@ -743,6 +745,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
 
         // 2. Проверяем результат асинхронного подключения
         if let Some(ref mut rx) = self.session_rx {
+            self.launcher_next_draw = None;
             let result = match rx.try_recv() {
                 Ok(result) => Some(result),
                 Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -846,6 +849,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
             }
         }
         if self.session.is_some() || self.auto_reconnect.is_some() {
+            self.launcher_next_draw = None;
             // #28: Повторная инициализация рендерера с кулдауном 500 мс, если устройство было потеряно
             if self.renderer.is_none() {
                 self.try_recreate_renderer(false);
@@ -1129,13 +1133,15 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                 }
             }
         } else {
-            // Режим ЛАУНЧЕРА: ограничиваем частоту опроса, чтобы не крутить UI на 1000 FPS в простое
-            let idle_wait = if self.connecting_target.is_some() {
-                Duration::from_millis(16)
-            } else {
-                Duration::from_millis(33)
-            };
-            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + idle_wait));
+            if let Some(deadline) = self
+                .launcher_next_draw
+                .filter(|time| *time > Instant::now())
+            {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                return;
+            }
+            let draw_started = Instant::now();
+            let mut repaint_after = Duration::ZERO;
 
             if self.renderer.is_none() {
                 self.try_recreate_renderer(false);
@@ -1164,6 +1170,9 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                 let full_output = self.egui_ctx.run(raw_input, |ctx| {
                     launcher_action = self.launcher_ui.draw_launcher(ctx, &mut self.app_config);
                 });
+                if let Some(root) = full_output.viewport_output.get(&egui::ViewportId::ROOT) {
+                    repaint_after = root.repaint_delay;
+                }
                 state.handle_platform_output(window, full_output.platform_output);
                 launcher_draw_data = Some(EguiDrawData {
                     shapes: full_output.shapes,
@@ -1172,6 +1181,9 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                 });
             }
 
+            if !matches!(launcher_action, LauncherAction::None) {
+                repaint_after = Duration::ZERO;
+            }
             match launcher_action {
                 LauncherAction::Connect(target_endpoint) => {
                     self.start_connection(target_endpoint);
@@ -1196,7 +1208,13 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                 && self.egui_ctx.input(launcher_scrolling)
             {
                 // Present(1) уже ждёт VSync, дополнительная пауза в 33 мс пропускает кадры.
+                self.launcher_next_draw = None;
                 event_loop.set_control_flow(ControlFlow::Poll);
+            } else {
+                let delay = launcher_wait(self.connecting_target.is_some(), repaint_after);
+                let deadline = draw_started + delay;
+                self.launcher_next_draw = Some(deadline);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
             }
         }
     }

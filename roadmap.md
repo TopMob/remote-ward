@@ -1,10 +1,10 @@
 # Remote-Ward | Windows streaming architecture and delivery roadmap
 
-**Status** Proposed RFC · **Review date** 2026-12-13 · **Baseline** [a044e9e](https://github.com/TopMob/remote-ward/tree/a044e9e6cfbe02cc2e28d7f90693a63f5698ba80) · **Target** Windows 10/11 x86-64, one interactive client per host
+**Status** Historical RFC (§§1–10) · **Review date** 2026-12-13 · **Baseline** [a044e9e](https://github.com/TopMob/remote-ward/tree/a044e9e6cfbe02cc2e28d7f90693a63f5698ba80) · **Target** Windows 10/11 x86-64, one interactive client per host
 
 **Decision.** Select a complete working path from a physical output to a presented client frame. Preserve the measured NVIDIA baseline, add native AMD and Intel implementations, and qualify Windows and CPU alternatives independently. Ship each route only after correctness, tail latency, quality and recovery pass on its actual hardware class. An explicit unsupported result is valid.
 
-**Reading order for implementation.** Pick the earliest incomplete [delivery phase](#8-delivery-plan), inspect its [findings](#2-baseline-audit) and relevant contracts, then run its gates. The baseline describes a source review. No hardware measurements or completed migrations are implied. Recheck symbols at the working revision.
+**Current implementation.** Follow the [execution register](REMOTE_WARD_EXECUTION.md#register) and [verification matrix](docs/implementation-report.md#границы-проверок). The original baseline, proposed timeouts and P4 checkpoint below describe the December 13 design. Current peers require protocol v2. Video options include NVENC, hardware MFT and software H.264 at 15–144 FPS. The downlink probe uses the control port (UDP 48001 by default). The default media port is UDP 48000.
 
 ## 1. Scope and binding constraints
 
@@ -258,7 +258,7 @@ Each row is a milestone. Split changes into independently testable reviews. Pres
 | Client | [Decoder probes](crates/client-app/src/decoder/probe.rs) cache delivery paths per renderer. New profiles use Auto. Existing profiles preserve explicit preferences. The 320×240 fixture supplies a warm decode-call median and output checks. | Measure full-size throughput, latency tails and presentation. Texture delivery alone leaves acceleration unknown. |
 | Startup | [Client negotiation](crates/client-app/src/app/handshake.rs) retains v1 wire layouts. A rejected decoder open removes the selected codec and requests a fresh session on the same ports. UDP loopback covers delayed replies, cancellation, exhaustion, legacy settings and forced HEVC rejection followed by real Windows H.264 output. | v1 releases are best effort. Host media can start before client readiness. No live codec switch, transactional rollback or stream epoch exists yet. |
 
-**Resume here.** Start with §5.2 wire fixtures and a pure state machine for version selection, prepare, ready, commit and acknowledgment. Exercise duplicate, delayed, rejected and lost messages before connecting the endpoints. Keep v1 startup as a compatibility path. Gate v2 media and repair history by committed epoch and validate the first displayed refresh on each capture backend.
+**Original P4 proposal.** Start with §5.2 wire fixtures and a pure state machine for version selection, prepare, ready, commit and acknowledgment. Exercise duplicate, delayed, rejected and lost messages before connecting the endpoints. Keep v1 startup as a compatibility path. Gate v2 media and repair history by committed epoch and validate the first displayed refresh on each capture backend.
 
 | Phase | Prerequisite | Implementation sequence | Exit gate |
 |---|---|---|---|
@@ -329,7 +329,7 @@ Use the linked mechanisms as design inputs. Resolve moving branches to a specifi
 
 - На хосте хранится собственная копия последней текстуры. Запрос обновления при статичном рабочем столе обрабатывает supervisor. Поток кодировщика получает только собственные поверхности.
 - Клиент ждёт опоздавшие опорные кадры до 50 мс, максимум 8 кадров. После истечения окна запрашивает IDR. Таймауты клиента и хоста составляют 12 и 15 с. Пять попыток переподключения сбрасываются только после показа видео.
-- Оба направления звука используют Opus LowDelay, стерео 48 кГц, 10 мс, CBR 96 кбит/с. Бюджет видео уменьшается на стоимость включённых аудиопотоков с заголовками. Начальная буферизация 20 мс с ограничением ожидания 15 мс. Для сборки libopus нужен CMake. Обновлять обе стороны вместе.
+- Системный звук передаётся в стерео при 160 кбит/с, микрофон в моно при 64 кбит/с. Оба направления используют Opus LowDelay, VBR, 48 кГц, пакеты по 10 мс. Бюджет видео уменьшается на стоимость включённых аудиопотоков с заголовками. Начальная буферизация 20 мс с ограничением ожидания 15 мс. Для сборки libopus нужен CMake. Обновлять обе стороны вместе.
 
 ## Реализация P2
 
@@ -347,7 +347,7 @@ Use the linked mechanisms as design inputs. Resolve moving branches to a specifi
 
 ## Стабилизация после P3
 
-- Активность управления и показ видео контролируются отдельно. После 5 с тишины клиент запрашивает снимок. После 8 с он переходит к восстановлению видео и отбрасывает запоздавшие кадры. Если за 12 с изображение не обновилось, запускается ограниченное переподключение. При ограничении FPS хост один раз досылает последнюю отложенную текстуру после паузы. Запрос ключевого кадра имеет приоритет.
+- Активность управления и показ видео контролируются отдельно. Клиент посылает Ping раз в секунду и предупреждает о потере связи через 3 с без Pong. После 5 с без нового изображения клиент запрашивает снимок. После 8 с он переходит к восстановлению видео и отбрасывает запоздавшие кадры. Если за 12 с изображение не обновилось, запускается ограниченное переподключение. При ограничении FPS хост один раз досылает последнюю отложенную текстуру после паузы. Запрос ключевого кадра имеет приоритет.
 - Для стандартного порта видео сохранён прежний формат ServerHello. Для другого порта в конце защищённого ответа передаются метка `VP` и номер UDP-порта в сетевом порядке байтов. Сетевой адрес остаётся адресом хоста из соединения управления.
 - DPAPI защищает токены на уровне профиля Windows. Перед заменой файла приложение проверяет чтение сохранённых данных, шифрует открытые поля и синхронизирует временный файл. Сбой чтения не приводит к сбросу токенов. Переменная окружения влияет только на работающий процесс.
 - Для MFT данные NV12 копируются из промежуточной текстуры непосредственно во входной буфер Media Foundation. Буфер входа повторно используется только при флаге `MFT_INPUT_STREAM_DOES_NOT_ADDREF`. Вектор сжатого потока возвращается рабочему потоку для следующего кадра.

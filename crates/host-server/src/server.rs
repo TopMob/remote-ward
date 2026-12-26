@@ -22,6 +22,7 @@ use host_capture::{CaptureBackend, ScreenCaptureSession};
 use host_encode::{CaptureFrame, EncodeError, FrameInfo, Output, Pipeline, Settings};
 use host_input::WindowsInputInjector;
 type FrameCallback = host_capture::TimedBackendCallback;
+const INITIAL_HOST_AUDIO_ENABLED: bool = true;
 
 pub(crate) fn video_payload_kbps(wire_kbps: u32, fps: u32) -> u32 {
     const PAYLOAD: u64 = core_protocol::DEFAULT_MAX_PAYLOAD_SIZE as u64;
@@ -263,7 +264,7 @@ impl RemoteWardHost {
             display_height: Arc::new(AtomicU32::new(0)),
             target_monitor_index: Arc::new(AtomicU32::new(config.monitor_index)),
             local_cursor_enabled: Arc::new(AtomicBool::new(false)),
-            host_audio_enabled: Arc::new(AtomicBool::new(true)),
+            host_audio_enabled: Arc::new(AtomicBool::new(INITIAL_HOST_AUDIO_ENABLED)),
             restore_failed: AtomicBool::new(false),
             session_lost: AtomicBool::new(false),
             privacy_display_enabled: Arc::new(AtomicBool::new(false)),

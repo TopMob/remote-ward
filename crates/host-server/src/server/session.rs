@@ -20,6 +20,32 @@ pub(super) fn source_pixel(pixel: u32, coded: u32, source: u32) -> u32 {
     ((u64::from(pixel.min(coded - 1)) * u64::from(source - 1) + span / 2) / span) as u32
 }
 
+fn initial_video_budget(bitrate_kbps: u32, fps: u32) -> u32 {
+    let audio = crate::audio::reserve_kbps(INITIAL_HOST_AUDIO_ENABLED, false);
+    super::video_payload_kbps(bitrate_kbps.saturating_sub(audio), fps)
+}
+
+#[test]
+fn encoder_probe_matches_first_frame_budget_with_default_audio() {
+    let state = RemoteWardHost::new(HostConfig::default()).state();
+    for fps in [15, 60, 144] {
+        state.target_fps.store(fps, Ordering::Relaxed);
+        for rate in [1_000, 15_000, 100_000] {
+            start_congestion(&state, rate);
+            let probe = initial_video_budget(rate, fps);
+            let live = supervisor::video_budget(&state);
+            assert_eq!(probe, live, "{rate} kbps at {fps} FPS");
+            state.host_audio_enabled.store(false, Ordering::Release);
+            let muted = supervisor::video_budget(&state);
+            assert_eq!(muted, super::video_payload_kbps(rate, fps));
+            assert!(probe > 0 && probe < muted);
+            state.host_audio_enabled.store(true, Ordering::Release);
+            assert_eq!(supervisor::video_budget(&state), probe);
+            assert_eq!(state.congestion.read().bitrate_ceiling(), rate);
+        }
+    }
+}
+
 pub(super) fn prepare_session(
     state: &ServerState,
     video: &Mutex<Pipeline>,
@@ -99,7 +125,7 @@ pub(super) fn prepare_session(
         match candidate.prepare(Settings {
             codec,
             fps,
-            bitrate_kbps: super::video_payload_kbps(bitrate_kbps, fps),
+            bitrate_kbps: initial_video_budget(bitrate_kbps, fps),
         }) {
             Ok(()) => true,
             Err(error) => {
@@ -142,7 +168,9 @@ pub(super) fn prepare_session(
     *state.selected_codec.write() = codec;
     start_congestion(state, bitrate_kbps);
     state.target_fps.store(fps, Ordering::Relaxed);
-    state.host_audio_enabled.store(true, Ordering::Release);
+    state
+        .host_audio_enabled
+        .store(INITIAL_HOST_AUDIO_ENABLED, Ordering::Release);
     state.force_keyframe.store(true, Ordering::Release);
     activate(sid);
     state.session_id.store(sid, Ordering::Release);

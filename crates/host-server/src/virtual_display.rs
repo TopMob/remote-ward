@@ -271,6 +271,27 @@ pub struct SudoVdaDriver {
     active_session: Option<ActiveSudoVdaSession>,
 }
 
+fn device_path(words: &[u32], returned: usize) -> Option<&[u16]> {
+    let offset = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+    if !returned.is_multiple_of(size_of::<u16>()) {
+        return None;
+    }
+    let units: &[u16] = bytemuck::cast_slice(words);
+    let path = units.get(offset / 2..returned / 2)?;
+    let end = path.iter().position(|&unit| unit == 0)?;
+    (end != 0).then_some(&path[..=end])
+}
+
+fn check_ioctl_output<O>(code: u32, returned: u32) -> Result<(), String> {
+    let expected = size_of::<O>();
+    if returned as usize != expected {
+        return Err(format!(
+            "DeviceIoControl(0x{code:08x}) returned {returned} bytes, expected {expected}"
+        ));
+    }
+    Ok(())
+}
+
 impl SudoVdaDriver {
     pub fn new() -> Self {
         Self {
@@ -330,7 +351,7 @@ impl SudoVdaDriver {
             }
 
             let word_len = (required_bytes as usize).div_ceil(4);
-            let mut detail_words = vec![0u32; word_len];
+            let mut detail_words = vec![u32::MAX; word_len];
             let detail_ptr = detail_words.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
             // SAFETY: `detail_words` is 4-byte aligned and at least `required_bytes` long.
             unsafe {
@@ -338,6 +359,7 @@ impl SudoVdaDriver {
                     std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
             }
 
+            let mut returned = 0;
             // SAFETY: Buffer fits `required_bytes` and `cbSize` matches SP_DEVICE_INTERFACE_DETAIL_DATA_W.
             let ok = unsafe {
                 SetupDiGetDeviceInterfaceDetailW(
@@ -345,20 +367,21 @@ impl SudoVdaDriver {
                     &interface_data,
                     Some(detail_ptr),
                     required_bytes,
-                    None,
+                    Some(&mut returned),
                     None,
                 )
             };
-            if ok.is_err() {
+            if ok.is_err() || returned > required_bytes {
                 continue;
             }
 
-            // SAFETY: `DevicePath` starts right after `cbSize` (4 bytes) and is null-terminated UTF-16.
-            let path_ptr = unsafe { (*detail_ptr).DevicePath.as_ptr() };
-            // SAFETY: `CreateFileW` opens the Win32 device interface synchronously (no FILE_FLAG_OVERLAPPED).
+            let Some(path) = device_path(&detail_words, returned as usize) else {
+                continue;
+            };
+            // SAFETY: The checked UTF-16 slice includes its NUL and stays alive throughout CreateFileW.
             let handle = unsafe {
                 CreateFileW(
-                    PCWSTR(path_ptr),
+                    PCWSTR(path.as_ptr()),
                     GENERIC_READ.0 | GENERIC_WRITE.0,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     None,
@@ -393,7 +416,7 @@ impl SudoVdaDriver {
         ioctl_out_only(handle, IOCTL_GET_PROTOCOL_VERSION, &mut out)?;
         if out.version.major != 0 || out.version.minor < 2 {
             return Err(format!(
-                "Несовместимая версия протокола SudoVDA: {}.{}.{} (ожидается 0.2.x)",
+                "Несовместимая версия протокола SudoVDA: {}.{}.{} (требуется 0.2 или новее в ветке 0.x)",
                 out.version.major, out.version.minor, out.version.incremental
             ));
         }
@@ -405,8 +428,10 @@ impl SudoVdaDriver {
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1().ok()? };
         let mut best: Option<(u64, LUID)> = None;
         let mut idx = 0u32;
+        // SAFETY: The factory is live and an out-of-range index ends enumeration.
         while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
             idx += 1;
+            // SAFETY: The adapter remains owned during the descriptor query.
             if let Ok(desc) = unsafe { adapter.GetDesc1() } {
                 if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
                     continue;
@@ -463,11 +488,15 @@ impl PrivacyDisplayDriver for SudoVdaDriver {
             adapter_luid: LUID::default(),
             target_id: 0,
         };
-        ioctl_in_out(handle.0, IOCTL_ADD_VIRTUAL_DISPLAY, &params, &mut out)?;
-
-        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
-        let ping_handle = Arc::clone(&handle);
-        let ping_signal = Arc::clone(&stop_signal);
+        let returned = ioctl_in_out(handle.0, IOCTL_ADD_VIRTUAL_DISPLAY, &params, &mut out)?;
+        let mut session = ActiveSudoVdaSession {
+            handle,
+            stop_signal: Arc::new((Mutex::new(false), Condvar::new())),
+            keepalive_thread: None,
+        };
+        check_ioctl_output::<VirtualDisplayAddOut>(IOCTL_ADD_VIRTUAL_DISPLAY, returned)?;
+        let ping_handle = Arc::clone(&session.handle);
+        let ping_signal = Arc::clone(&session.stop_signal);
         let keepalive_thread = std::thread::Builder::new()
             .name("sudovda-keepalive".into())
             .spawn(move || {
@@ -490,11 +519,8 @@ impl PrivacyDisplayDriver for SudoVdaDriver {
             })
             .map_err(|e| format!("Не удалось запустить поток keepalive SudoVDA: {e}"))?;
 
-        self.active_session = Some(ActiveSudoVdaSession {
-            handle,
-            stop_signal,
-            keepalive_thread: Some(keepalive_thread),
-        });
+        session.keepalive_thread = Some(keepalive_thread);
+        self.active_session = Some(session);
 
         Ok(VirtualOutputId {
             adapter_luid: out.adapter_luid,
@@ -1116,7 +1142,8 @@ fn ioctl_out_only<O: Copy>(handle: HANDLE, code: u32, output: &mut O) -> Result<
             None,
         )
     }
-    .map_err(|e| format!("DeviceIoControl(0x{code:08x}) failed: {e}"))
+    .map_err(|e| format!("DeviceIoControl(0x{code:08x}) failed: {e}"))?;
+    check_ioctl_output::<O>(code, bytes_returned)
 }
 
 fn ioctl_in_out<I: Copy, O: Copy>(
@@ -1124,7 +1151,7 @@ fn ioctl_in_out<I: Copy, O: Copy>(
     code: u32,
     input: &I,
     output: &mut O,
-) -> Result<(), String> {
+) -> Result<u32, String> {
     let mut bytes_returned = 0u32;
     // SAFETY: Both `input` and `output` point to valid stack allocations for the duration of the call.
     unsafe {
@@ -1139,7 +1166,8 @@ fn ioctl_in_out<I: Copy, O: Copy>(
             None,
         )
     }
-    .map_err(|e| format!("DeviceIoControl(0x{code:08x}) failed: {e}"))
+    .map_err(|e| format!("DeviceIoControl(0x{code:08x}) failed: {e}"))?;
+    Ok(bytes_returned)
 }
 
 #[cfg(test)]
@@ -1318,6 +1346,37 @@ mod tests {
         virtual_only.paths[0].targetInfo.outputTechnology =
             windows::Win32::Devices::Display::DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
         assert!(!already_restored(&virtual_only, &virtual_only));
+    }
+
+    #[test]
+    fn device_path_cannot_use_padding_or_missing_terminator() {
+        let words = [8u32, 0x0042_0041, 0x0000_0043];
+        assert_eq!(device_path(&words, 12), Some(&[65, 66, 67, 0][..]));
+        for bytes in [0, 3, 4, 6, 10, 11, 14, usize::MAX] {
+            assert_eq!(device_path(&words, bytes), None);
+        }
+        assert_eq!(device_path(&[8, 0], 8), None);
+        assert_eq!(device_path(&[8, 65], 8), Some(&[65, 0][..]));
+    }
+
+    #[test]
+    fn driver_output_must_match_the_fixed_abi() {
+        for bytes in [0, 1, 3, 5, u32::MAX] {
+            assert!(check_ioctl_output::<VirtualDisplayGetProtocolVersionOut>(
+                IOCTL_GET_PROTOCOL_VERSION,
+                bytes
+            )
+            .is_err());
+        }
+        for bytes in [0, 8, 11, 13] {
+            assert!(
+                check_ioctl_output::<VirtualDisplayAddOut>(IOCTL_ADD_VIRTUAL_DISPLAY, bytes)
+                    .is_err()
+            );
+        }
+        check_ioctl_output::<VirtualDisplayGetProtocolVersionOut>(IOCTL_GET_PROTOCOL_VERSION, 4)
+            .unwrap();
+        check_ioctl_output::<VirtualDisplayAddOut>(IOCTL_ADD_VIRTUAL_DISPLAY, 12).unwrap();
     }
 
     #[test]

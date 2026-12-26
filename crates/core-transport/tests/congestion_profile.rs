@@ -74,3 +74,47 @@ fn one_second_feedback_across_capacity_changes() {
             p.utilization_percent / n, p.queue_ms / n, p.recovery_s / n);
     }
 }
+
+#[test]
+fn four_hours_of_route_changes_and_loss_bursts() {
+    const CEILING: u32 = 15_000;
+    let mut cc = CongestionController::new(CongestionConfig {
+        initial_bitrate_kbps: CEILING,
+        max_bitrate_kbps: CEILING,
+        ..Default::default()
+    });
+    let mut now = Instant::now();
+    let mut worst_recovery = 0;
+    for cycle in 0..120 {
+        let base = if cycle % 2 == 0 { 5_000 } else { 65_000 };
+        let mut recovered = None;
+        for second in 0..120 {
+            now += Duration::from_secs(1);
+            let before = cc.current_bitrate_kbps();
+            let sent = before / 10;
+            let (rtt, loss, repairs, packets) = match second {
+                0..=2 => (20_000 + second * 30_000, 0.05, 0, sent),
+                3..=5 => (80_000, 0.10, 0, sent),
+                6..=8 => (0, 0., 0, sent),
+                9..=11 => (base, 0., 0, 0),
+                12..=14 => (base, 0., sent / 10, sent),
+                _ => (base, 0., 0, sent),
+            };
+            let next = cc.update_feedback_with_packet_stats_at(rtt, loss, repairs, packets, now);
+            assert!((core_protocol::MIN_VIDEO_KBPS..=CEILING).contains(&next));
+            assert_eq!(cc.take_keyframe_request(), second == 0);
+            match second {
+                0..=5 | 12..=14 => assert!(next < before || next == core_protocol::MIN_VIDEO_KBPS),
+                6..=11 => assert_eq!(next, before),
+                _ if next == CEILING => {
+                    recovered.get_or_insert(second - 14);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(cc.min_rtt_us(), Some(base), "cycle {cycle}");
+        assert_eq!(cc.current_bitrate_kbps(), CEILING, "cycle {cycle}");
+        worst_recovery = worst_recovery.max(recovered.unwrap());
+    }
+    println!("cycles=120 reports=14400 worst_recovery_s={worst_recovery}");
+}

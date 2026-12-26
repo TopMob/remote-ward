@@ -1165,6 +1165,7 @@ mod tests {
         created_specs: Mutex<Vec<VirtualDisplaySpec>>,
         removed_count: AtomicUsize,
         restored_count: AtomicUsize,
+        preserved_count: AtomicUsize,
         applied_virtual_count: AtomicUsize,
         fail_restore: AtomicBool,
         fail_apply_virtual: AtomicBool,
@@ -1179,6 +1180,7 @@ mod tests {
                 created_specs: Mutex::new(Vec::new()),
                 removed_count: AtomicUsize::new(0),
                 restored_count: AtomicUsize::new(0),
+                preserved_count: AtomicUsize::new(0),
                 applied_virtual_count: AtomicUsize::new(0),
                 fail_restore: AtomicBool::new(false),
                 fail_apply_virtual: AtomicBool::new(false),
@@ -1256,6 +1258,10 @@ mod tests {
 
         fn remove_virtual_display(&mut self) {
             self.state.removed_count.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn preserve_display(&mut self) {
+            self.state.preserved_count.fetch_add(1, Ordering::SeqCst);
         }
 
         fn query_active_topology(&self) -> Result<DisplayTopologySnapshot, String> {
@@ -1532,6 +1538,35 @@ mod tests {
         assert!(!server.restore_failed.load(Ordering::Acquire));
         assert_eq!(state.removed_count.load(Ordering::Acquire), 1);
     }
+    #[test]
+    fn failed_switch_and_rollback_prevent_replacement_until_restore() {
+        let state = Arc::new(MockState::default());
+        let mut mgr = VirtualDisplayManager::new(MockDriver {
+            state: state.clone(),
+        });
+        state.fail_apply_virtual.store(true, Ordering::Release);
+        state.fail_restore.store(true, Ordering::Release);
+        assert!(mgr.enable_privacy_display(1920, 1080, 60).is_err());
+        assert!(mgr.is_virtual_active());
+        assert!(mgr.enable_privacy_display(1280, 720, 60).is_err());
+        assert_eq!(state.created_specs.lock().unwrap().len(), 1);
+        assert_eq!(state.removed_count.load(Ordering::Acquire), 0);
+        state.fail_apply_virtual.store(false, Ordering::Release);
+        state.fail_restore.store(false, Ordering::Release);
+        for _ in 0..100 {
+            mgr.enable_privacy_display(1280, 720, 60).unwrap();
+            mgr.disable_privacy_display().unwrap();
+            assert!(!mgr.is_virtual_active());
+        }
+        assert_eq!(state.restored_count.load(Ordering::Acquire), 101);
+        assert_eq!(state.removed_count.load(Ordering::Acquire), 101);
+        mgr.enable_privacy_display(1920, 1080, 60).unwrap();
+        state.fail_restore.store(true, Ordering::Release);
+        drop(mgr);
+        assert_eq!(state.preserved_count.load(Ordering::Acquire), 1);
+        assert_eq!(state.removed_count.load(Ordering::Acquire), 101);
+    }
+
     #[test]
     fn privacy_display_rolls_back_if_apply_fails() {
         let state = Arc::new(MockState::default());

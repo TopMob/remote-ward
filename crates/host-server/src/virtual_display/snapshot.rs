@@ -322,6 +322,41 @@ mod tests {
     }
 
     #[test]
+    fn uncertain_restore_keeps_snapshot_until_restart_confirms_physical_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("physical-v1.bin");
+        save(&path, legacy()).unwrap();
+        let original = fs::read(&path).unwrap();
+        let mut mixed = physical();
+        mixed.paths.extend(virtual_only().paths);
+        for after in [Ok(mixed), Err("enumeration interrupted".into())] {
+            let mut observations = [Ok(virtual_only()), after].into_iter();
+            let result = recover(
+                &path,
+                || observations.next().unwrap(),
+                |_| Ok(()),
+                || unreachable!(),
+            );
+            assert!(result.is_err());
+            assert_eq!(observations.len(), 0);
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+        let mut cleaned = false;
+        recover(
+            &path,
+            || Ok(physical()),
+            |_| unreachable!(),
+            || {
+                cleaned = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(cleaned);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn fallback_to_a_different_physical_layout_archives_the_previous_one() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("physical-v1.bin");

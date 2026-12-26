@@ -72,6 +72,7 @@ struct VideoMetrics {
     network: parking_lot::Mutex<crate::launcher::NetworkSample>,
     details: parking_lot::Mutex<crate::launcher::HostDetails>,
     kbps: AtomicU32,
+    presented: AtomicU32,
     decode_us: AtomicU32,
     render_us: AtomicU32,
 }
@@ -98,11 +99,17 @@ impl ReceiveWindow {
     }
 
     fn take_kbps(&mut self, elapsed: Duration) -> u32 {
-        (std::mem::take(&mut self.bytes) as f64 * 0.008 / elapsed.as_secs_f64()).round() as u32
+        kbps_for_bytes(std::mem::take(&mut self.bytes), elapsed)
     }
 }
 
+fn kbps_for_bytes(bytes: u64, elapsed: Duration) -> u32 {
+    (bytes as f64 * 0.008 / elapsed.as_secs_f64()).round() as u32
+}
+
 pub struct DecodedFrameQueue {
+    decoded: AtomicU32,
+    evicted: AtomicU32,
     proxy: std::sync::OnceLock<Option<EventLoopProxy<tray::Event>>>,
     inner: parking_lot::Mutex<std::collections::VecDeque<StreamFrame>>,
     capacity: usize,
@@ -112,6 +119,8 @@ pub struct DecodedFrameQueue {
 impl DecodedFrameQueue {
     fn new(capacity: usize, buf_pool_tx: crossbeam_channel::Sender<Vec<u8>>) -> Self {
         Self {
+            decoded: AtomicU32::new(0),
+            evicted: AtomicU32::new(0),
             proxy: Default::default(),
             inner: parking_lot::Mutex::new(std::collections::VecDeque::with_capacity(capacity)),
             capacity: capacity.max(1),
@@ -121,8 +130,10 @@ impl DecodedFrameQueue {
 
     fn push(&self, frame: StreamFrame) {
         let mut q = self.inner.lock();
+        self.decoded.fetch_add(1, Ordering::Relaxed);
         while q.len() >= self.capacity {
             if let Some(evicted) = q.pop_front() {
+                self.evicted.fetch_add(1, Ordering::Relaxed);
                 if let StreamFrameData::Cpu { data } = evicted.payload {
                     let _ = self.buf_pool_tx.try_send(data);
                 }
@@ -1541,6 +1552,8 @@ mod receive_tests {
         // Frame 1 must have been evicted and its buffer recycled back to pool.
         let recycled = pool_rx.try_recv().expect("oldest CPU buffer recycled");
         assert_eq!(recycled, vec![1u8; 8]);
+        assert_eq!(q.decoded.load(Ordering::Relaxed), 3);
+        assert_eq!(q.evicted.load(Ordering::Relaxed), 1);
         let mut drained = Vec::new();
         q.drain_into(&mut drained);
         assert_eq!(drained.len(), 2);

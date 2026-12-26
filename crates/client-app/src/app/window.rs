@@ -1022,6 +1022,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                     if drew_frame {
                         self.frames_rendered += 1;
                         if let Some(session) = &mut self.session {
+                            session.metrics.presented.fetch_add(1, Ordering::Relaxed);
                             if !session.recovery.has_presented() {
                                 let timing = session.startup.summary(Instant::now());
                                 tracing::info!(

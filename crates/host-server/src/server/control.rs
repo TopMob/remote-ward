@@ -748,6 +748,12 @@ impl RemoteWardHost {
                                         let sent_packets = state
                                             .video_packets_sent_window
                                             .swap(0, Ordering::Relaxed);
+                                        let audio_sent = state
+                                            .audio_packets_sent_window
+                                            .swap(0, Ordering::Relaxed);
+                                        let audio_errors = state
+                                            .audio_send_errors_window
+                                            .swap(0, Ordering::Relaxed);
                                         let (new_bitrate, want_keyframe) = {
                                             slow.store(
                                                 rtt_us > 80_000
@@ -764,6 +770,17 @@ impl RemoteWardHost {
                                             );
                                             (rate, cc.take_keyframe_request())
                                         };
+                                        tracing::debug!(
+                                            sent_packets,
+                                            audio_sent,
+                                            audio_errors,
+                                            rtt_us,
+                                            packet_loss_rate,
+                                            repaired = nack_sent_count,
+                                            new_bitrate,
+                                            want_keyframe,
+                                            "media send"
+                                        );
                                         state
                                             .target_bitrate_kbps
                                             .store(new_bitrate, Ordering::SeqCst);

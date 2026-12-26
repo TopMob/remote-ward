@@ -327,6 +327,8 @@ pub(super) fn start_congestion(state: &ServerState, initial_bitrate: u32) {
     };
     *state.congestion.write() = CongestionController::new(cc_config);
     state.video_packets_sent_window.store(0, Ordering::Relaxed);
+    state.audio_packets_sent_window.store(0, Ordering::Relaxed);
+    state.audio_send_errors_window.store(0, Ordering::Relaxed);
     state
         .target_bitrate_kbps
         .store(initial_bitrate, Ordering::SeqCst);

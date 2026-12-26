@@ -2,6 +2,11 @@ use super::*;
 
 #[derive(Default)]
 struct MediaReads {
+    video_bytes: u64,
+    audio_bytes: u64,
+    audio_packets: u32,
+    audio_gap_ms: u32,
+    assembled: u32,
     accepted: u64,
     invalid: u64,
     socket_errors: u64,
@@ -11,6 +16,22 @@ struct MediaReads {
 mod media_stress;
 
 impl MediaReads {
+    fn audio(&mut self, wire_len: usize, previous: &mut Option<Instant>, now: Instant) {
+        self.audio_bytes += wire_len as u64;
+        self.audio_packets += 1;
+        if let Some(last) = previous.replace(now) {
+            let gap = now.duration_since(last).as_millis().min(u32::MAX as u128) as u32;
+            self.audio_gap_ms = self.audio_gap_ms.max(gap);
+        }
+    }
+
+    fn rates(&self, elapsed: Duration) -> (u32, u32) {
+        (
+            kbps_for_bytes(self.video_bytes, elapsed),
+            kbps_for_bytes(self.audio_bytes, elapsed),
+        )
+    }
+
     fn needs_backoff(&mut self, kind: std::io::ErrorKind) -> bool {
         use std::io::ErrorKind;
         match kind {
@@ -23,6 +44,34 @@ impl MediaReads {
         }
         false
     }
+}
+
+#[test]
+fn incomplete_video_and_audio_have_independent_receive_rates() {
+    let reads = MediaReads {
+        video_bytes: 250_000,
+        audio_bytes: 50_000,
+        ..Default::default()
+    };
+    let elapsed = Duration::from_secs(2);
+    assert_eq!(reads.rates(elapsed), (1000, 200));
+    assert_eq!(reads.assembled, 0);
+    assert_eq!(ReceiveWindow::default().take_kbps(elapsed), 0);
+    let mut previous = None;
+    let now = Instant::now();
+    let mut window = MediaReads::default();
+    window.audio(128, &mut previous, now);
+    let mut window = MediaReads::default();
+    window.audio(160, &mut previous, now + Duration::from_millis(46));
+    window.audio(128, &mut previous, now + Duration::from_millis(55));
+    assert_eq!(
+        (
+            window.audio_gap_ms,
+            window.audio_packets,
+            window.audio_bytes
+        ),
+        (46, 2, 288)
+    );
 }
 
 #[test]
@@ -1092,6 +1141,8 @@ pub(super) async fn spawn_streaming_pipeline(
     let recovery_epoch_rx = Arc::clone(&recovery_epoch);
 
     let raw_frame_queue_rx = raw_frame_queue.clone();
+    let decoded_queue = frame_queue.clone();
+    let sound_stats = sound.clone();
     let receiver = std::thread::Builder::new()
         .name("video-receiver".into())
         .spawn(move || {
@@ -1114,6 +1165,7 @@ pub(super) async fn spawn_streaming_pipeline(
             let mut previous_complete = None;
             let mut sequence_gaps = 0u64;
             let mut reads = MediaReads::default();
+            let mut previous_audio = None;
             let mut nack_sent_window = 0u32;
             let mut last_stats_sent = Instant::now();
             let mut last_nack_instant = Instant::now() - Duration::from_millis(50);
@@ -1158,12 +1210,26 @@ pub(super) async fn spawn_streaming_pipeline(
                 if last_stats_sent.elapsed() >= Duration::from_millis(1000) {
                     let (packets_lost_window, repaired_pkts, total_pkts) =
                         reassembler.take_loss_counts();
-                    let kbps = window.take_kbps(last_stats_sent.elapsed());
+                    let elapsed = last_stats_sent.elapsed();
+                    let kbps = window.take_kbps(elapsed);
                     let completed_reads = std::mem::take(&mut reads);
+                    let (video_kbps, audio_kbps) = completed_reads.rates(elapsed);
+                    let decoded = decoded_queue.decoded.swap(0, Ordering::Relaxed);
+                    let evicted = decoded_queue.evicted.swap(0, Ordering::Relaxed);
+                    let presented = rx_metrics.presented.swap(0, Ordering::Relaxed);
                     rx_metrics.kbps.store(kbps, Ordering::Relaxed);
                     let render_latency_us = rx_metrics.render_us.swap(0, Ordering::Relaxed);
                     {
                         let mut sample = rx_metrics.network.lock();
+                        sample.video_kbps = video_kbps;
+                        sample.received_at = Some(Instant::now());
+                        sample.audio_kbps = audio_kbps;
+                        sample.audio_packets = completed_reads.audio_packets;
+                        sample.audio_gap_ms = completed_reads.audio_gap_ms;
+                        sample.assembled = completed_reads.assembled;
+                        sample.decoded = decoded;
+                        sample.evicted = evicted;
+                        sample.presented = presented;
                         sample.render_us = render_latency_us;
                         sample.nacks = nack_sent_window;
                         sample.expected = total_pkts;
@@ -1176,6 +1242,20 @@ pub(super) async fn spawn_streaming_pipeline(
                     let gaps = std::mem::take(&mut sequence_gaps);
                     tracing::debug!(
                         kbps,
+                        video_kbps,
+                        audio_kbps,
+                        audio_packets = completed_reads.audio_packets,
+                        audio_gap_ms = completed_reads.audio_gap_ms,
+                        assembled = completed_reads.assembled,
+                        decoded,
+                        evicted,
+                        presented,
+                        queue_ms = sound_stats.queue_ms.load(Ordering::Relaxed),
+                        plc = sound_stats.concealed.load(Ordering::Relaxed),
+                        audio_drops = sound_stats.dropped.load(Ordering::Relaxed),
+                        underruns = sound_stats.underruns.load(Ordering::Relaxed),
+                        audio_errors = sound_stats.decode_errors.load(Ordering::Relaxed),
+                        audio_resets = sound_stats.discontinuities.load(Ordering::Relaxed),
                         gaps,
                         accepted_media = completed_reads.accepted,
                         invalid_media = completed_reads.invalid,
@@ -1215,8 +1295,8 @@ pub(super) async fn spawn_streaming_pipeline(
                     last_stats_sent = Instant::now();
                 }
 
-                match video_socket_task.recv_from(&mut buf) {
-                    Ok((len, src)) => {
+                match video_socket_task.recv_from_with_wire_len(&mut buf) {
+                    Ok((len, src, wire_len)) => {
                         reads.accepted += 1;
                         if src.ip() != host_ctrl_addr.ip() {
                             continue;
@@ -1246,8 +1326,10 @@ pub(super) async fn spawn_streaming_pipeline(
                             hdr.get_channel(),
                             Ok(core_protocol::ChannelId::AudioHostToClient)
                         ) {
+                            let received = Instant::now();
+                            reads.audio(wire_len, &mut previous_audio, received);
                             if let Some(ref player) = audio_player_task {
-                                player.packets.push(hdr, payload, Instant::now());
+                                player.packets.push(hdr, payload, received);
                             }
                             send_pending_nacks(
                                 &mut reassembler,
@@ -1261,6 +1343,10 @@ pub(super) async fn spawn_streaming_pipeline(
                             continue;
                         }
 
+                        if !matches!(hdr.get_channel(), Ok(core_protocol::ChannelId::Video)) {
+                            continue;
+                        }
+                        reads.video_bytes += wire_len as u64;
                         let pkt_fid = hdr.get_frame_id();
                         let pkt_idx = hdr.get_packet_index();
                         let total_pkts = hdr.get_total_packets();
@@ -1291,6 +1377,7 @@ pub(super) async fn spawn_streaming_pipeline(
                                     }
                                     previous_complete = Some(fid);
                                 }
+                                reads.assembled += 1;
                                 window.complete(
                                     assembled_frame.timestamp_us,
                                     Instant::now(),

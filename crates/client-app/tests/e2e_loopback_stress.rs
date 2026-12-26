@@ -218,6 +218,7 @@ async fn real_host_handshake_video_refresh_and_shutdown() {
                     if sequence == 2 {
                         sleep(Duration::from_millis(3100)).await;
                     }
+                    let requested = Instant::now();
                     let request = ControlMessage::StreamProbe {
                         session_id: sid,
                         sequence,
@@ -247,7 +248,11 @@ async fn real_host_handshake_video_refresh_and_shutdown() {
                     decoder.flush();
                     let start = Instant::now();
                     let mut resized = false;
+                    let mut requests = 0;
+                    let mut keyframes = 0;
+                    let mut keyframe_bytes = 0;
                     while start.elapsed() < Duration::from_secs(4) {
+                        requests += 1;
                         let req = ControlMessage::RequestKeyframe {
                             session_id: sid,
                             reason: core_protocol::KeyframeReason::DecoderReset,
@@ -255,6 +260,8 @@ async fn real_host_handshake_video_refresh_and_shutdown() {
                         ctrl.send_to(&req.to_packet().unwrap(), addr).await.unwrap();
                         let until = Instant::now() + Duration::from_millis(300);
                         while let Some(frame) = next_keyframe(&media, video_addr, &mut r, until).await? {
+                            keyframes += 1;
+                            keyframe_bytes += frame.data.len();
                             if let Some(image) = decoder.decode(&frame.data).map_err(|e| e.to_string())? {
                                 resized = (image.width, image.height) == expected && !image.data.is_empty();
                                 if resized {
@@ -269,7 +276,14 @@ async fn real_host_handshake_video_refresh_and_shutdown() {
                     if !resized {
                         return Err(format!("no decoded frame after resize {expected:?}"));
                     }
-                    eprintln!("live resize {expected:?} decoded");
+                    let decoded = Instant::now();
+                    let until = decoded + Duration::from_millis(300);
+                    while let Some(frame) = next_keyframe(&media, video_addr, &mut r, until).await? {
+                        keyframes += 1;
+                        keyframe_bytes += frame.data.len();
+                    }
+                    eprintln!("live resize {expected:?} ack_ms={} decoded_ms={} requests={requests} keyframes={keyframes} keyframe_bytes={keyframe_bytes}",
+                        start.duration_since(requested).as_millis(), decoded.duration_since(requested).as_millis());
                 }
             }
             if attempt == 1 {

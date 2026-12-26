@@ -80,7 +80,7 @@ async fn last_host_video() -> anyhow::Result<()> {
     config.stream.bitrate_mbps = 8;
     config.stream.auto_codec = false;
     config.stream.preferred_codec = VideoCodec::H264;
-    config.stream.audio_enabled = false;
+    config.stream.audio_enabled = std::env::var("REMOTE_WARD_TEST_AUDIO").as_deref() == Ok("1");
     config.stream.mic_auto_enable = false;
     config.clipboard = false;
     host_server::init_dpi();
@@ -143,8 +143,17 @@ async fn sample_video(
             "Session ended early"
         );
         let sample = *session.metrics.network.lock();
-        if sample.reported_at != report {
-            report = sample.reported_at;
+        if sample.received_at != report {
+            report = sample.received_at;
+            println!(
+                "udp_video_kbps={} udp_audio_kbps={} assembled_kbps={} audio_packets={} audio_gap_ms={} frames={}/{}/{} evicted={} audio_queue_ms={} plc={} underruns={} audio_drops={} audio_errors={} audio_resets={}",
+                sample.video_kbps, sample.audio_kbps, session.metrics.kbps.load(Ordering::Relaxed),
+                sample.audio_packets, sample.audio_gap_ms,
+                sample.assembled, sample.decoded, sample.presented, sample.evicted,
+                session.sound.queue_ms.load(Ordering::Relaxed), session.sound.concealed.load(Ordering::Relaxed),
+                session.sound.underruns.load(Ordering::Relaxed), session.sound.dropped.load(Ordering::Relaxed),
+                session.sound.decode_errors.load(Ordering::Relaxed), session.sound.discontinuities.load(Ordering::Relaxed)
+            );
             println!(
                 "t_ms={} rtt_us={} jitter_ms={:.2} accepted_media={} invalid_media={} expected={} missing={} repaired={} nacks={} capture_us={} encode_us={}",
                 start.elapsed().as_millis(), session.current_rtt_us.load(Ordering::Relaxed),
@@ -181,6 +190,7 @@ async fn sample_video(
                 }
             };
             anyhow::ensure!(drawn && renderer.present()?, "Frame not presented");
+            session.metrics.presented.fetch_add(1, Ordering::Relaxed);
             let now = Instant::now();
             if decode.is_empty() {
                 println!(

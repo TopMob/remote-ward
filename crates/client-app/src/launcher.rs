@@ -13,6 +13,15 @@ mod hud;
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct NetworkSample {
+    pub received_at: Option<std::time::Instant>,
+    pub video_kbps: u32,
+    pub audio_kbps: u32,
+    pub audio_packets: u32,
+    pub audio_gap_ms: u32,
+    pub assembled: u32,
+    pub decoded: u32,
+    pub presented: u32,
+    pub evicted: u32,
     pub expected: u64,
     pub accepted_media: u64,
     pub invalid_media: u64,
@@ -49,6 +58,9 @@ impl NetworkSample {
     }
     fn summary(self) -> String {
         if self.expected == 0 {
+            if self.video_kbps > 0 || self.assembled > 0 {
+                return "Недостаточно данных для оценки потерь видео".into();
+            }
             return "За последнюю секунду нет видеоданных".into();
         }
         let loss = self

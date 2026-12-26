@@ -195,7 +195,13 @@ impl RemoteWardHost {
                         timestamp_us,
                         pcm_data,
                         |datagram| {
-                            let _ = video_socket_audio.send_to(datagram, target_addr);
+                            let counter =
+                                if video_socket_audio.send_to(datagram, target_addr).is_ok() {
+                                    &state_audio.audio_packets_sent_window
+                                } else {
+                                    &state_audio.audio_send_errors_window
+                                };
+                            counter.fetch_add(1, Ordering::Relaxed);
                         },
                     );
                 }

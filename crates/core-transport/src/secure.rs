@@ -297,6 +297,14 @@ impl Media {
         Ok(data.len())
     }
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.recv_from_with_wire_len(buf)
+            .map(|(len, src, _)| (len, src))
+    }
+
+    pub fn recv_from_with_wire_len(
+        &self,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, usize)> {
         let mut wire = [0; 2072];
         let (n, src) = self.raw.recv_from(&mut wire)?;
         let len = self
@@ -305,7 +313,7 @@ impl Media {
             .as_ref()
             .and_then(|p| p.open(1, &wire[..n], buf))
             .ok_or(io::ErrorKind::InvalidData)?;
-        Ok((len, src))
+        Ok((len, src, n))
     }
 }
 impl crate::sender::Datagram for Media {

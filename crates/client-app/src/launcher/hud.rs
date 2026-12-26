@@ -67,7 +67,7 @@ pub(crate) struct Hud {
     last_sample: Option<Instant>,
     history: VecDeque<(Instant, f32, u32)>,
     metrics: [String; 4],
-    stats: [String; 3],
+    stats: [String; 6],
     level: f32,
     #[cfg(test)]
     buttons: Vec<Rect>,
@@ -106,7 +106,11 @@ impl Hud {
             format!("{fps} FPS"),
             format!("RTT {rtt:.1} мс"),
             format!("{w}×{h}"),
-            format!("{mbps:.1} Мбит/с"),
+            if mbps < 1.0 {
+                format!("{:.0} кбит/с", mbps * 1000.)
+            } else {
+                format!("{mbps:.1} Мбит/с")
+            },
         ];
         if self.panel == Some(Panel::Stats) {
             let path = if self.gpu { "D3D11" } else { "CPU" };
@@ -116,12 +120,19 @@ impl Hud {
                 None => "—",
             };
             self.stats = [
+                format!("Принято UDP   видео {} кбит/с   ·   звук {} кбит/с   ·   аудиопакетов {}", net.video_kbps, net.audio_kbps, net.audio_packets),
+                format!("Кадры   собрано {}   ·   декодировано {}   ·   показано {}   ·   вытеснено {}", net.assembled, net.decoded, net.presented, net.evicted),
                 net.timings(),
                 net.summary(),
                 format!(
                     "{codec}  ·  {path}  ·  Декодирование {decode:.2} мс  ·  Запрошено через NACK {}",
                     net.nacks
                 ),
+                if net.audio_packets == 0 {
+                    "Аудиопакеты не поступали".into()
+                } else {
+                    format!("Наибольший интервал между аудиопакетами   {} мс", net.audio_gap_ms)
+                },
             ];
             self.history
                 .retain(|(at, _, _)| now.duration_since(*at) < Duration::from_secs(30));
@@ -547,6 +558,12 @@ impl Hud {
                 self.sound.concealed.load(Relaxed),
                 self.sound.underruns.load(Relaxed)
             )));
+            ui.label(theme::dim(format!(
+                "Звук   отброшено {}   ·   ошибок Opus {}   ·   разрывов свыше 30 мс {}",
+                self.sound.dropped.load(Relaxed),
+                self.sound.decode_errors.load(Relaxed),
+                self.sound.discontinuities.load(Relaxed)
+            )));
         }
         ui.separator();
         ui.horizontal(|ui| {
@@ -676,6 +693,11 @@ mod tests {
             decode,
             rate,
             NetworkSample {
+                video_kbps: if full { 100_123 } else { 0 },
+                audio_kbps: if full { 256 } else { 0 },
+                assembled: if full { 144 } else { 0 },
+                decoded: if full { 140 } else { 0 },
+                presented: if full { 110 } else { 0 },
                 dimensions: if full { (7680, 4320) } else { (800, 600) },
                 ..Default::default()
             },
@@ -692,6 +714,34 @@ mod tests {
                 .all(|other| !rect.intersects(*other)));
         }
         action
+    }
+
+    #[test]
+    fn statistics_distinguish_audio_only_partial_and_low_rate_video() {
+        let mut hud = Hud {
+            panel: Some(Panel::Stats),
+            ..Default::default()
+        };
+        for (video_kbps, mbps, assembled) in [(0, 0., 0), (2000, 0., 0), (100, 0.025, 1)] {
+            hud.last_sample = None;
+            hud.sample(
+                2.,
+                0,
+                0.,
+                mbps,
+                NetworkSample {
+                    video_kbps,
+                    audio_kbps: 190,
+                    assembled,
+                    ..Default::default()
+                },
+            );
+            assert!(hud.stats[0].contains("звук 190"));
+            assert!(hud.stats[0].contains(&format!("видео {video_kbps} ")));
+            assert!(hud.stats[1].contains(&format!("собрано {assembled} ")));
+            assert_eq!(hud.stats[3].contains("нет видеоданных"), video_kbps == 0);
+        }
+        assert_eq!(hud.metrics[3], "25 кбит/с");
     }
 
     #[test]
@@ -715,6 +765,7 @@ mod tests {
                 frame(&ctx, &mut hud, width, dpi, false, vec![]);
             }
             let baseline = hud.buttons.clone();
+            hud.sound.enabled.store(true, Release);
             for panel in [
                 None,
                 Some(Panel::Stats),

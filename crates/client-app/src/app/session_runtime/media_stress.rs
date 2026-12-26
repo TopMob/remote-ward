@@ -64,8 +64,10 @@ async fn mixed_media_reads() -> anyhow::Result<()> {
     let mut channels = [0; 2];
     let mut buf = [0; 2048];
     while start.elapsed() < Duration::from_secs(5) && reads.accepted + reads.invalid < 5200 {
-        match rx.recv_from(&mut buf) {
-            Ok((n, _)) => {
+        match rx.recv_from_with_wire_len(&mut buf) {
+            Ok((n, _, wire_len)) => {
+                assert_eq!(n, DatagramHeader::SIZE);
+                assert_eq!(wire_len, n + 24);
                 let (header, _) = DatagramHeader::parse(&buf[..n])?;
                 let audio = header.get_channel()? == ChannelId::AudioHostToClient;
                 channels[usize::from(audio)] += 1;

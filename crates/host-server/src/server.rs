@@ -212,6 +212,8 @@ pub struct ServerState {
     pub keyframe_notify: Arc<tokio::sync::Notify>,
     pub virtual_mic: Arc<Mutex<Option<crate::mic_output::VirtualMicPlayer>>>,
     pub video_packets_sent_window: AtomicU32,
+    audio_packets_sent_window: AtomicU32,
+    audio_send_errors_window: AtomicU32,
     pub congestion: Arc<RwLock<CongestionController>>,
 }
 
@@ -270,6 +272,8 @@ impl RemoteWardHost {
             keyframe_notify: Arc::new(tokio::sync::Notify::new()),
             virtual_mic: Arc::new(Mutex::new(None)),
             video_packets_sent_window: AtomicU32::new(0),
+            audio_packets_sent_window: AtomicU32::new(0),
+            audio_send_errors_window: AtomicU32::new(0),
             congestion,
         });
 
@@ -1029,7 +1033,13 @@ mod tests {
         state.target_bitrate_kbps.store(12_000, Ordering::SeqCst);
 
         for rate in [1_000, 2_000, 5_000, 8_000, 10_000, 60_000, 100_000] {
+            state
+                .audio_packets_sent_window
+                .store(100, Ordering::Relaxed);
+            state.audio_send_errors_window.store(2, Ordering::Relaxed);
             start_congestion(&state, rate);
+            assert_eq!(state.audio_packets_sent_window.load(Ordering::Relaxed), 0);
+            assert_eq!(state.audio_send_errors_window.load(Ordering::Relaxed), 0);
             assert_eq!(state.target_bitrate_kbps.load(Ordering::SeqCst), rate);
             let mut cc = state.congestion.write();
             assert_eq!(cc.update_feedback(4_000, 0.0), rate);

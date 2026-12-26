@@ -33,34 +33,31 @@ if (-not $AutoInstall) {
     exit 1
 }
 
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
-    [Security.Principal.WindowsBuiltInRole]::Administrator
-)
-if (-not $isAdmin) {
-    throw "Для установки VB-Audio Virtual Cable запустите PowerShell от имени администратора."
-}
+. "$PSScriptRoot\driver-stage.ps1"
+Invoke-DriverStage {
+    param($stage)
+    $url = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip"
+    $tmpDir = Join-Path $stage 'install'
+    $tmpZip = Join-Path $stage 'vb-cable.zip'
+    Invoke-WebRequest -Uri $url -OutFile $tmpZip -UseBasicParsing
+    if ((Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash -ne 'B950E39F01AF1D04EA623C8F6D8EB9B6EA5C477C637295FABF20631C85116BFB') {
+        throw 'VB-CABLE SHA-256 mismatch'
+    }
+    Expand-Archive -LiteralPath $tmpZip -DestinationPath $tmpDir -Force
 
-$url = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip"
-$tmpDir = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
-$tmpZip = "$tmpDir.zip"
-Invoke-WebRequest -Uri $url -OutFile $tmpZip -UseBasicParsing
-if ((Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash -ne 'B950E39F01AF1D04EA623C8F6D8EB9B6EA5C477C637295FABF20631C85116BFB') {
-    throw 'VB-CABLE SHA-256 mismatch'
-}
-Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force
+    $setupExe = Join-Path $tmpDir "VBCABLE_Setup_x64.exe"
+    if (-not (Test-Path $setupExe)) {
+        throw "В архиве не найден VBCABLE_Setup_x64.exe"
+    }
 
-$setupExe = Join-Path $tmpDir "VBCABLE_Setup_x64.exe"
-if (-not (Test-Path $setupExe)) {
-    throw "В архиве не найден VBCABLE_Setup_x64.exe"
+    Write-Host "Установка драйвера VB-Audio Virtual Cable..." -ForegroundColor Cyan
+    $signature = Get-AuthenticodeSignature -LiteralPath $setupExe
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne 'A77952D93229D0EC36E2543081EEA7D125732B9C') {
+        throw 'VB-CABLE signature mismatch'
+    }
+    $proc = Start-Process -FilePath $setupExe -WorkingDirectory $tmpDir -ArgumentList "-i", "-h" -Wait -PassThru -WindowStyle Hidden
+    if ($proc.ExitCode -notin 0,3010) {throw "VB-CABLE setup failed with $($proc.ExitCode)"}
 }
-
-Write-Host "Установка драйвера VB-Audio Virtual Cable..." -ForegroundColor Cyan
-$signature = Get-AuthenticodeSignature -LiteralPath $setupExe
-if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne 'A77952D93229D0EC36E2543081EEA7D125732B9C') {
-    throw 'VB-CABLE signature mismatch'
-}
-$proc = Start-Process -FilePath $setupExe -ArgumentList "-i", "-h" -Wait -PassThru -WindowStyle Hidden
-if ($proc.ExitCode -notin 0,3010) {throw "VB-CABLE setup failed with $($proc.ExitCode)"}
 Start-Sleep -Seconds 2
 
 $verified = Get-VbCableDevice

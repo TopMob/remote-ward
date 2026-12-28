@@ -238,6 +238,8 @@ impl RemoteWardHost {
                 let mut last_probe = (0, 0);
                 let mut next_resize = Instant::now();
                 let mut setup = tokio::task::JoinSet::new();
+                let mut exchange = encoder_setup::Exchange::default();
+                let openings = Arc::new(tokio::sync::Semaphore::new(2));
                 let mut pending = None;
                 let mut report_after_setup = None;
                 let mut desired = None;
@@ -437,6 +439,19 @@ impl RemoteWardHost {
                                         {
                                             continue;
                                         }
+                                        let Some(deadline) = exchange.deadline(
+                                            src,
+                                            &hello,
+                                            active_sid,
+                                            initial_limits,
+                                            Instant::now(),
+                                        ) else {
+                                            continue;
+                                        };
+                                        let Ok(permit) = openings.clone().try_acquire_owned()
+                                        else {
+                                            continue;
+                                        };
                                         let state = state.clone();
                                         let control_video = control_video.clone();
                                         let socket = socket.clone();
@@ -450,8 +465,7 @@ impl RemoteWardHost {
                                             let release = injector.clone();
                                             let negotiated_fps =
                                                 negotiate_client_fps(hello.target_fps, config_fps);
-                                            let prepared = tokio::task::spawn_blocking(move || {
-
+                                            let prepared = encoder_setup::run(deadline, permit, move |pending| {
                                                 prepare_session(
                                                     &session_state,
                                                     &slot,
@@ -460,7 +474,7 @@ impl RemoteWardHost {
                                                     (expected_token, active_sid, |sid| {
                                                         if active_sid != sid { release.release_all(); }
                                                         association.activate(src, sid)
-                                                    }),
+                                                    }, pending),
                                                     negotiated_fps,
                                                     initial_limits,
                                                 )

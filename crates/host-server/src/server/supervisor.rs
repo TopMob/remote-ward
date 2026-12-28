@@ -323,6 +323,18 @@ impl RemoteWardHost {
         let state_capture = Arc::clone(&self.state);
         let injector_frame = Arc::clone(&self.input_injector);
         let output_supervisor = Arc::clone(&output);
+        let comparison = std::env::var("REMOTE_WARD_ENCODER_PROBE")
+            .ok()
+            .and_then(|value| {
+                let request = encoder_setup::profile(&value);
+                if request.is_none() {
+                    tracing::warn!(
+                        "invalid REMOTE_WARD_ENCODER_PROBE; expected h264,60,15000,720p"
+                    );
+                }
+                request
+            });
+        let requested = AtomicBool::new(comparison.is_some());
         let on_frame: FrameCallback =
             Arc::new(move |texture, device, width, height, backend, frame_time| {
                 let timestamp_us = stream_start_instant.elapsed().as_micros() as u64;
@@ -353,6 +365,15 @@ impl RemoteWardHost {
                     let _guard = state_capture.session_lifecycle_lock.lock();
                     if capture_paused_clone.load(Ordering::Acquire) {
                         return Ok(());
+                    }
+                    if requested.swap(false, Ordering::AcqRel)
+                        && state_capture.session_id.load(Ordering::Acquire) == 0
+                    {
+                        if let Some((limit, settings)) = comparison {
+                            if let Err(error) = slot.start_encoder_probe(limit, settings) {
+                                tracing::warn!(%error, "encoder comparison unavailable");
+                            }
+                        }
                     }
                     state_capture.capture_primed.store(true, Ordering::Release);
                 }

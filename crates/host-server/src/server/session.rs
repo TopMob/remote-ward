@@ -20,7 +20,7 @@ pub(super) fn source_pixel(pixel: u32, coded: u32, source: u32) -> u32 {
     ((u64::from(pixel.min(coded - 1)) * u64::from(source - 1) + span / 2) / span) as u32
 }
 
-fn initial_video_budget(bitrate_kbps: u32, fps: u32) -> u32 {
+pub(super) fn initial_video_budget(bitrate_kbps: u32, fps: u32) -> u32 {
     let audio = crate::audio::reserve_kbps(INITIAL_HOST_AUDIO_ENABLED, false);
     super::video_payload_kbps(bitrate_kbps.saturating_sub(audio), fps)
 }
@@ -51,7 +51,12 @@ pub(super) fn prepare_session(
     video: &Mutex<Pipeline>,
     hello: &core_protocol::ClientHello,
     src: SocketAddr,
-    (expected_token, expected_session, activate): (u64, u64, impl FnOnce(u64)),
+    (expected_token, expected_session, activate, pending): (
+        u64,
+        u64,
+        impl FnOnce(u64),
+        impl Fn() -> bool,
+    ),
     fps: u32,
     (requested_rate, size): (Option<u32>, StreamSize),
 ) -> Result<(u64, VideoCodec, u32, u32), &'static str> {
@@ -80,7 +85,7 @@ pub(super) fn prepare_session(
     if !state.is_running.load(Ordering::Acquire) {
         return Err("host stopping");
     }
-    if state.session_id.load(Ordering::Acquire) != expected_session {
+    if state.session_id.load(Ordering::Acquire) != expected_session || !pending() {
         return Err("expired handshake");
     }
     let endpoint = *state.client_control_endpoint.read();
@@ -120,13 +125,20 @@ pub(super) fn prepare_session(
     let mut candidate = slot.candidate(size);
     drop(slot);
     drop(_guard);
-    let started = Instant::now();
+    let current = || {
+        pending()
+            && state.is_running.load(Ordering::Acquire)
+            && state.session_id.load(Ordering::Acquire) == active
+    };
     let codec = select_codec(hello, |codec| {
-        match candidate.prepare(Settings {
-            codec,
-            fps,
-            bitrate_kbps: initial_video_budget(bitrate_kbps, fps),
-        }) {
+        match candidate.prepare_while(
+            Settings {
+                codec,
+                fps,
+                bitrate_kbps: initial_video_budget(bitrate_kbps, fps),
+            },
+            current,
+        ) {
             Ok(()) => true,
             Err(error) => {
                 tracing::warn!(stage = "encoder_prepare", ?codec, width = w, height = h,
@@ -134,15 +146,14 @@ pub(super) fn prepare_session(
                 false
             }
         }
-    })
-    .ok_or("no common encoder")?;
+    });
+    if !current() {
+        return Err("expired encoder probe");
+    }
+    let codec = codec.ok_or("no common encoder")?;
     let mut slot = video.lock();
     let _guard = state.session_lifecycle_lock.lock();
-    if state.session_id.load(Ordering::Acquire) != active
-        || !state.is_running.load(Ordering::Acquire)
-        || started.elapsed() > Duration::from_secs(5)
-        || !slot.install(&mut candidate)
-    {
+    if !current() || !slot.install(&mut candidate) {
         return Err("expired encoder probe");
     }
     tracing::info!(

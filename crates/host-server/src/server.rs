@@ -1,6 +1,7 @@
 mod control;
 mod desktop;
 mod discovery;
+mod encoder_setup;
 mod session;
 pub(crate) mod supervisor;
 use control::NackRequest;
@@ -608,7 +609,7 @@ mod tests {
                 &slot,
                 &h,
                 src,
-                (42, 0, |_| {}),
+                (42, 0, |_| {}, || true),
                 60,
                 (Some(2000), StreamSize::Native)
             ),
@@ -621,7 +622,7 @@ mod tests {
                     &slot,
                     &h,
                     src,
-                    (42, 0, |_| {}),
+                    (42, 0, |_| {}, || true),
                     60,
                     (Some(invalid_rate), StreamSize::Native)
                 ),
@@ -634,7 +635,7 @@ mod tests {
                 &slot,
                 &h,
                 src,
-                (42, 99, |_| {}),
+                (42, 99, |_| {}, || true),
                 60,
                 (None, StreamSize::Native)
             ),
@@ -647,7 +648,7 @@ mod tests {
                 &slot,
                 &h,
                 src,
-                (42, 0, |_| {}),
+                (42, 0, |_| {}, || true),
                 60,
                 (Some(2000), StreamSize::Native)
             ),
@@ -682,7 +683,7 @@ mod tests {
                     &slot,
                     &h,
                     src,
-                    (42, 0, |_| {}),
+                    (42, 0, |_| {}, || true),
                     clamped,
                     (Some(10_000), StreamSize::Native)
                 ),
@@ -704,7 +705,7 @@ mod tests {
                 &slot,
                 &h,
                 src,
-                (42, 0, |_| {}),
+                (42, 0, |_| {}, || true),
                 5,
                 (Some(10_000), StreamSize::Native)
             ),

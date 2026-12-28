@@ -62,7 +62,7 @@ impl<S: Channel> Handshake<'_, S> {
     ) -> Result<ServerHello, String> {
         let bytes = request.to_packet().map_err(|e| e.to_string())?;
         let mut buf = [0u8; 2048];
-        for wait_ms in [300, 700, 1000, 1000, 1000] {
+        for wait_ms in core_protocol::HELLO_RESPONSE_WAITS_MS {
             if !self.running.load(Ordering::Acquire) {
                 return Err("Подключение отменено".into());
             }

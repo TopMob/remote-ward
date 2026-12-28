@@ -14,6 +14,7 @@ pub const MIN_FPS: u32 = 15;
 pub const MAX_FPS: u32 = 144;
 pub const MIN_VIDEO_KBPS: u32 = 1_000;
 pub const MAX_VIDEO_KBPS: u32 = 100_000;
+pub const HELLO_RESPONSE_WAITS_MS: [u64; 5] = [300, 700, 1000, 1000, 1000];
 
 /// Canonical heartbeat and session liveness timeouts shared by host and client.
 pub const HEARTBEAT_INTERVAL_MS: u64 = 1_000;

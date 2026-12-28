@@ -26,6 +26,8 @@
 
 ## 0. Сделать сравнение воспроизводимым
 
+**Реализован [стенд и порядок запуска](../tools/bench/README.md).** Синтетическая проверка пройдена. [Пример отчёта](../tools/bench/example.md) показывает заданную паузу в искусственном видео. Калибровка реального захвата и сравнение продуктов на двух ПК остаются открытыми.
+
 **Основа.** Направление 9.7 реестра. Уже есть [локальный замер кодека](../crates/client-app/tests/video_baseline.rs), [движущаяся сцена](../crates/client-app/tests/motion.html), [loopback](../crates/client-app/tests/e2e_loopback_stress.rs) и [модель сети](../crates/core-transport/tests/congestion_profile.rs). Ни одна из этих проверок сама по себе не измеряет показ на втором ПК.
 
 1. Добавить в `tools/bench/` описание стенда, сценарии запуска и проверку формата результатов. Для анализа изображения использовать отдельный [rd-bench b6200ee](https://github.com/LewisOrton/remote-desktop-benchmark/tree/b6200eeb2aa10ffc5d8b37a529b6a8e7a0971fdd). Оставить Python и FFmpeg инструментами стенда. Не включать их в поставку приложения.

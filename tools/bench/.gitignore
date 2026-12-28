@@ -1,0 +1,7 @@
+__pycache__/
+*.jsonl
+*.json
+*.png
+*.avi
+*.mov
+report.md

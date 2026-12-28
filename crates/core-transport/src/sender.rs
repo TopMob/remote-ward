@@ -6,7 +6,6 @@
 //! Также сохраняет отправленные датаграммы в `NackBuffer` для возможности повторной отправки.
 
 use parking_lot::Mutex;
-use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -233,18 +232,10 @@ impl Default for NackRateLimitConfig {
     }
 }
 
-#[derive(Clone, Copy)]
-struct PerFrameNackRecord {
-    frame_id: u32,
-    last_nack_at: Instant,
-    retransmitted_count: usize,
-}
-
 struct NackRetransmitState {
     config: NackRateLimitConfig,
     tokens: f64,
     last_refill: Instant,
-    frame_history: VecDeque<PerFrameNackRecord>,
     indices_scratch: Vec<u16>,
     packets_scratch: Vec<Vec<u8>>,
 }
@@ -254,7 +245,6 @@ impl NackRetransmitState {
         Self {
             tokens: config.burst_capacity.max(0.0),
             last_refill: Instant::now(),
-            frame_history: VecDeque::with_capacity(16),
             indices_scratch: Vec::with_capacity(MAX_NACK_INDICES_PER_REQUEST),
             packets_scratch: Vec::with_capacity(MAX_NACK_INDICES_PER_REQUEST),
             config,
@@ -418,20 +408,22 @@ impl<S: Datagram> PacedSender<S> {
             return 0;
         }
 
-        let mut remaining_frame_budget = state.config.max_packets_per_frame;
-        if let Some(rec) = state.frame_history.iter().find(|r| r.frame_id == frame_id) {
-            if now.saturating_duration_since(rec.last_nack_at) < state.config.per_frame_cooldown {
-                return 0;
-            }
-            remaining_frame_budget = state
-                .config
-                .max_packets_per_frame
-                .saturating_sub(rec.retransmitted_count);
-            if remaining_frame_budget == 0 {
-                return 0;
-            }
+        let mut nb = self.nack_buffer.lock();
+        let now = Instant::now();
+        let Some(budget) = nb.budget(frame_id, now) else {
+            state.tokens -= 1.0;
+            tracing::trace!(frame_id, "repair history miss");
+            return 0;
+        };
+        if budget.last.is_some_and(|last| {
+            now.saturating_duration_since(last) < state.config.per_frame_cooldown
+        }) {
+            return 0;
         }
-
+        let remaining_frame_budget = state
+            .config
+            .max_packets_per_frame
+            .saturating_sub(budget.sent);
         let allowed_count = MAX_NACK_INDICES_PER_REQUEST
             .min(remaining_frame_budget)
             .min(state.tokens.floor() as usize);
@@ -472,8 +464,7 @@ impl<S: Datagram> PacedSender<S> {
             let scratch = &mut state_ref.packets_scratch;
             let mut count = 0usize;
 
-            let nb = self.nack_buffer.lock();
-            nb.for_each_packet_for_nack(frame_id, indices, |pkt| {
+            nb.visit_at(frame_id, indices, now, |pkt| {
                 if count == scratch.len() {
                     scratch.push(Vec::with_capacity(pkt.len().max(1440)));
                 }
@@ -489,23 +480,11 @@ impl<S: Datagram> PacedSender<S> {
         if copied_count == 0 {
             return 0;
         }
-        if let Some(rec) = state
-            .frame_history
-            .iter_mut()
-            .find(|r| r.frame_id == frame_id)
-        {
-            rec.last_nack_at = now;
-            rec.retransmitted_count = rec.retransmitted_count.saturating_add(copied_count);
-        } else {
-            if state.frame_history.len() >= 16 {
-                state.frame_history.pop_front();
-            }
-            state.frame_history.push_back(PerFrameNackRecord {
-                frame_id,
-                last_nack_at: now,
-                retransmitted_count: copied_count,
-            });
+        if let Some(budget) = nb.budget(frame_id, now) {
+            budget.last = Some(now);
+            budget.sent += copied_count;
         }
+        drop(nb);
 
         let mut sent = 0usize;
         for pkt in &state.packets_scratch[..copied_count] {
@@ -588,7 +567,7 @@ mod tests {
         assert_eq!(paced.handle_nack_retransmit(456, &[0], addr), 0);
         let state = paced.nack_state.lock();
         assert!(state.tokens < before);
-        assert!(state.frame_history.is_empty());
+        assert_eq!(paced.nack_buffer.lock().frame_count(), 0);
     }
     #[test]
     fn test_send_frame_packets_nanosecond_pacing_bounded_duration() {

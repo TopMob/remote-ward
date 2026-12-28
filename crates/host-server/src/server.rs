@@ -461,12 +461,18 @@ impl RemoteWardHost {
         let nack_thread = {
             let is_running_nack = Arc::clone(&self.state.is_running);
             let paced_sender_nack = Arc::clone(&paced_sender);
+            let nack_owner = self.state.clone();
             std::thread::Builder::new()
                 .name("nack-retransmit".into())
                 .spawn(move || {
                     while is_running_nack.load(Ordering::Relaxed) {
                         match nack_rx.blocking_recv() {
                             Some(req) => {
+                                if nack_owner.session_id.load(Ordering::Acquire) != req.session_id
+                                    || *nack_owner.client_endpoint.read() != Some(req.target_addr)
+                                {
+                                    continue;
+                                }
                                 let count = paced_sender_nack.handle_nack_retransmit(
                                     req.frame_id,
                                     &req.missing_indices,

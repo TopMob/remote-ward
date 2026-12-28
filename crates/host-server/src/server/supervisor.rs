@@ -124,6 +124,7 @@ impl RemoteWardHost {
         let video_sender_thread = std::thread::Builder::new()
             .name("video-sender".into())
             .spawn(move || {
+                let mut history: Option<(u64, host_encode::Generation)> = None;
                 while is_running_sender.load(Ordering::Relaxed) {
                     let next = outgoing_worker.lock().pop_front();
                     match next {
@@ -134,6 +135,12 @@ impl RemoteWardHost {
                             {
                                 let _ = packet_pool_tx.try_send(frame.packets);
                                 continue;
+                            }
+                            if history.as_ref().is_none_or(|(sid, generation)| {
+                                *sid != frame.session_id || !generation.is_active()
+                            }) {
+                                paced_sender_worker.nack_buffer().lock().clear();
+                                history = Some((frame.session_id, frame.generation.clone()));
                             }
                             match paced_sender_worker.send_frame_packets(
                                 frame.frame_id,

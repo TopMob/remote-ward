@@ -10,6 +10,11 @@
 //! 3. Буфер ограничен `MAX_FRAMES_BUFFERED` кадрами.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+const HISTORY_TTL: Duration = Duration::from_millis(150);
+const HISTORY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DATAGRAM: usize = 2048 + core_protocol::DatagramHeader::SIZE;
 
 /// Максимальное количество кадров в NACK-буфере сервера
 pub const MAX_FRAMES_BUFFERED: usize = 8;
@@ -28,7 +33,16 @@ pub struct BufferedPacket {
     pub datagram: Vec<u8>,
 }
 
+#[derive(Default)]
+pub(crate) struct FrameBudget {
+    pub last: Option<Instant>,
+    pub sent: usize,
+}
+
 struct NackFrameSlot {
+    created: Instant,
+    allocated: usize,
+    budget: FrameBudget,
     frame_id: u32,
     packet_count: usize,
     overflow_logged: bool,
@@ -43,31 +57,60 @@ pub struct NackBuffer {
     /// Кольцевая очередь переиспользуемых слотов кадров
     frames: VecDeque<NackFrameSlot>,
     max_frames: usize,
+    allocated: usize,
 }
 
 impl NackBuffer {
     pub fn new() -> Self {
-        Self {
-            frames: VecDeque::with_capacity(MAX_FRAMES_BUFFERED),
-            max_frames: MAX_FRAMES_BUFFERED,
-        }
+        Self::with_capacity(MAX_FRAMES_BUFFERED)
     }
-
     pub fn with_capacity(max_frames: usize) -> Self {
         Self {
             frames: VecDeque::with_capacity(max_frames),
             max_frames,
+            allocated: 0,
         }
     }
-
-    /// Начать запись нового кадра с переиспользованием вытесненного слота и его буферов
+    pub fn clear(&mut self) {
+        self.frames.clear();
+        self.allocated = 0;
+    }
+    fn remove_oldest(&mut self) {
+        if let Some(old) = self.frames.pop_front() {
+            self.allocated -= old.allocated;
+        }
+    }
+    pub(crate) fn budget(&mut self, frame_id: u32, now: Instant) -> Option<&mut FrameBudget> {
+        self.prune(now);
+        self.frames
+            .iter_mut()
+            .rev()
+            .find(|f| f.frame_id == frame_id)
+            .map(|f| &mut f.budget)
+    }
+    fn prune(&mut self, now: Instant) {
+        while self
+            .frames
+            .front()
+            .is_some_and(|f| now.saturating_duration_since(f.created) >= HISTORY_TTL)
+        {
+            self.remove_oldest();
+        }
+    }
     pub fn begin_frame(&mut self, frame_id: u32) {
+        self.begin_frame_at(frame_id, Instant::now());
+    }
+
+    pub fn begin_frame_at(&mut self, frame_id: u32, now: Instant) {
+        self.prune(now);
         if self.max_frames == 0 {
             return;
         }
         if self.frames.len() >= self.max_frames {
             if let Some(mut recycled) = self.frames.pop_front() {
                 recycled.frame_id = frame_id;
+                recycled.created = now;
+                recycled.budget = FrameBudget::default();
                 recycled.packet_count = 0;
                 recycled.overflow_logged = false;
                 self.frames.push_back(recycled);
@@ -76,6 +119,9 @@ impl NackBuffer {
         }
         self.frames.push_back(NackFrameSlot {
             frame_id,
+            created: now,
+            allocated: 0,
+            budget: FrameBudget::default(),
             packet_count: 0,
             overflow_logged: false,
             packets: Vec::with_capacity(32),
@@ -84,6 +130,9 @@ impl NackBuffer {
 
     /// Записать срез датаграммы в буфер кадра без лишних аллокаций, помечая копию флагом RETRANSMIT
     pub fn buffer_packet_slice(&mut self, frame_id: u32, packet_index: u16, datagram: &[u8]) {
+        if datagram.len() > MAX_DATAGRAM {
+            return;
+        }
         let Some(slot) = self
             .frames
             .iter_mut()
@@ -108,21 +157,23 @@ impl NackBuffer {
             return;
         }
 
-        let target_pkt = if slot.packet_count < slot.packets.len() {
-            let pkt = &mut slot.packets[slot.packet_count];
-            pkt.packet_index = packet_index;
-            pkt.datagram.clear();
-            pkt.datagram.extend_from_slice(datagram);
-            pkt
-        } else {
-            let mut buf = Vec::with_capacity(datagram.len().max(1440));
-            buf.extend_from_slice(datagram);
+        if slot.packet_count == slot.packets.len() {
             slot.packets.push(BufferedPacket {
                 packet_index,
-                datagram: buf,
+                datagram: Vec::new(),
             });
-            slot.packets.last_mut().expect("just pushed BufferedPacket")
-        };
+        }
+        let target_pkt = &mut slot.packets[slot.packet_count];
+        target_pkt.packet_index = packet_index;
+        if target_pkt.datagram.capacity() < datagram.len() {
+            let previous = target_pkt.datagram.capacity();
+            target_pkt.datagram = Vec::with_capacity(datagram.len().max(1440));
+            let growth = target_pkt.datagram.capacity() - previous;
+            self.allocated += growth;
+            slot.allocated += growth;
+        }
+        target_pkt.datagram.clear();
+        target_pkt.datagram.extend_from_slice(datagram);
 
         if target_pkt.datagram.len() >= core_protocol::DatagramHeader::SIZE {
             let hdr: &mut core_protocol::DatagramHeader = bytemuck::from_bytes_mut(
@@ -134,6 +185,9 @@ impl NackBuffer {
         }
 
         slot.packet_count += 1;
+        while self.allocated > HISTORY_BYTES {
+            self.remove_oldest();
+        }
     }
 
     /// Добавить отправленный пакет в буфер текущего кадра, сразу помечая его копию флагом RETRANSMIT
@@ -145,42 +199,36 @@ impl NackBuffer {
     ///
     /// Возвращает список датаграмм готовых к повторной отправке.
     pub fn get_packets_for_nack(&self, frame_id: u32, missing_indices: &[u16]) -> Vec<Vec<u8>> {
-        let mut result = Vec::with_capacity(missing_indices.len());
+        self.packets_at(frame_id, missing_indices, Instant::now())
+    }
 
-        if let Some(slot) = self
-            .frames
-            .iter()
-            .rev()
-            .find(|slot| slot.frame_id == frame_id)
-        {
-            let active = &slot.packets[..slot.packet_count];
-            for &idx in missing_indices {
-                if let Some(pkt) = active.get(idx as usize).filter(|p| p.packet_index == idx) {
-                    result.push(pkt.datagram.clone());
-                }
-            }
-        }
-
+    pub fn packets_at(&self, frame_id: u32, indices: &[u16], now: Instant) -> Vec<Vec<u8>> {
+        let mut result = Vec::new();
+        self.visit_at(frame_id, indices, now, |packet| {
+            result.push(packet.to_vec())
+        });
         result
     }
 
     /// Вызвать замыкание для каждого найденного по NACK пакета без промежуточных аллокаций (O(1) прямой индекс)
-    pub fn for_each_packet_for_nack<F>(
-        &self,
-        frame_id: u32,
-        missing_indices: &[u16],
-        mut f: F,
-    ) -> usize
+    pub fn for_each_packet_for_nack<F>(&self, frame_id: u32, missing_indices: &[u16], f: F) -> usize
     where
         F: FnMut(&[u8]),
     {
+        self.visit_at(frame_id, missing_indices, Instant::now(), f)
+    }
+
+    pub(crate) fn visit_at(
+        &self,
+        frame_id: u32,
+        missing_indices: &[u16],
+        now: Instant,
+        mut f: impl FnMut(&[u8]),
+    ) -> usize {
         let mut sent = 0usize;
-        if let Some(slot) = self
-            .frames
-            .iter()
-            .rev()
-            .find(|slot| slot.frame_id == frame_id)
-        {
+        if let Some(slot) = self.frames.iter().rev().find(|slot| {
+            slot.frame_id == frame_id && now.saturating_duration_since(slot.created) < HISTORY_TTL
+        }) {
             let active = &slot.packets[..slot.packet_count];
             for &idx in missing_indices {
                 if let Some(pkt) = active.get(idx as usize).filter(|p| p.packet_index == idx) {
@@ -194,7 +242,11 @@ impl NackBuffer {
 
     /// Количество кадров в буфере
     pub fn frame_count(&self) -> usize {
-        self.frames.len()
+        let now = Instant::now();
+        self.frames
+            .iter()
+            .filter(|f| now.saturating_duration_since(f.created) < HISTORY_TTL)
+            .count()
     }
 }
 
@@ -207,6 +259,41 @@ impl Default for NackBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_expires_and_recycling_resets_frame_budgets() {
+        let now = Instant::now();
+        let mut b = NackBuffer::with_capacity(1);
+        b.begin_frame_at(u32::MAX, now);
+        b.buffer_packet_slice(u32::MAX, 0, &[1]);
+        b.budget(u32::MAX, now).unwrap().sent = 64;
+        b.begin_frame_at(0, now);
+        assert!(b.budget(u32::MAX, now).is_none());
+        assert_eq!(b.budget(0, now).unwrap().sent, 0);
+        b.buffer_packet_slice(0, 0, &[2]);
+        assert_eq!(b.packets_at(0, &[0], now), vec![vec![2]]);
+        assert!(b.packets_at(0, &[0], now + HISTORY_TTL).is_empty());
+        assert!(b.budget(0, now + HISTORY_TTL).is_none());
+        assert_eq!(b.allocated, 0);
+    }
+
+    #[test]
+    fn history_bounds_retained_datagram_capacity() {
+        let mut b = NackBuffer::new();
+        let now = Instant::now();
+        for id in 0..4 {
+            b.begin_frame_at(id, now);
+            for idx in 0..MAX_PACKETS_PER_FRAME {
+                b.buffer_packet_slice(id, idx as u16, &[1; 1200]);
+            }
+            assert!(b.allocated <= HISTORY_BYTES);
+        }
+        assert!(b.packets_at(0, &[0], now).is_empty());
+        assert_eq!(b.packets_at(3, &[2047], now).len(), 1);
+        b.clear();
+        assert_eq!(b.allocated, 0);
+        assert!(b.packets_at(3, &[2047], now).is_empty());
+    }
 
     #[test]
     fn test_nack_buffer_retransmit() {

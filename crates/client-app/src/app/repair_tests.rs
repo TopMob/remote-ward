@@ -40,7 +40,7 @@ fn simulate(fps: u32, rtt: u64, lose_first: bool, history: usize) -> Outcome {
             let id = (sequence as u32).wrapping_sub(1);
             let packets =
                 FramePacketizer::packetize_to_datagrams(7, id, ms * 1000, key, &[1; 12], 4);
-            buffer.begin_frame(id);
+            buffer.begin_frame_at(id, now);
             for (index, packet) in packets.into_iter().enumerate() {
                 buffer.buffer_packet_slice(id, index as u16, &packet);
                 if id != 0 || index != 1 {
@@ -50,7 +50,7 @@ fn simulate(fps: u32, rtt: u64, lose_first: bool, history: usize) -> Outcome {
             sequence += 1;
         }
         if let Some(id) = requests.remove(&ms) {
-            let packets = buffer.get_packets_for_nack(id, &[1]);
+            let packets = buffer.packets_at(id, &[1], now);
             result.misses += usize::from(packets.is_empty());
             incoming.entry(ms + half).or_default().extend(packets);
         }

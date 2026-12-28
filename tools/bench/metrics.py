@@ -43,6 +43,10 @@ def client_metrics(path, start, end):
         result[key] = rows[-1][key] - rows[0][key]
     for key in ("raw_max_us", "decoded_max_us", "audio_gap_ms"):
         result[key] = max((s[key] for s in windows if s[key] is not None), default=None)
+    for key in ("audio_p99_us", "input_p95_us"):
+        values = [s[key] for s in windows if s.get(key) is not None]
+        require(all(number(value) for value in values), "Неверная задержка " + key)
+        result["max_window_" + key] = max(values, default=None)
     rtt = [s["rtt_us"] for s in windows if s["rtt_us"] is not None]
     result["rtt_ms"] = median(rtt) / 1000 if rtt else None
     result["video_kbps"] = round(mean(s["video_kbps"] for s in windows))

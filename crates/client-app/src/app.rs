@@ -8,6 +8,7 @@ mod repair_tests;
 mod resolution;
 mod session_runtime;
 mod window;
+pub use input_controller::InputSender;
 use input_controller::*;
 use session_runtime::*;
 use window::client_event_loop;
@@ -74,6 +75,7 @@ pub struct StreamFrame {
 
 #[derive(Default)]
 struct VideoMetrics {
+    input_wait: parking_lot::Mutex<bench::Timings>,
     startup_us: AtomicU64,
     network: parking_lot::Mutex<crate::launcher::NetworkSample>,
     details: parking_lot::Mutex<crate::launcher::HostDetails>,
@@ -437,7 +439,7 @@ pub struct StreamingSession {
     recovery: Recovery,
     next_refresh_request: Instant,
     pub session_id: u64,
-    pub input_tx: mpsc::UnboundedSender<InputEvent>,
+    pub input_tx: InputSender,
     pub control_tx: mpsc::UnboundedSender<ControlMessage>,
     pub frame_queue: Arc<DecodedFrameQueue>,
     raw_frame_queue: Arc<RawFrameQueue>,
@@ -1453,7 +1455,7 @@ mod tests {
 
     #[test]
     fn hud_without_mouse_presses_sends_nothing() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = InputSender::channel();
         let mut held = HeldMouseButtons::default();
         held.release(&tx);
         held.forward(&tx, MouseButton::Right, ButtonState::Released);
@@ -1462,12 +1464,12 @@ mod tests {
 
     #[test]
     fn focus_loss_releases_only_forwarded_buttons_once() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = InputSender::channel();
         let mut held = HeldMouseButtons::default();
         for button in [MouseButton::Left, MouseButton::X2] {
             held.forward(&tx, button, ButtonState::Pressed);
             assert_eq!(
-                rx.try_recv().unwrap(),
+                rx.try_recv().unwrap().1,
                 InputEvent::MouseButton {
                     button,
                     state: ButtonState::Pressed
@@ -1479,7 +1481,7 @@ mod tests {
         held.forward(&tx, MouseButton::Left, ButtonState::Released);
         for button in [MouseButton::Left, MouseButton::X2] {
             assert_eq!(
-                rx.try_recv().unwrap(),
+                rx.try_recv().unwrap().1,
                 InputEvent::MouseButton {
                     button,
                     state: ButtonState::Released

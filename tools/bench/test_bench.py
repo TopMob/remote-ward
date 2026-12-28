@@ -81,11 +81,14 @@ class BenchTests(unittest.TestCase):
             self.assertEqual(data["lost_before"], 9)
             self.assertEqual(data["presented"], 174)
             self.assertNotIn("repaired_inputs", data)
+            self.assertIsNone(data["max_window_input_p95_us"])
             rows = [json.loads(line) for line in path.read_text().splitlines()]
             for sample in rows:
                 sample.update(dict.fromkeys(REPAIRS, 2))
+                sample.update(audio_p99_us=10000, input_p95_us=sample["end_ms"] // 100)
             path.write_text("\n".join(map(json.dumps, rows)))
             self.assertEqual(client_metrics(path, 2100, 6500)["repaired_inputs"], 6)
+            self.assertEqual(client_metrics(path, 2100, 6500)["max_window_input_p95_us"], 60)
             del rows[4]["repair_requests"]
             path.write_text("\n".join(map(json.dumps, rows)))
             with self.assertRaises(ValueError):

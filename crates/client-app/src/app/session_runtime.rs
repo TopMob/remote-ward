@@ -625,7 +625,7 @@ pub(super) async fn spawn_streaming_pipeline(
     control_socket.set_outbound_rate(target_bitrate.min(3_000));
     tracing::info!(session_id,codec=?server_hello.selected_codec,width=server_hello.width,height=server_hello.height,fps=server_hello.target_fps,"decoder ready");
     let host_video_addr = SocketAddr::new(host_ctrl_addr.ip(), server_hello.video_port);
-    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
+    let (input_tx, mut input_rx) = InputSender::channel();
     let current_monitor_shared = Arc::new(AtomicU32::new(0));
     let current_monitor_shared_ctrl = Arc::clone(&current_monitor_shared);
     let privacy_display_state = Arc::new(parking_lot::Mutex::new((
@@ -1014,6 +1014,7 @@ pub(super) async fn spawn_streaming_pipeline(
     let ctrl_socket_input = Arc::clone(&control_socket);
     let input_suspended_task = Arc::clone(&input_suspended);
     let input_clip = clipboard.clone();
+    let input_metrics = metrics.clone();
     tasks.push(tokio::spawn(async move {
         let mut input_buf = [0u8; 96];
         let mut input_seq = 0u32;
@@ -1023,25 +1024,17 @@ pub(super) async fn spawn_streaming_pipeline(
         let mut controls = [false; 2];
         let mut skip_paste = false;
         loop {
-            let event = if !is_running_input.load(Ordering::Acquire) {
+            let (queued, event) = if !is_running_input.load(Ordering::Acquire) {
                 // Releases were queued before cancellation. Drain them without
                 // replaying pending key presses after the session ends.
                 match input_rx.try_recv() {
-                    Ok(ev @ InputEvent::Snapshot(_)) => ev,
-                    Ok(ev @ InputEvent::Keyboard { is_down: false, .. }) => ev,
-                    Ok(
-                        ev @ InputEvent::MouseButton {
-                            state: ButtonState::Released,
-                            ..
-                        },
-                    ) => ev,
-                    Ok(_) => continue,
+                    Ok(ev) => ev,
                     Err(_) => break,
                 }
             } else {
                 tokio::select! {
                     _ = cancel_input.notified() => continue,
-                    _ = tick.tick() => InputEvent::Snapshot(if input_suspended_task.load(Ordering::Acquire) { Default::default() } else { held.clone() }),
+                    _ = tick.tick() => (None, InputEvent::Snapshot(if input_suspended_task.load(Ordering::Acquire) { Default::default() } else { held.clone() })),
                     opt = input_rx.recv() => match opt {
                         Some(ev) => ev,
                         None => break,
@@ -1050,14 +1043,7 @@ pub(super) async fn spawn_streaming_pipeline(
             };
             if (input_suspended_task.load(Ordering::Acquire)
                 || !is_running_input.load(Ordering::Acquire))
-                && !matches!(
-                    &event,
-                    InputEvent::Snapshot(_) | InputEvent::Keyboard { is_down: false, .. }
-                        | InputEvent::MouseButton {
-                            state: ButtonState::Released,
-                            ..
-                        }
-                )
+                && !release_event(&event)
             {
                 continue;
             }
@@ -1091,9 +1077,12 @@ pub(super) async fn spawn_streaming_pipeline(
             input_seq = input_seq.wrapping_add(1);
             let pkt = InputPacket::new(session_id, input_seq, event);
             if let Ok(len) = pkt.write_to_slice(&mut input_buf) {
-                let _ = ctrl_socket_input
+                let sent = ctrl_socket_input
                     .send_to(&input_buf[..len], host_ctrl_addr)
                     .await;
+                if let Some(at) = queued.filter(|_| sent.is_ok()) {
+                    input_metrics.input_wait.lock().record(at.elapsed());
+                }
             }
         }
     }));
@@ -1156,6 +1145,7 @@ pub(super) async fn spawn_streaming_pipeline(
             let mut sequence_gaps = 0u64;
             let mut reads = MediaReads::default();
             let mut previous_audio = None;
+            let mut audio_intervals = bench::Timings::default();
             let mut nack_sent_window = 0u32;
             let mut last_stats_sent = Instant::now();
             let mut last_idr_request = Instant::now() - Duration::from_secs(1);
@@ -1261,6 +1251,7 @@ pub(super) async fn spawn_streaming_pipeline(
                             &raw_frame_queue_rx,
                             &decoded_queue,
                         );
+                        sample.audio_p99_us = audio_intervals.take(99);
                         sample.repair_skipped = repair_stats.skipped;
                         sample.repair_late = repair_stats.late;
                         sample.repair_requests = repair_stats.requests;
@@ -1363,6 +1354,11 @@ pub(super) async fn spawn_streaming_pipeline(
                             Ok(core_protocol::ChannelId::AudioHostToClient)
                         ) {
                             let received = Instant::now();
+                            if benchmark.is_some() {
+                                if let Some(at) = previous_audio {
+                                    audio_intervals.record(received.duration_since(at));
+                                }
+                            }
                             reads.audio(wire_len, &mut previous_audio, received);
                             if let Some(ref player) = audio_player_task {
                                 player.packets.push(hdr, payload, received);

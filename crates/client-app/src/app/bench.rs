@@ -2,6 +2,30 @@ use super::*;
 use std::io::{self, Write};
 use std::time::SystemTime;
 
+#[derive(Default)]
+pub(super) struct Timings(Vec<u32>);
+
+impl Timings {
+    const LIMIT: usize = 8192;
+
+    pub fn record(&mut self, elapsed: Duration) {
+        if self.0.len() <= Self::LIMIT {
+            self.0
+                .push(elapsed.as_micros().min(u32::MAX as u128) as u32);
+        }
+    }
+
+    pub fn take(&mut self, pct: usize) -> Option<u32> {
+        let len = self.0.len();
+        let value = (1..=Self::LIMIT).contains(&len).then(|| {
+            let rank = (len * pct).div_ceil(100) - 1;
+            *self.0.select_nth_unstable(rank).1
+        });
+        self.0.clear();
+        value
+    }
+}
+
 pub(super) struct QueueAge {
     enabled: bool,
     max_us: AtomicU64,
@@ -66,6 +90,8 @@ pub(super) struct Sample {
     pub repair_assembled: u32,
     pub repaired_inputs: u32,
     pub audio_gap_ms: u32,
+    pub audio_p99_us: Option<u32>,
+    pub input_p95_us: Option<u32>,
     pub plc: u32,
     pub underruns: u32,
     pub audio_drops: u32,
@@ -109,6 +135,8 @@ impl Sample {
             repair_assembled: 0,
             repaired_inputs: 0,
             audio_gap_ms: n.audio_gap_ms,
+            audio_p99_us: None,
+            input_p95_us: metrics.input_wait.lock().take(95),
             plc: audio.concealed.load(Ordering::Relaxed),
             underruns: audio.underruns.load(Ordering::Relaxed),
             audio_drops: audio.dropped.load(Ordering::Relaxed),
@@ -192,5 +220,19 @@ mod tests {
             .unwrap()
             .values()
             .all(|v| v.is_number() || v.is_null()));
+    }
+
+    #[test]
+    fn benchmark_timing_rank_and_overflow() {
+        let mut times = Timings::default();
+        for n in (1..=100).rev() {
+            times.record(Duration::from_micros(n));
+        }
+        assert_eq!(times.take(95), Some(95));
+        assert_eq!(times.take(99), None);
+        for _ in 0..=Timings::LIMIT {
+            times.record(Duration::ZERO);
+        }
+        assert_eq!(times.take(95), None);
     }
 }

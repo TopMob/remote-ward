@@ -1,3 +1,4 @@
+use super::InputSender;
 use crate::config::Binding;
 use crate::input_mapper::keycode_to_scancode;
 use core_protocol::InputEvent;
@@ -12,7 +13,6 @@ use std::{
     thread::{self, JoinHandle},
     time::Instant,
 };
-use tokio::sync::mpsc::UnboundedSender;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
@@ -43,7 +43,7 @@ struct Route {
     monitor_held: bool,
     #[cfg(test)]
     report: Report,
-    tx: Option<UnboundedSender<InputEvent>>,
+    tx: Option<InputSender>,
     down: [[bool; 256]; 2],
 }
 
@@ -245,7 +245,7 @@ impl Capture {
         }
     }
 
-    pub(super) fn resume(&self, tx: &UnboundedSender<InputEvent>) {
+    pub(super) fn resume(&self, tx: &InputSender) {
         if !self.enabled.load(Ordering::Acquire) {
             self.route.lock().tx = Some(tx.clone());
             self.enabled.store(true, Ordering::Release);
@@ -611,9 +611,9 @@ mod tests {
     use super::*;
     fn setup() -> (
         Arc<Capture>,
-        tokio::sync::mpsc::UnboundedReceiver<InputEvent>,
+        tokio::sync::mpsc::UnboundedReceiver<super::super::TimedInput>,
     ) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = InputSender::channel();
         let capture = Arc::new(Capture::default());
         capture.resume(&tx);
         ROUTE.set(Some((HWND::default(), capture.clone())));
@@ -684,7 +684,7 @@ mod tests {
             thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(capture.installed.load(Ordering::Acquire));
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = InputSender::channel();
         capture.reset();
         capture.resume(&tx);
         // Simulate two missed physical downs on the fallback path only.
@@ -748,7 +748,7 @@ mod tests {
         capture.window_key(KeyCode::KeyA, false, false);
         for down in [true, false] {
             assert_eq!(
-                rx.try_recv().unwrap(),
+                rx.try_recv().unwrap().1,
                 InputEvent::keyboard(0x1e, down, false)
             );
         }
@@ -760,7 +760,7 @@ mod tests {
         capture.pause();
         for (scan, down) in [(0x5b, true), (0x20, true), (0x20, false), (0x5b, false)] {
             assert_eq!(
-                rx.try_recv().unwrap(),
+                rx.try_recv().unwrap().1,
                 InputEvent::keyboard(scan, down, scan == 0x5b)
             );
         }
@@ -784,7 +784,7 @@ mod tests {
         ] {
             assert_eq!(invoke(msg, key(scan, flags)), LRESULT(1));
             assert_eq!(
-                rx.try_recv().unwrap(),
+                rx.try_recv().unwrap().1,
                 InputEvent::keyboard(scan as u16, down, flags.contains(LLKHF_EXTENDED))
             );
         }
@@ -833,7 +833,7 @@ mod tests {
             for _ in 0..2 {
                 assert_eq!(invoke(WM_SYSKEYDOWN, key(0x38, flags)), LRESULT(1));
                 assert_eq!(
-                    rx.try_recv().unwrap(),
+                    rx.try_recv().unwrap().1,
                     InputEvent::keyboard(0x38, true, extended)
                 );
             }
@@ -842,18 +842,18 @@ mod tests {
         capture.pause();
         for extended in [false, true] {
             assert_eq!(
-                rx.try_recv().unwrap(),
+                rx.try_recv().unwrap().1,
                 InputEvent::keyboard(0x38, false, extended)
             );
         }
         assert!(rx.try_recv().is_err());
-        let (tx, mut second) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut second) = InputSender::channel();
         capture.reset();
         capture.resume(&tx);
         assert_eq!(invoke(WM_KEYUP, key(0x38, LLKHF_UP)), LRESULT(0));
         assert_eq!(invoke(WM_KEYDOWN, key(0x5b, LLKHF_EXTENDED)), LRESULT(1));
         assert_eq!(
-            second.try_recv().unwrap(),
+            second.try_recv().unwrap().1,
             InputEvent::keyboard(0x5b, true, true)
         );
         assert_eq!(capture.route.lock().report.received, 2);
@@ -876,7 +876,7 @@ mod tests {
         assert!(!capture.take_monitor());
         for down in [true, false] {
             assert_eq!(
-                rx.try_recv().unwrap(),
+                rx.try_recv().unwrap().1,
                 InputEvent::keyboard(0x4d, down, true)
             );
         }
@@ -903,7 +903,7 @@ mod tests {
         for scan in [0x1d, 0x36] {
             assert_eq!(invoke(WM_KEYDOWN, key(scan, plain)), LRESULT(1));
             assert_eq!(
-                rx.try_recv().unwrap(),
+                rx.try_recv().unwrap().1,
                 InputEvent::keyboard(scan as u16, true, false)
             );
         }
@@ -914,7 +914,7 @@ mod tests {
         capture.pause();
         for scan in [0x1d, 0x36] {
             assert_eq!(
-                rx.try_recv().unwrap(),
+                rx.try_recv().unwrap().1,
                 InputEvent::keyboard(scan, false, false)
             );
         }
@@ -930,7 +930,7 @@ mod tests {
         capture.pause();
         for (code, down) in [(0x38, true), (0xf, true), (0xf, false), (0x38, false)] {
             assert_eq!(
-                rx.try_recv().unwrap(),
+                rx.try_recv().unwrap().1,
                 InputEvent::keyboard(code, down, false)
             );
         }
@@ -963,7 +963,7 @@ mod tests {
         for scan in [0x1d, 0x38] {
             assert_eq!(invoke(WM_KEYDOWN, key(scan, LLKHF_EXTENDED)), LRESULT(1));
             assert_eq!(
-                rx.try_recv().unwrap(),
+                rx.try_recv().unwrap().1,
                 InputEvent::keyboard(scan as u16, true, true)
             );
         }

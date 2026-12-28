@@ -133,6 +133,7 @@ def compare(config, runs):
                                      "decoded", "presented", "evicted", "lost_before", "missing",
                                      "expected", "audio_gap_ms", "plc", "underruns", "audio_drops")),
         ("Восстановление видео", "client", ("repaired", *REPAIRS)),
+        ("Худшее окно звука и ввода", "client", ("max_window_audio_p99_us", "max_window_input_p95_us")),
         ("Хост", "host_load", ("cpu_pct", "gpu_peak_engine_pct", "working_set_mib")),
         ("Клиент", "viewer_load", ("cpu_pct", "gpu_peak_engine_pct", "working_set_mib")),
         ("От нажатия до изменения пикселя", None, ("input_ms",)),

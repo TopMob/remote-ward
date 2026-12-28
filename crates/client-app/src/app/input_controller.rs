@@ -1,14 +1,89 @@
 use super::*;
+
+pub(super) type TimedInput = (Option<Instant>, InputEvent);
+
+#[derive(Clone)]
+pub struct InputSender {
+    tx: mpsc::UnboundedSender<TimedInput>,
+    measure: bool,
+}
+
+impl InputSender {
+    pub(super) fn channel() -> (Self, mpsc::UnboundedReceiver<TimedInput>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                tx,
+                measure: std::env::var_os("REMOTE_WARD_BENCH_DIR").is_some(),
+            },
+            rx,
+        )
+    }
+
+    pub fn send(&self, event: InputEvent) -> Result<(), mpsc::error::SendError<InputEvent>> {
+        self.tx
+            .send((self.measure.then(Instant::now), event))
+            .map_err(|e| mpsc::error::SendError(e.0 .1))
+    }
+}
+
+pub(super) fn release_event(event: &InputEvent) -> bool {
+    match event {
+        InputEvent::Snapshot(state) => *state == Default::default(),
+        InputEvent::Keyboard { is_down: false, .. }
+        | InputEvent::MouseButton {
+            state: ButtonState::Released,
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
+#[test]
+fn disconnect_drains_releases_in_order_and_reconnect_starts_empty() {
+    let (tx, mut rx) = InputSender::channel();
+    let mut held = core_protocol::HeldInput::default();
+    let down = InputEvent::keyboard(0x20, true, false);
+    held.apply(&down);
+    let button = |state| InputEvent::MouseButton {
+        button: MouseButton::Left,
+        state,
+    };
+    for event in [
+        down,
+        button(ButtonState::Pressed),
+        InputEvent::Snapshot(held),
+        InputEvent::keyboard(0x20, false, false),
+        button(ButtonState::Released),
+        InputEvent::Snapshot(Default::default()),
+    ] {
+        tx.send(event).unwrap();
+    }
+    let mut drained = vec![];
+    while let Ok((_, ev)) = rx.try_recv() {
+        if release_event(&ev) {
+            drained.push(ev);
+        }
+    }
+    assert_eq!(
+        drained,
+        [
+            InputEvent::keyboard(0x20, false, false),
+            button(ButtonState::Released),
+            InputEvent::Snapshot(Default::default())
+        ]
+    );
+    drop(rx);
+    let (_, mut new_rx) = InputSender::channel();
+    assert!(tx.send(button(ButtonState::Pressed)).is_err());
+    assert!(new_rx.try_recv().is_err());
+}
+
 #[derive(Default)]
 pub(super) struct HeldMouseButtons(u8);
 
 impl HeldMouseButtons {
-    pub(super) fn forward(
-        &mut self,
-        tx: &mpsc::UnboundedSender<InputEvent>,
-        button: MouseButton,
-        state: ButtonState,
-    ) {
+    pub(super) fn forward(&mut self, tx: &InputSender, button: MouseButton, state: ButtonState) {
         let bit = 1u8 << (button as u8);
         let pressed = state == ButtonState::Pressed;
         if (self.0 & bit != 0) == pressed {
@@ -19,7 +94,7 @@ impl HeldMouseButtons {
         }
     }
 
-    pub(super) fn release(&mut self, tx: &mpsc::UnboundedSender<InputEvent>) {
+    pub(super) fn release(&mut self, tx: &InputSender) {
         // An unmatched right-button up can open the desktop context menu.
         for button in [
             MouseButton::Left,

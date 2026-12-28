@@ -5,7 +5,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from bench import template
-from metrics import REPAIRS, client_metrics, resources
+from metrics import REPAIRS, client_metrics, resources, samples
 from report import ENVIRONMENT, compare, order, validate_config, validate_result
 
 
@@ -63,6 +63,26 @@ class BenchTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 validate_config({**self.config, key: value})
 
+    def test_client_timeline_rejects_missing_second_and_overlaps(self):
+        rows = [dict(end_ms=i * 1000, interval_us=1_000_000) for i in range(1, 45)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "samples.jsonl"
+
+            def read(data):
+                path.write_text("\n".join(map(json.dumps, data)))
+                return samples(path, 0, 44000)[0]
+
+            self.assertEqual(len(read(rows)), 44)
+            for index in (0, 21, 43):
+                with self.subTest(index=index), self.assertRaises(ValueError):
+                    read(rows[:index] + rows[index + 1:])
+            for interval in (0, -1, 500_000, 1_800_000):
+                with self.subTest(interval=interval), self.assertRaises(ValueError):
+                    read(rows[:21] + [dict(rows[21], interval_us=interval)] + rows[22:])
+            rows[21].update(end_ms=22201, interval_us=1_200_000)
+            rows[22].update(interval_us=800_000)
+            self.assertEqual(len(read(rows)), 44)
+
     def test_metrics_and_cumulative_audio(self):
         row = dict(interval_us=1000000, rtt_us=30000, startup_us=50000, codec="H264",
                    raw_max_us=300, decoded_max_us=None, width=1920, height=1080,
@@ -76,6 +96,8 @@ class BenchTests(unittest.TestCase):
                                                      underruns=i)) + "\n" for i in range(10)))
             data = client_metrics(path, 2100, 6500)
             self.assertEqual(data["windows"], 3)
+            self.assertEqual(data["covered_ms"], 3000)
+            self.assertEqual(client_metrics(path, 2000, 6000)["plc"], 8)
             self.assertEqual(data["plc"], 6)
             self.assertEqual(data["rtt_ms"], 30)
             self.assertEqual(data["lost_before"], 9)
@@ -83,6 +105,9 @@ class BenchTests(unittest.TestCase):
             self.assertNotIn("repaired_inputs", data)
             self.assertIsNone(data["max_window_input_p95_us"])
             rows = [json.loads(line) for line in path.read_text().splitlines()]
+            rows[2]["end_ms"] = 1999
+            path.write_text("\n".join(map(json.dumps, rows)))
+            self.assertEqual(client_metrics(path, 2000, 6000)["plc"], 8)
             for sample in rows:
                 sample.update(dict.fromkeys(REPAIRS, 2))
                 sample.update(audio_p99_us=10000, input_p95_us=sample["end_ms"] // 100)

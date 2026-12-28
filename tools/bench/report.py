@@ -129,7 +129,7 @@ def compare(config, runs):
                 alerts.append(f'{r["name"]} ниже 98% целевого FPS.')
     lines.extend(["", *alerts])
     groups = [
-        ("Счётчики клиента", "client", ("startup_us", "raw_max_us", "decoded_max_us", "assembled",
+        ("Счётчики клиента", "client", ("windows", "covered_ms", "startup_us", "raw_max_us", "decoded_max_us", "assembled",
                                      "decoded", "presented", "evicted", "lost_before", "missing",
                                      "expected", "audio_gap_ms", "plc", "underruns", "audio_drops")),
         ("Восстановление видео", "client", ("repaired", *REPAIRS)),

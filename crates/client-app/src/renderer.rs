@@ -35,6 +35,13 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PresentResult {
+    Submitted,
+    Occluded,
+    Skipped,
+}
+
 const VS_HLSL: &str = r#"
 struct VSOutput {
     float4 pos : SV_Position;
@@ -654,8 +661,22 @@ impl D3D11Renderer {
 
     /// Аппаратный вывод содержимого буфера на экран (Flip Model, FastSync / VSync)
     pub fn present(&self) -> Result<bool, windows::core::Error> {
+        Ok(self.submit()? == PresentResult::Submitted)
+    }
+
+    pub(crate) fn still_occluded(&self) -> Result<bool, windows::core::Error> {
+        // SAFETY: The live swap chain belongs to this renderer. PRESENT_TEST does not submit a frame.
+        let status = unsafe {
+            self.swap_chain
+                .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT_TEST)
+        };
+        status.ok()?;
+        Ok(status == windows::Win32::Foundation::DXGI_STATUS_OCCLUDED)
+    }
+
+    pub(crate) fn submit(&self) -> Result<PresentResult, windows::core::Error> {
         if self.render_target.is_none() {
-            return Ok(false);
+            return Ok(PresentResult::Skipped);
         }
         let use_tearing = self.tearing_supported && self.fastsync_enabled;
         let (sync_interval, present_flags) = if use_tearing {
@@ -667,7 +688,15 @@ impl D3D11Renderer {
         unsafe {
             let status = self.swap_chain.Present(sync_interval, present_flags);
             status.ok()?;
-            Ok(status.0 == 0)
+            Ok(
+                if status == windows::Win32::Foundation::DXGI_STATUS_OCCLUDED {
+                    PresentResult::Occluded
+                } else if status.0 == 0 {
+                    PresentResult::Submitted
+                } else {
+                    PresentResult::Skipped
+                },
+            )
         }
     }
 

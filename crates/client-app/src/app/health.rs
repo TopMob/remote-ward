@@ -67,12 +67,76 @@ pub(super) enum Status {
 const PROBE_AFTER: Duration = Duration::from_secs(5);
 const VIDEO_STALLED: Duration = Duration::from_secs(8);
 
+#[derive(Default, Debug, Clone, Copy)]
+pub(super) struct Progress {
+    pub at: Option<Instant>,
+    pub generation: u64,
+    pub video: bool,
+    pub assembled: u32,
+    pub inputs: u32,
+    pub decoded: u32,
+    pub presented: u32,
+    pub missing: u64,
+    pub nacks: u32,
+    pub skipped: u32,
+    pub waiting_idr: bool,
+    pub reference_gap: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Action {
+    None,
+    Snapshot,
+    WaitForRepair,
+    WaitForKeyframe,
+    ResetDecoder,
+    RecreateRenderer,
+}
+
+#[derive(Default)]
+pub(super) struct Visibility {
+    pub occluded: bool,
+    pub dxgi_occluded: bool,
+    pub resized: Option<Instant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum View {
+    Visible,
+    Hidden,
+    Resizing,
+}
+
+impl Visibility {
+    pub fn view(&self, now: Instant, minimized: bool) -> View {
+        if minimized || self.occluded || self.dxgi_occluded {
+            View::Hidden
+        } else if self
+            .resized
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(350))
+        {
+            View::Resizing
+        } else {
+            View::Visible
+        }
+    }
+}
+
+pub(super) type Diagnosis = (&'static str, &'static str);
+
 pub(super) struct Recovery {
     last_present: Instant,
     state: Status,
     deadline: Option<Instant>,
     epoch: u64,
     presented: bool,
+    next_request: Instant,
+    paused: Option<Instant>,
+    fresh_since: Option<Instant>,
+    decoder_tried: bool,
+    renderer_tried: bool,
+    present_error: Option<u64>,
+    diagnosis: Option<Diagnosis>,
 }
 
 impl Recovery {
@@ -83,6 +147,13 @@ impl Recovery {
             deadline: Some(now + EXPIRE_AFTER),
             epoch: 0,
             presented: false,
+            next_request: now,
+            paused: None,
+            fresh_since: None,
+            decoder_tried: false,
+            renderer_tried: false,
+            present_error: None,
+            diagnosis: None,
         }
     }
 
@@ -99,9 +170,10 @@ impl Recovery {
             return self.state;
         }
         if now.duration_since(last_pong) >= SUSPECT_AFTER {
-            self.deadline.get_or_insert(last_pong + EXPIRE_AFTER);
+            let link = last_pong + EXPIRE_AFTER;
+            self.deadline = Some(self.deadline.map_or(link, |d| d.min(link)));
             self.state = Status::Unreachable;
-        } else if self.state == Status::Live
+        } else if matches!(self.state, Status::Live | Status::Starting)
             && now.duration_since(self.last_present) >= VIDEO_STALLED
         {
             self.deadline = Some(self.last_present + EXPIRE_AFTER);
@@ -122,11 +194,193 @@ impl Recovery {
             || (self.state == Status::Live && now.duration_since(self.last_present) >= PROBE_AFTER)
     }
 
-    pub fn present(&mut self, epoch: u64, now: Instant) {
-        if epoch == self.epoch && self.state != Status::Expired {
-            self.last_present = now;
+    pub fn diagnosis(&self) -> Option<Diagnosis> {
+        self.diagnosis
+    }
+
+    pub fn present_failed(&mut self, generation: u64) {
+        self.present_error = Some(generation);
+    }
+
+    pub fn device_lost(&mut self, now: Instant) {
+        self.fresh_since = Some(now);
+        self.renderer_tried = true;
+        self.diagnosis = Some(("Потеряно устройство D3D11", "Перезапуск рендера"));
+    }
+
+    pub fn accepts_frame(&self, decoded: Instant, generation: u64, current: u64) -> bool {
+        !matches!(self.state, Status::Unreachable | Status::Expired)
+            && self.paused.is_none()
+            && generation == current
+            && self.fresh_since.is_none_or(|since| decoded >= since)
+    }
+
+    pub fn poll(
+        &mut self,
+        now: Instant,
+        last_pong: Instant,
+        generation: u64,
+        view: View,
+        progress: Progress,
+    ) -> Action {
+        let previous = self.state;
+        if view == View::Hidden
+            && now.duration_since(last_pong) < SUSPECT_AFTER
+            && matches!(
+                previous,
+                Status::Starting | Status::Live | Status::Refreshing
+            )
+        {
+            self.paused.get_or_insert(now);
+            return Action::None;
         }
-        if epoch == self.epoch && matches!(self.state, Status::Starting | Status::Refreshing) {
+        let resumed = if let Some(at) = self.paused.take() {
+            let pause = now.saturating_duration_since(at);
+            self.last_present += pause;
+            if let Some(deadline) = &mut self.deadline {
+                *deadline += pause;
+            }
+            self.next_request = now;
+            self.fresh_since = Some(now);
+            true
+        } else {
+            false
+        };
+        let status = self.tick(now, last_pong);
+        if status == Status::Unreachable {
+            self.diagnosis = Some(("Хост не отвечает", "Ожидаем восстановления связи"));
+            return Action::None;
+        }
+        if status == Status::Expired || view == View::Hidden {
+            return Action::None;
+        }
+        if status == Status::Refreshing && previous != status {
+            self.next_request = now;
+            self.fresh_since = Some(now);
+        }
+        if now < self.next_request || !(resumed || self.wants_snapshot(now)) {
+            return Action::None;
+        }
+        if view == View::Resizing && !resumed && previous != Status::Unreachable {
+            return Action::None;
+        }
+        self.next_request = now + PING_INTERVAL;
+        if previous == Status::Unreachable || resumed {
+            self.diagnosis = Some((
+                if resumed {
+                    "Окно снова видно"
+                } else {
+                    "Связь восстановлена"
+                },
+                "Запрошен свежий кадр",
+            ));
+            return Action::Snapshot;
+        }
+        if now.duration_since(self.last_present) < PROBE_AFTER {
+            return Action::Snapshot;
+        }
+        let first = self.fresh_since.is_none();
+        self.fresh_since.get_or_insert(now);
+        self.classify(now, generation, progress, first)
+    }
+
+    fn classify(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        progress: Progress,
+        first: bool,
+    ) -> Action {
+        let current = progress.generation == generation
+            && progress.at.is_some_and(|at| {
+                at >= self.last_present && now.saturating_duration_since(at) <= PING_INTERVAL * 2
+            });
+        if !current || progress.presented > 0 {
+            if !self.decoder_tried && !self.renderer_tried {
+                self.diagnosis = Some(("Нет свежей статистики видео", "Запрошен свежий кадр"));
+            }
+            return Action::Snapshot;
+        }
+        if progress.decoded > 0 {
+            if !self.renderer_tried {
+                self.renderer_tried = true;
+                let reason = if self.present_error == Some(generation) {
+                    "Ошибка вывода кадра (Present)"
+                } else {
+                    "Декодирование идёт, показ остановился"
+                };
+                self.diagnosis = Some((reason, "Перезапуск рендера и запрос ключевого кадра"));
+                return Action::RecreateRenderer;
+            }
+        } else if progress.waiting_idr {
+            if !self.decoder_tried && !self.renderer_tried {
+                let reason = if progress.skipped > 0 {
+                    "Истёк срок повтора фрагментов"
+                } else {
+                    "Нет опорного кадра"
+                };
+                self.diagnosis = Some((reason, "Ключевой кадр уже запрошен"));
+            }
+            return Action::WaitForKeyframe;
+        } else if (progress.inputs > 0 || progress.assembled > 0) && !progress.reference_gap {
+            if !self.decoder_tried && !self.renderer_tried {
+                self.decoder_tried = true;
+                self.diagnosis = Some((
+                    "Декодер не выдаёт изображение",
+                    "Сброс декодера и запрос ключевого кадра",
+                ));
+                return Action::ResetDecoder;
+            }
+        } else if !self.decoder_tried && !self.renderer_tried {
+            if progress.reference_gap {
+                self.diagnosis = Some(("Нет опорного кадра", "Запрошен ключевой кадр"));
+            } else if progress.video {
+                if progress.nacks > 0
+                    && progress.skipped == 0
+                    && self.state == Status::Live
+                    && first
+                {
+                    self.diagnosis = Some((
+                        "Кадр собран не полностью",
+                        "Запрошен повтор фрагментов (NACK)",
+                    ));
+                    return Action::WaitForRepair;
+                }
+                let reason = if progress.skipped > 0 {
+                    "Истёк срок повтора фрагментов"
+                } else if progress.missing > 0 {
+                    "Потеряны фрагменты видео"
+                } else {
+                    "Видеопакеты есть, кадр не собран"
+                };
+                self.diagnosis = Some((reason, "Запрошен ключевой кадр"));
+            } else {
+                self.diagnosis = Some((
+                    "Нет видеопакетов, экран мог быть неподвижен",
+                    "Запрошен свежий кадр",
+                ));
+            }
+        }
+        Action::Snapshot
+    }
+
+    pub fn present(&mut self, epoch: u64, now: Instant) {
+        if epoch != self.epoch
+            || matches!(self.state, Status::Unreachable | Status::Expired)
+            || self.paused.is_some()
+        {
+            return;
+        }
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            self.state = Status::Expired;
+            return;
+        }
+        self.last_present = now;
+        self.fresh_since = None;
+        self.decoder_tried = false;
+        self.renderer_tried = false;
+        self.present_error = None;
+        if matches!(self.state, Status::Starting | Status::Refreshing) {
             self.state = Status::Live;
             self.deadline = None;
             self.presented = true;
@@ -194,6 +448,9 @@ impl AutoReconnect {
         self.last_error.as_deref()
     }
 }
+
+#[cfg(test)]
+mod video_tests;
 
 #[cfg(test)]
 mod tests {

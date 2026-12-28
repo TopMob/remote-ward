@@ -142,7 +142,7 @@ pub(super) fn dispatch_decoded_output(
         } => {
             let _ = buf_pool_tx.try_send(buffer);
             frame_queue.push(StreamFrame {
-                queued_at: frame_queue.age.timestamp(),
+                queued_at: Instant::now(),
                 width,
                 height,
                 latency_us: decode_time_us,
@@ -161,7 +161,7 @@ pub(super) fn dispatch_decoded_output(
             decode_time_us,
         } => {
             frame_queue.push(StreamFrame {
-                queued_at: frame_queue.age.timestamp(),
+                queued_at: Instant::now(),
                 width,
                 height,
                 latency_us: decode_time_us,
@@ -1141,6 +1141,7 @@ pub(super) async fn spawn_streaming_pipeline(
             let mut need_idr = false;
             let mut active_epoch = 0;
             let mut window = ReceiveWindow::default();
+            let mut window_epoch = active_epoch;
             let mut previous_complete = None;
             let mut sequence_gaps = 0u64;
             let mut reads = MediaReads::default();
@@ -1239,6 +1240,22 @@ pub(super) async fn spawn_streaming_pipeline(
                         sample.jitter_ms = window.jitter_us / 1000.;
                     }
                     let repair_stats = reassembler.take_repair_stats();
+                    let inputs = raw_frame_queue_rx.inputs.swap(0, Ordering::Relaxed);
+                    *rx_metrics.progress.lock() = health::Progress {
+                        at: (window_epoch == active_epoch).then(Instant::now),
+                        generation: active_epoch,
+                        video: completed_reads.video_bytes > 0,
+                        assembled: completed_reads.assembled,
+                        inputs,
+                        decoded,
+                        presented,
+                        missing: packets_lost_window,
+                        nacks: nack_sent_window,
+                        skipped: repair_stats.skipped,
+                        waiting_idr: need_idr,
+                        reference_gap: order.gap_since.is_some(),
+                    };
+                    window_epoch = active_epoch;
                     let repaired_inputs = raw_frame_queue_rx
                         .repaired_inputs
                         .swap(0, Ordering::Relaxed);
@@ -1462,7 +1479,6 @@ pub(super) async fn spawn_streaming_pipeline(
         recovery_epoch,
         input_suspended,
         recovery: Recovery::new(now),
-        next_refresh_request: now,
         session_id,
         input_tx,
         control_tx: control_cmd_tx,

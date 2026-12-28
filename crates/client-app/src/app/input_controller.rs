@@ -109,6 +109,21 @@ impl HeldMouseButtons {
     }
 }
 
+fn remote_input(focused: bool, overlay: bool, live: bool, relative: bool) -> Option<bool> {
+    (focused && !overlay && live).then_some(relative)
+}
+
+#[test]
+fn hud_and_recovery_only_restore_capture_to_a_focused_live_session() {
+    for relative in [false, true] {
+        assert_eq!(remote_input(true, false, true, relative), Some(relative));
+        assert_eq!(remote_input(true, true, true, relative), None);
+        assert_eq!(remote_input(true, false, false, relative), None);
+        assert_eq!(remote_input(false, false, true, relative), None);
+        assert_eq!(remote_input(true, false, true, relative), Some(relative));
+    }
+}
+
 impl RemoteWardClientApp {
     pub(super) fn shortcut_failure(&mut self, error: String) {
         if self.shortcut_error.as_ref() != Some(&error) {
@@ -146,13 +161,18 @@ impl RemoteWardClientApp {
 
     pub(super) fn sync_stream_input(&mut self) {
         let focused = self.window.as_ref().is_some_and(Window::has_focus);
-        if let Some(session) = self
-            .session
-            .as_ref()
-            .filter(|s| focused && !self.launcher_ui.show_overlay && s.accepts_input())
-        {
+        let route = self.session.as_ref().and_then(|session| {
+            remote_input(
+                focused,
+                self.launcher_ui.show_overlay,
+                session.accepts_input(),
+                self.launcher_ui.relative_mouse,
+            )
+            .map(|capture| (session, capture))
+        });
+        if let Some((session, capture)) = route {
             self.keyboard.resume(&session.input_tx);
-            self.set_mouse_capture(self.launcher_ui.relative_mouse);
+            self.set_mouse_capture(capture);
         } else {
             self.keyboard.pause();
             self.set_mouse_capture(false);

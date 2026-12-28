@@ -222,6 +222,14 @@ impl RemoteWardClientApp {
         }
     }
 
+    pub(super) fn recreate_stream_renderer(&mut self) {
+        self.drop_session_gpu_frames();
+        self.renderer = None;
+        self.visibility.dxgi_occluded = false;
+        self.launcher_ui.decoder_probe = Arc::default();
+        self.try_recreate_renderer(true);
+    }
+
     pub(super) fn handle_renderer_error(
         &mut self,
         context: &str,
@@ -230,15 +238,15 @@ impl RemoteWardClientApp {
         self.suspend_video_input();
         let is_lost = self.renderer.as_ref().is_some_and(|r| r.is_device_lost());
         if is_lost {
+            if let Some(session) = self.session.as_mut() {
+                session.recovery.device_lost(Instant::now());
+            }
             tracing::warn!(
                 "Обнаружен сброс GPU устройства (DXGI_ERROR_DEVICE_REMOVED) в {}: {:?}",
                 context,
                 err
             );
-            self.drop_session_gpu_frames();
-            self.renderer = None;
-            self.launcher_ui.decoder_probe = Arc::default();
-            self.try_recreate_renderer(true);
+            self.recreate_stream_renderer();
             true
         } else {
             tracing::debug!("Ошибка D3D11 ({}): {:?}", context, err);
@@ -275,12 +283,21 @@ impl RemoteWardClientApp {
         }
 
         let present_res = match self.renderer.as_ref() {
-            Some(d3d11) => d3d11.present(),
+            Some(d3d11) => d3d11.submit(),
             None => return false,
         };
         match present_res {
-            Ok(presented) => presented,
+            Ok(result) => {
+                self.visibility.dxgi_occluded = result == crate::renderer::PresentResult::Occluded;
+                result == crate::renderer::PresentResult::Submitted
+            }
             Err(e) => {
+                self.visibility.dxgi_occluded = false;
+                if let Some(session) = &mut self.session {
+                    session
+                        .recovery
+                        .present_failed(session.recovery_epoch.load(Ordering::Acquire));
+                }
                 self.handle_renderer_error(context, &e);
                 false
             }
@@ -490,6 +507,8 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
         // #25: Перехватываем Ctrl+Shift+O, Esc (при открытом оверлее) и потерю фокуса ДО egui_winit_state,
         // чтобы виджеты egui не могли поглотить системные хоткеи HUD или оставить залипшие клавиши.
         match &event {
+            WindowEvent::Occluded(hidden) => self.visibility.occluded = *hidden,
+            WindowEvent::Resized(_) => self.visibility.resized = Some(Instant::now()),
             WindowEvent::ModifiersChanged(mods) => self.modifiers = mods.state(),
             WindowEvent::Focused(true) => self.sync_stream_input(),
             WindowEvent::Focused(false) => {
@@ -707,6 +726,17 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
             });
             return;
         }
+        if self.visibility.dxgi_occluded && !self.visibility.occluded {
+            if let Some(renderer) = &self.renderer {
+                match renderer.still_occluded() {
+                    Ok(hidden) => self.visibility.dxgi_occluded = hidden,
+                    Err(error) => {
+                        self.visibility.dxgi_occluded = false;
+                        self.handle_renderer_error("occlusion check", &error);
+                    }
+                }
+            }
+        }
         self.update_stream_health();
         self.maintain_keyboard_worker();
         if self.keyboard.take_monitor()
@@ -861,9 +891,11 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                 let mut drained = Vec::new();
                 session.frame_queue.drain_into(&mut drained);
                 for frame in drained {
-                    if session.recovery.status() == Status::Unreachable
-                        || frame.recovery_epoch != session.recovery_epoch.load(Ordering::Acquire)
-                    {
+                    if !session.recovery.accepts_frame(
+                        frame.queued_at,
+                        frame.recovery_epoch,
+                        session.recovery_epoch.load(Ordering::Acquire),
+                    ) {
                         if let StreamFrameData::Cpu { data } = frame.payload {
                             let _ = session.buf_pool_tx.try_send(data);
                         }
@@ -1020,13 +1052,15 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                 {
                     self.last_hud_present = Instant::now();
                     if drew_frame {
-                        self.frames_rendered += 1;
                         if let Some(session) = &mut self.session {
-                            if frame.recovery_epoch
-                                != session.recovery_epoch.load(Ordering::Acquire)
-                            {
+                            if !session.recovery.accepts_frame(
+                                frame.queued_at,
+                                frame.recovery_epoch,
+                                session.recovery_epoch.load(Ordering::Acquire),
+                            ) {
                                 return;
                             }
+                            self.frames_rendered += 1;
                             session.metrics.presented.fetch_add(1, Ordering::Relaxed);
                             if !session.recovery.has_presented() {
                                 let now = Instant::now();

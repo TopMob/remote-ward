@@ -65,7 +65,7 @@ pub enum StreamFrameData {
 }
 
 pub struct StreamFrame {
-    queued_at: Option<Instant>,
+    queued_at: Instant,
     pub width: u32,
     pub height: u32,
     pub latency_us: u64,
@@ -75,6 +75,7 @@ pub struct StreamFrame {
 
 #[derive(Default)]
 struct VideoMetrics {
+    progress: parking_lot::Mutex<health::Progress>,
     input_wait: parking_lot::Mutex<bench::Timings>,
     startup_us: AtomicU64,
     network: parking_lot::Mutex<crate::launcher::NetworkSample>,
@@ -163,7 +164,7 @@ impl DecodedFrameQueue {
         out.clear();
         let mut q = self.inner.lock();
         if let Some(oldest) = q.front() {
-            self.age.observe(oldest.queued_at);
+            self.age.observe(Some(oldest.queued_at));
         }
         out.extend(q.drain(..));
     }
@@ -280,6 +281,7 @@ impl DecodeOrder {
 
 type PendingInputs = core_transport::ReferenceQueue<(DecoderInput, Option<Instant>)>;
 struct RawFrameQueue {
+    inputs: AtomicU32,
     generation: Arc<AtomicU64>,
     repaired_inputs: AtomicU32,
     age: bench::QueueAge,
@@ -291,6 +293,7 @@ impl RawFrameQueue {
         Self {
             age: bench::QueueAge::new(),
             generation: Arc::new(AtomicU64::new(0)),
+            inputs: AtomicU32::new(0),
             repaired_inputs: AtomicU32::new(0),
             state: parking_lot::Mutex::new((core_transport::ReferenceQueue::new(capacity), false)),
             notify: parking_lot::Condvar::new(),
@@ -315,6 +318,7 @@ impl RawFrameQueue {
                 if item.recovery_epoch != self.generation.load(Ordering::Acquire) {
                     continue;
                 }
+                self.inputs.fetch_add(1, Ordering::Relaxed);
                 if item.frame.repaired {
                     self.repaired_inputs.fetch_add(1, Ordering::Relaxed);
                 }
@@ -437,7 +441,6 @@ pub struct StreamingSession {
     recovery_epoch: Arc<AtomicU64>,
     input_suspended: Arc<AtomicBool>,
     recovery: Recovery,
-    next_refresh_request: Instant,
     pub session_id: u64,
     pub input_tx: InputSender,
     pub control_tx: mpsc::UnboundedSender<ControlMessage>,
@@ -627,6 +630,7 @@ pub struct RemoteWardClientApp {
     hud_dirty: bool,
     pub host_handle: Option<HostHandle>,
     pub renderer: Option<crate::renderer::D3D11Renderer>,
+    visibility: health::Visibility,
     shortcuts: Option<shortcuts::ShortcutHook>,
     shortcut_retry: Option<Instant>,
     keyboard: Arc<shortcuts::Capture>,
@@ -699,6 +703,7 @@ impl RemoteWardClientApp {
             hud_dirty: false,
             host_handle: None,
             renderer: None,
+            visibility: Default::default(),
             shortcuts: None,
             shortcut_retry: None,
             keyboard: Arc::default(),
@@ -727,10 +732,14 @@ impl RemoteWardClientApp {
                 health::AutoReconnect::MAX_ATTEMPTS
             ));
         }
-        match self.session.as_ref()?.recovery.status() {
+        let recovery = &self.session.as_ref()?.recovery;
+        match recovery.status() {
             Status::Starting => Some("Ожидаем первый кадр…".into()),
             Status::Unreachable => Some("Хост не отвечает. Ожидаем восстановления связи…".into()),
-            Status::Refreshing => Some("Хост отвечает. Восстанавливаем видео…".into()),
+            Status::Refreshing => Some(recovery.diagnosis().map_or_else(
+                || "Хост отвечает. Восстанавливаем видео…".into(),
+                |(reason, action)| format!("{reason}.\n{action}"),
+            )),
             Status::Live | Status::Expired => None,
         }
     }
@@ -747,7 +756,17 @@ impl RemoteWardClientApp {
         session.expire_privacy_switch(now);
         let previous = session.recovery.status();
         let last_pong = session.heartbeat.lock().last_pong();
-        let status = session.recovery.tick(now, last_pong);
+        let minimized = self.window.as_ref().is_none_or(|window| {
+            let size = window.inner_size();
+            size.width == 0 || size.height == 0 || window.is_minimized() == Some(true)
+        });
+        let view = self.visibility.view(now, minimized);
+        let generation = session.recovery_epoch.load(Ordering::Acquire);
+        let progress = *session.metrics.progress.lock();
+        let action = session
+            .recovery
+            .poll(now, last_pong, generation, view, progress);
+        let status = session.recovery.status();
         if status != previous {
             tracing::info!(
                 session_id = session.session_id,
@@ -756,18 +775,15 @@ impl RemoteWardClientApp {
                 "stream health changed"
             );
         }
-        let release =
-            matches!(status, Status::Unreachable | Status::Refreshing) && previous == Status::Live;
-        if release {
-            session.input_suspended.store(true, Ordering::Release);
-        }
-        if status == Status::Refreshing && previous != status {
+        let release = (view == health::View::Hidden
+            || matches!(status, Status::Unreachable | Status::Refreshing)
+            || matches!(
+                action,
+                health::Action::ResetDecoder | health::Action::RecreateRenderer
+            ))
+            && !session.input_suspended.swap(true, Ordering::AcqRel);
+        if status == Status::Refreshing && previous == Status::Unreachable {
             session.recovery_epoch.fetch_add(1, Ordering::AcqRel);
-            session.next_refresh_request = now;
-        }
-        if session.recovery.wants_snapshot(now) && now >= session.next_refresh_request {
-            session.request_refresh();
-            session.next_refresh_request = now + health::PING_INTERVAL;
         }
         if status == Status::Expired {
             let error = if now.duration_since(last_pong) >= health::SUSPECT_AFTER {
@@ -776,9 +792,30 @@ impl RemoteWardClientApp {
                 "Хост отвечает, но видео не удалось восстановить."
             };
             self.begin_auto_reconnect(error.into());
+            return;
         } else if release {
             self.release_held_inputs();
             self.modifiers = Default::default();
+        }
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        match action {
+            health::Action::None
+            | health::Action::WaitForRepair
+            | health::Action::WaitForKeyframe => {}
+            health::Action::Snapshot => session.request_refresh(),
+            health::Action::ResetDecoder | health::Action::RecreateRenderer => {
+                if session.recovery_epoch.load(Ordering::Acquire) != generation {
+                    return;
+                }
+                tracing::info!(?action, generation, "recovering video");
+                if action == health::Action::ResetDecoder {
+                    session.reset_decoder(&self.launcher_ui.decoder_probe);
+                } else {
+                    self.recreate_stream_renderer();
+                }
+            }
         }
     }
 
@@ -796,6 +833,7 @@ impl RemoteWardClientApp {
         if notice.is_none() {
             if let Some(session) = &self.session {
                 let hud = &mut self.launcher_ui.hud;
+                hud.recovery = session.recovery.diagnosis();
                 if let Some(screens) = hud.probe() {
                     let _ = session.control_tx.send(ControlMessage::HudProbe {
                         session_id: session.session_id,
@@ -835,7 +873,7 @@ impl RemoteWardClientApp {
             }
             let full_output = self.egui_ctx.run(raw_input, |ctx| {
                 hud_action = if let Some(ref notice) = notice {
-                    self.launcher_ui.draw_stream_notice(ctx, notice)
+                    LauncherUI::draw_stream_notice(ctx, notice)
                 } else {
                     let ui = &mut self.launcher_ui;
                     ui.hud.draw(
@@ -1605,7 +1643,7 @@ mod receive_tests {
         let q = DecodedFrameQueue::new(2, pool_tx);
         for id in [1u32, 2, 3] {
             q.push(StreamFrame {
-                queued_at: None,
+                queued_at: Instant::now(),
                 width: id,
                 height: id,
                 latency_us: 0,

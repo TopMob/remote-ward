@@ -1,20 +1,17 @@
 use super::*;
 impl LauncherUI {
-    pub(crate) fn draw_stream_notice(
-        &mut self,
-        ctx: &egui::Context,
-        notice: &str,
-    ) -> LauncherAction {
+    pub(crate) fn draw_stream_notice(ctx: &egui::Context, notice: &str) -> LauncherAction {
         let mut action = LauncherAction::None;
         let painter = ctx.layer_painter(egui::LayerId::background());
         painter.rect_filled(ctx.screen_rect(), 0.0, Color32::from_black_alpha(140));
         egui::Area::new(egui::Id::new("stream_notice"))
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
+                ui.set_max_width((ctx.screen_rect().width() - 24.).clamp(120., 480.));
                 theme::banner(theme::ACCENT).show(ui, |ui| {
-                    ui.label(RichText::new(notice).size(16.0).strong());
+                    ui.add(egui::Label::new(RichText::new(notice).size(16.0).strong()).wrap());
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.button("Переподключиться").clicked() {
                             action = LauncherAction::Retry;
                         }
@@ -62,6 +59,7 @@ pub(crate) struct Hud {
     pub monitor: u32,
     pub gpu: bool,
     pub startup: Option<String>,
+    pub recovery: Option<(&'static str, &'static str)>,
     last_probe: Option<Instant>,
     last_devices: Option<Instant>,
     last_sample: Option<Instant>,
@@ -531,6 +529,15 @@ impl Hud {
     }
 
     fn diagnostics(&self, ui: &mut Ui) {
+        if let Some((reason, action)) = self.recovery {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Последнее восстановление видео").color(theme::ACCENT_TEXT),
+                )
+                .wrap(),
+            );
+            ui.add(egui::Label::new(format!("{reason}. {action}")).wrap());
+        }
         if self
             .details
             .updated
@@ -687,6 +694,10 @@ mod tests {
             (9.9, 9, 0.01, 9.9, MicState::Off, PrivacyDisplayState::Off)
         };
         hud.last_sample = None;
+        hud.recovery = full.then_some((
+            "Декодирование продолжается, но вывод кадров на экран остановился",
+            "Перезапуск рендера и запрос нового ключевого кадра",
+        ));
         hud.sample(
             rtt,
             fps,
@@ -742,6 +753,46 @@ mod tests {
             assert_eq!(hud.stats[3].contains("нет видеоданных"), video_kbps == 0);
         }
         assert_eq!(hud.metrics[3], "25 кбит/с");
+    }
+
+    #[test]
+    fn recovery_notice_wraps_and_keeps_keyboard_focus() {
+        let ctx = Context::default();
+        LauncherUI::setup_theme(&ctx);
+        for (width, scale) in [(320., 2.), (400., 1.5), (910., 1.)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 420.));
+            let draw = |events| {
+                let mut input = RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let _ = ctx.run(input, |ctx| {
+                    let action = LauncherUI::draw_stream_notice(ctx,
+                        "Декодирование продолжается, но вывод кадров на экран остановился.\nПерезапуск рендера и запрос нового ключевого кадра");
+                    assert!(matches!(action, LauncherAction::None));
+                });
+            };
+            draw(vec![]);
+            draw(vec![Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]);
+            draw(vec![]);
+            let rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new("stream_notice")))
+                .unwrap();
+            assert!(screen.contains_rect(rect), "{width} {scale} {rect:?}");
+            assert!(ctx.memory(|m| m.focused().is_some()));
+        }
     }
 
     #[test]

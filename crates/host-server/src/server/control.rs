@@ -1,5 +1,69 @@
 use super::supervisor::sync_injector_region_blocking;
 use super::*;
+#[derive(Default)]
+struct AutomaticRefresh {
+    last: Option<(u64, Instant)>,
+    clean: u8,
+}
+
+impl AutomaticRefresh {
+    fn requested(&mut self, sid: u64, now: Instant) {
+        self.last = Some((sid, now));
+        self.clean = 0;
+    }
+
+    fn observe(&mut self, sid: u64, now: Instant, wanted: bool, clean: bool) -> bool {
+        if self.last.is_some_and(|(previous, _)| previous != sid) {
+            *self = Self::default();
+        }
+        if wanted {
+            let allowed = self.last.is_none_or(|(_, at)| {
+                self.clean >= 3 && now.saturating_duration_since(at) >= Duration::from_millis(500)
+            });
+            if allowed {
+                self.requested(sid, now);
+            } else if self.clean < 3 {
+                self.clean = 0;
+            }
+            return allowed;
+        }
+        if self.clean < 3 {
+            self.clean = if clean { self.clean + 1 } else { 0 };
+        }
+        false
+    }
+}
+
+#[test]
+fn bandwidth_step_and_intermittent_loss_do_not_repeat_automatic_idr() {
+    let start = Instant::now();
+    let mut gate = AutomaticRefresh::default();
+    let mut cc = CongestionController::new(CongestionConfig {
+        initial_bitrate_kbps: 15_000,
+        max_bitrate_kbps: 15_000,
+        ..Default::default()
+    });
+    let mut requests = Vec::new();
+    let mut rates = Vec::new();
+    for i in 0..50 {
+        let now = start + Duration::from_secs(i);
+        let poor = (4..12).contains(&i) || (12..22).contains(&i) && i % 2 == 0 || i == 49;
+        let rtt = if poor { 60_000 } else { 10_000 };
+        let loss = if poor { 0.08 } else { 0.0 };
+        let rate = cc.update_feedback_with_packet_stats_at(rtt, loss, 0, 1000, now);
+        rates.push(rate);
+        if gate.observe(7, now, cc.take_keyframe_request(), !poor) {
+            requests.push(i);
+        }
+    }
+    assert_eq!(requests, [4, 49]);
+    assert!(rates[3..12].windows(2).all(|p| p[1] <= p[0]));
+    assert!(rates[48] > rates[11] && rates[48] <= 15_000);
+    assert!(gate.observe(8, start + Duration::from_secs(50), true, false));
+    gate.requested(9, start);
+    assert!(!gate.observe(9, start + Duration::from_secs(1), true, false));
+}
+
 pub(super) struct NackRequest {
     pub(super) queued: Instant,
     pub(super) session_id: u64,
@@ -163,8 +227,7 @@ impl RemoteWardHost {
             let mut clip_sid = 0;
             let mic_opening = Arc::new(AtomicU64::new(0));
             let mut mic_command = MicCommand::default();
-            const ABR_KEYFRAME_COOLDOWN: Duration = Duration::from_millis(500);
-            let mut last_abr_keyframe = Instant::now() - ABR_KEYFRAME_COOLDOWN;
+            let mut automatic_refresh = AutomaticRefresh::default();
             let expected_token = self.config.auth_token;
             tokio::spawn(async move {
                 let mut buf = [0u8; 4120];
@@ -503,6 +566,7 @@ impl RemoteWardHost {
                                     ControlMessage::RequestKeyframe { reason, .. }
                                         if is_authorized_session =>
                                     {
+                                        automatic_refresh.requested(active_sid, Instant::now());
                                         tracing::debug!(
                                             "Клиент запросил ключевой кадр: {}",
                                             reason
@@ -797,12 +861,17 @@ impl RemoteWardHost {
                                             .target_bitrate_kbps
                                             .store(new_bitrate, Ordering::SeqCst);
 
-                                        if want_keyframe
-                                            && last_abr_keyframe.elapsed() >= ABR_KEYFRAME_COOLDOWN
-                                        {
+                                        if automatic_refresh.observe(
+                                            active_sid,
+                                            Instant::now(),
+                                            want_keyframe,
+                                            sent_packets >= 50
+                                                && rtt_us != 0
+                                                && packet_loss_rate < 0.005
+                                                && nack_sent_count <= 2,
+                                        ) {
                                             state.force_keyframe.store(true, Ordering::SeqCst);
                                             state.keyframe_notify.notify_one();
-                                            last_abr_keyframe = Instant::now();
                                         }
                                     }
 
@@ -1085,6 +1154,7 @@ fn resize(
     let started = Instant::now();
     if let Err(error) = candidate.prepare(settings) {
         tracing::warn!(%error, ?size, "keeping current stream resolution");
+        return;
     } else {
         let mut slot = video.lock();
         let _guard = state.session_lifecycle_lock.lock();

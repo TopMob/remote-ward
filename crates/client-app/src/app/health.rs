@@ -1,4 +1,8 @@
 use std::collections::VecDeque;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 pub(super) const PING_INTERVAL: Duration =
@@ -125,6 +129,7 @@ impl Visibility {
 pub(super) type Diagnosis = (&'static str, &'static str);
 
 pub(super) struct Recovery {
+    live: Arc<AtomicBool>,
     last_present: Instant,
     state: Status,
     deadline: Option<Instant>,
@@ -142,6 +147,7 @@ pub(super) struct Recovery {
 impl Recovery {
     pub fn new(now: Instant) -> Self {
         Self {
+            live: Arc::default(),
             last_present: now,
             state: Status::Starting,
             deadline: Some(now + EXPIRE_AFTER),
@@ -161,6 +167,15 @@ impl Recovery {
         self.state
     }
 
+    pub fn live_signal(&self) -> Arc<AtomicBool> {
+        self.live.clone()
+    }
+
+    fn set_status(&mut self, status: Status) {
+        self.state = status;
+        self.live.store(status == Status::Live, Ordering::Release);
+    }
+
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -172,19 +187,19 @@ impl Recovery {
         if now.duration_since(last_pong) >= SUSPECT_AFTER {
             let link = last_pong + EXPIRE_AFTER;
             self.deadline = Some(self.deadline.map_or(link, |d| d.min(link)));
-            self.state = Status::Unreachable;
+            self.set_status(Status::Unreachable);
         } else if matches!(self.state, Status::Live | Status::Starting)
             && now.duration_since(self.last_present) >= VIDEO_STALLED
         {
             self.deadline = Some(self.last_present + EXPIRE_AFTER);
             self.epoch = self.epoch.wrapping_add(1);
-            self.state = Status::Refreshing;
+            self.set_status(Status::Refreshing);
         } else if self.state == Status::Unreachable {
             self.epoch = self.epoch.wrapping_add(1);
-            self.state = Status::Refreshing;
+            self.set_status(Status::Refreshing);
         }
         if self.deadline.is_some_and(|deadline| now >= deadline) {
-            self.state = Status::Expired;
+            self.set_status(Status::Expired);
         }
         self.state
     }
@@ -372,7 +387,7 @@ impl Recovery {
             return;
         }
         if self.deadline.is_some_and(|deadline| now >= deadline) {
-            self.state = Status::Expired;
+            self.set_status(Status::Expired);
             return;
         }
         self.last_present = now;
@@ -381,7 +396,7 @@ impl Recovery {
         self.renderer_tried = false;
         self.present_error = None;
         if matches!(self.state, Status::Starting | Status::Refreshing) {
-            self.state = Status::Live;
+            self.set_status(Status::Live);
             self.deadline = None;
             self.presented = true;
         }

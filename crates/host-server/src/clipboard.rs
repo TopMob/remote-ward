@@ -97,6 +97,18 @@ impl SharedExchange {
         active: impl Fn() -> bool + Send + 'static,
         budget: impl Fn(bool) -> (u32, bool) + Send + 'static,
     ) -> Self {
+        Self::start_with_access(socket, addr, session_id, files, active, || true, budget)
+    }
+
+    pub fn start_with_access(
+        socket: Arc<Control>,
+        addr: SocketAddr,
+        session_id: u64,
+        files: bool,
+        active: impl Fn() -> bool + Send + 'static,
+        allow_new: impl Fn() -> bool + Send + 'static,
+        budget: impl Fn(bool) -> (u32, bool) + Send + 'static,
+    ) -> Self {
         let runtime = tokio::runtime::Handle::current();
         let (tx, rx) = mpsc::sync_channel(128);
         let progress = Arc::new(Progress::default());
@@ -161,13 +173,18 @@ impl SharedExchange {
                     {
                         scan = now + Duration::from_millis(500);
                         if let Some(seq) = seq_num().filter(|n| Some(*n) != state.local) {
-                            if let Some(snapshot) = payload::snapshot(
-                                seq,
-                                worker.files.load(Ordering::Acquire),
-                                state.marker,
-                            ) {
+                            let snapshot = if allow_new() {
+                                payload::snapshot(
+                                    seq,
+                                    worker.files.load(Ordering::Acquire),
+                                    state.marker,
+                                )
+                            } else {
+                                Some(Snapshot::Unsupported)
+                            };
+                            if let Some(snapshot) = snapshot {
                                 state.observe(seq, snapshot, &worker, files, &send, || {
-                                    seq_num() == Some(seq) && live()
+                                    seq_num() == Some(seq) && live() && allow_new()
                                 });
                             }
                         }
@@ -206,6 +223,20 @@ impl SharedExchange {
                             }
                             _ if state.peer.is_none() => {}
                             Packet::Data { meta, index, bytes } => {
+                                if !state.accepts_data(meta.id, allow_new()) {
+                                    if meta.id >= state.seen {
+                                        state.seen = meta.id;
+                                        state.finished = (meta.id, false);
+                                        if state.rx.take().is_some() {
+                                            worker.set(Status::Cancelled);
+                                        }
+                                    }
+                                    send(Packet::Done {
+                                        id: meta.id,
+                                        accepted: false,
+                                    });
+                                    continue;
+                                }
                                 state.receive(meta, index, &bytes, &worker, &live, &send);
                                 ack = true;
                             }
@@ -280,6 +311,10 @@ struct Exchange {
 }
 
 impl Exchange {
+    fn accepts_data(&self, id: u64, allow_new: bool) -> bool {
+        allow_new || id <= self.finished.0 || self.rx.as_ref().is_some_and(|r| r.meta.id == id)
+    }
+
     fn observe(
         &mut self,
         seq: NonZeroU32,
@@ -451,6 +486,29 @@ impl Exchange {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn background_transfer_keeps_its_progress_and_rejects_new_copies() {
+        let (meta, bytes) = payload::pack(Kind::Files, vec![37; 3000], 7, 0).unwrap();
+        let mut rx = Incoming::new(meta, Instant::now());
+        assert!(!rx.push(0, &bytes[..transfer::CHUNK], Instant::now()));
+        let mut state = Exchange {
+            rx: Some(rx),
+            ..Default::default()
+        };
+        assert!(state.accepts_data(7, false));
+        assert!(!state.accepts_data(8, false));
+        assert!(state.accepts_data(8, true));
+        let rx = state.rx.as_mut().unwrap();
+        assert_eq!(rx.percent(), 33);
+        for (index, chunk) in bytes.chunks(transfer::CHUNK).enumerate().skip(1) {
+            rx.push(index, chunk, Instant::now());
+        }
+        assert_eq!(rx.percent(), 100);
+        assert_eq!(rx.bytes, bytes);
+        state.abort(&|_| {});
+        assert!(state.rx.is_none());
+        assert!(!state.accepts_data(8, false));
+    }
     #[test]
     fn received_copy_survives_repeated_notifications_without_echo() {
         for kind in [Kind::Text, Kind::Dib, Kind::DibV5, Kind::Files] {

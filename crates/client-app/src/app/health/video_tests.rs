@@ -179,6 +179,24 @@ fn renderer_recovery_requires_visible_window_and_new_frames() {
 }
 
 #[test]
+fn clipboard_lifetime_survives_minimize_but_not_link_loss() {
+    let start = Instant::now();
+    let mut r = Recovery::new(start);
+    let live = r.live_signal();
+    assert!(!live.load(Ordering::Acquire));
+    r.present(0, start);
+    for i in 1..=30 {
+        let now = start + Duration::from_secs(i);
+        r.poll(now, now, 7, View::Hidden, sample(now));
+        assert!(live.load(Ordering::Acquire));
+        assert!(!r.accepts_frame(now, 7, 7));
+    }
+    let last = start + Duration::from_secs(30);
+    r.poll(last + SUSPECT_AFTER, last, 7, View::Hidden, sample(last));
+    assert!(!live.load(Ordering::Acquire));
+}
+
+#[test]
 fn hidden_display_pauses_video_but_not_heartbeat() {
     let t = Instant::now();
     for (minimized, occluded, dxgi_occluded) in [

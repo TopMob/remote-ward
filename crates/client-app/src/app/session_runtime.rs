@@ -652,6 +652,7 @@ pub(super) async fn spawn_streaming_pipeline(
     let recovery_epoch = raw_frame_queue.generation.clone();
     let format_generation = recovery_epoch.clone();
     let input_suspended = Arc::new(AtomicBool::new(true));
+    let recovery = Recovery::new(now);
     let input_suspended_ctrl = Arc::clone(&input_suspended);
     let disconnect_reason = Arc::new(parking_lot::Mutex::new(None::<String>));
     let disconnect_reason_ctrl = Arc::clone(&disconnect_reason);
@@ -675,14 +676,14 @@ pub(super) async fn spawn_streaming_pipeline(
         let rtt = current_rtt_us.clone();
         let stats = metrics.clone();
         let outbound = control_socket.clone();
-        host_server::clipboard::SharedExchange::start(
+        let live = recovery.live_signal();
+        host_server::clipboard::SharedExchange::start_with_access(
             control_socket.clone(),
             host_ctrl_addr,
             session_id,
             config.clipboard_files,
-            move || {
-                running.load(Ordering::Acquire) && !input_suspended_ctrl.load(Ordering::Acquire)
-            },
+            move || running.load(Ordering::Acquire) && live.load(Ordering::Acquire),
+            move || !input_suspended_ctrl.load(Ordering::Acquire),
             move |_| {
                 let slow = rtt.load(Ordering::Relaxed) > 80_000
                     || stats.network.lock().missing > 0
@@ -1478,7 +1479,7 @@ pub(super) async fn spawn_streaming_pipeline(
         heartbeat,
         recovery_epoch,
         input_suspended,
-        recovery: Recovery::new(now),
+        recovery,
         session_id,
         input_tx,
         control_tx: control_cmd_tx,

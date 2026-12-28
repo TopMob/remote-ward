@@ -1,7 +1,7 @@
 use super::{Meta, Packet};
 use std::time::{Duration, Instant};
 
-const CHUNK: usize = 1080;
+pub(super) const CHUNK: usize = 1080;
 const WINDOW: usize = 64;
 const WIRE_BITS: u64 = 1280 * 8;
 

@@ -32,6 +32,13 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const TRAY_ID: u32 = 1;
 const SUBCLASS_ID: usize = 0x524D57;
 
+fn instance_sddl(user_sid: &str) -> Vec<u16> {
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user_sid})S:(ML;;NW;;;ME)")
+        .encode_utf16()
+        .chain([0])
+        .collect()
+}
+
 pub struct Instance(HANDLE);
 
 impl Instance {
@@ -40,10 +47,12 @@ impl Instance {
             Foundation::{LocalFree, HLOCAL},
             Security::{Authorization::*, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES},
         };
+        let user_sid = crate::elevation::current_user_sid()?;
+        let sddl = instance_sddl(&user_sid);
         let (handle, duplicate) = unsafe {
             let mut sd = PSECURITY_DESCRIPTOR::default();
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                w!("D:P(A;;GA;;;SY)(A;;GA;;;OW)S:(ML;;NW;;;ME)"),
+                PCWSTR(sddl.as_ptr()),
                 SDDL_REVISION_1,
                 &mut sd,
                 None,
@@ -341,6 +350,33 @@ impl Drop for Popup {
     fn drop(&mut self) {
         unsafe {
             let _ = DestroyMenu(self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::PSECURITY_DESCRIPTOR;
+
+    #[test]
+    fn instance_mutex_sddl_is_valid_for_current_user() {
+        let sid = crate::elevation::current_user_sid().unwrap();
+        let sddl = instance_sddl(&sid);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .expect("SDDL must parse");
+            let _ = LocalFree(HLOCAL(sd.0));
         }
     }
 }

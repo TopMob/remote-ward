@@ -1213,13 +1213,48 @@ pub async fn run_client(
 }
 
 pub async fn launch_from_args() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use crate::launch_options::{parse, Launch};
+    use crate::launch_options::{parse_with_options, Launch};
 
-    let launch = parse(std::env::args_os().skip(1))?;
-    let Some(_instance) = tray::Instance::acquire(matches!(&launch, Launch::Manual(_)))? else {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let parsed = parse_with_options(raw_args.iter().cloned())?;
+    let activate = matches!(&parsed.launch, Launch::Manual(_));
+    let Some(instance) = tray::Instance::acquire(activate)? else {
         return Ok(());
     };
-    match launch {
+    let mut elevation_warning = None;
+    let _instance = if !parsed.no_elevate && !crate::elevation::is_elevated() {
+        let cwd = std::env::current_dir().ok();
+        drop(instance);
+        match crate::elevation::relaunch_elevated(&raw_args, cwd.as_deref()) {
+            Ok(()) => {
+                tracing::info!("Перезапуск Remote-Ward от имени администратора...");
+                return Ok(());
+            }
+            Err(err) => {
+                let message = match err {
+                    crate::elevation::RelaunchError::Cancelled => {
+                        "Запуск от имени администратора отменён. Окна с повышенными правами могут не реагировать на ввод.".to_owned()
+                    }
+                    crate::elevation::RelaunchError::Failed(details) => {
+                        format!("Не удалось перезапустить Remote-Ward от имени администратора: {details}. Окна с повышенными правами могут не реагировать на ввод.")
+                    }
+                };
+                tracing::warn!("{message}");
+                elevation_warning = Some(message);
+                match tray::Instance::acquire(activate)? {
+                    Some(guard) => guard,
+                    None => return Ok(()),
+                }
+            }
+        }
+    } else {
+        instance
+    };
+    let combine_error = |primary: String, extra: Option<String>| match extra {
+        Some(extra) => format!("{primary}\n{extra}"),
+        None => primary,
+    };
+    match parsed.launch {
         Launch::Manual(host) => {
             let mut config = AppConfig::load().inspect_err(|_| {
                 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
@@ -1235,7 +1270,7 @@ pub async fn launch_from_args() -> Result<(), Box<dyn std::error::Error + Send +
                     config.record_ip(host);
                 }
             }
-            run_client_inner(config, false, None)
+            run_client_inner(config, false, elevation_warning)
         }
         Launch::Auto(dir) => {
             if let Err(error) = std::env::set_current_dir(&dir) {
@@ -1245,22 +1280,24 @@ pub async fn launch_from_args() -> Result<(), Box<dyn std::error::Error + Send +
                 return run_client_inner(
                     AppConfig::default(),
                     false,
-                    Some(format!(
-                        "Не удалось открыть папку настроек автозапуска: {error}"
+                    Some(combine_error(
+                        format!("Не удалось открыть папку настроек автозапуска: {error}"),
+                        elevation_warning,
                     )),
                 );
             }
             let config = AppConfig::load()?;
             if matches!(windows_startup::status(), Ok(Registration::Current)) {
-                run_client_inner(config, true, None)
+                run_client_inner(config, true, elevation_warning)
             } else {
                 run_client_inner(
                     config,
                     false,
-                    Some(
+                    Some(combine_error(
                         "Автозапуск для этой копии Remote-Ward не подтверждён. Хост не запускался."
                             .into(),
-                    ),
+                        elevation_warning,
+                    )),
                 )
             }
         }

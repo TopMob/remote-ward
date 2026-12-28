@@ -4,6 +4,7 @@ pub mod config;
 pub mod decoder;
 pub mod discovery;
 pub mod egui_painter;
+mod elevation;
 pub mod input_mapper;
 mod launch_options;
 pub mod launcher;

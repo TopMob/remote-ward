@@ -56,12 +56,12 @@ try {
     $env:APPDATA = $sandbox
     Assert-PrepareLaunch 0
 
-    $debug = Start-Process "$root\$target\debug\client-app.exe" -WorkingDirectory $sandbox -WindowStyle Hidden -PassThru
+    $debug = Start-Process "$root\$target\debug\client-app.exe" -ArgumentList '--no-elevate' -WorkingDirectory $sandbox -WindowStyle Hidden -PassThru
     $clients += $debug
     Wait-LauncherWindow $debug 'RemoteWard.Launcher.Window.Debug.v1' $true
     Assert-PrepareLaunch 0
 
-    $first = Start-Process $release -WorkingDirectory $sandbox -WindowStyle Hidden -PassThru
+    $first = Start-Process $release -ArgumentList '--no-elevate' -WorkingDirectory $sandbox -WindowStyle Hidden -PassThru
     $clients += $first
     Wait-LauncherWindow $first 'RemoteWard.Launcher.Window.v1' $true
     if ($first.MainModule.FileVersionInfo.FileDescription -cne 'Remote Ward') {
@@ -71,7 +71,7 @@ try {
     if (!$first.CloseMainWindow()) { throw 'Cannot hide release in the tray' }
     Wait-LauncherWindow $first 'RemoteWard.Launcher.Window.v1' $false
 
-    $second = Start-Process "$root\$target\release\client-app.exe" -WorkingDirectory $sandbox -WindowStyle Hidden -PassThru
+    $second = Start-Process "$root\$target\release\client-app.exe" -ArgumentList '--no-elevate' -WorkingDirectory $sandbox -WindowStyle Hidden -PassThru
     $clients += $second
     if (!$second.WaitForExit(10000) -or $second.ExitCode -ne 0) { throw 'Duplicate release did not exit cleanly' }
     Wait-LauncherWindow $first 'RemoteWard.Launcher.Window.v1' $true

@@ -1,8 +1,10 @@
 use crate::{processor::Processor, InputFormat};
+mod selection;
 use crate::{
     session::Session, worker::Worker, EncodeError, EncoderFactory, FrameInfo, Output, Settings,
 };
 use core_protocol::{StreamSize, VideoCodec};
+use selection::{Backend, Probe};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
@@ -86,7 +88,9 @@ pub struct Pipeline {
     cadence: Cadence,
     limit: StreamSize,
     source_epoch: u64,
-    factories: Vec<Arc<dyn EncoderFactory>>,
+    factories: Vec<(Backend, Arc<dyn EncoderFactory>)>,
+    probe: Option<Arc<Probe>>,
+    selected: Option<(Backend, Option<i64>)>,
     // Field drop order is significant: `active` drops first so NVENC unregisters
     // all cached surfaces while `last_frame` and `source` (device) remain live.
     active: Option<(VideoCodec, Execution)>,
@@ -104,6 +108,7 @@ impl Default for Pipeline {
             std::env::var("REMOTE_WARD_ENCODE_WORKER").as_deref() != Ok("0"),
         );
         use crate::MftFactory;
+        pipeline.factories[0].0 = Backend::Nvenc;
         let mode = std::env::var("REMOTE_WARD_ENCODER");
         if matches!(mode.as_deref(), Ok("mft" | "software")) {
             pipeline.factories.clear();
@@ -111,11 +116,17 @@ impl Default for Pipeline {
         if mode.as_deref() != Ok("nvenc") {
             if mode.as_deref() != Ok("software") {
                 if std::env::var("REMOTE_WARD_MFT_D3D11").as_deref() == Ok("1") {
-                    pipeline.add_fallback(Box::new(MftFactory::Dxgi));
+                    pipeline
+                        .factories
+                        .push((Backend::Dxgi, Arc::new(MftFactory::Dxgi)));
                 }
-                pipeline.add_fallback(Box::new(MftFactory::Hardware));
+                pipeline
+                    .factories
+                    .push((Backend::Hardware, Arc::new(MftFactory::Hardware)));
             }
-            pipeline.add_fallback(Box::new(MftFactory::Software));
+            pipeline
+                .factories
+                .push((Backend::Software, Arc::new(MftFactory::Software)));
         }
         pipeline.native_nv12 = true;
         pipeline
@@ -128,7 +139,9 @@ impl Pipeline {
             cadence: Cadence::default(),
             limit: StreamSize::Native,
             source_epoch: 0,
-            factories: vec![factory.into()],
+            factories: vec![(Backend::Custom, factory.into())],
+            probe: None,
+            selected: None,
             active: None,
             last_frame: None,
             source: None,
@@ -138,7 +151,7 @@ impl Pipeline {
         }
     }
     pub fn add_fallback(&mut self, factory: Box<dyn EncoderFactory>) {
-        self.factories.push(factory.into());
+        self.factories.push((Backend::Custom, factory.into()));
     }
     pub fn is_threaded(&self) -> bool {
         self.threaded
@@ -158,18 +171,27 @@ impl Pipeline {
     }
 
     pub fn idle(&mut self) {
+        self.selected = None;
         self.cadence = Cadence::default();
         self.active = None;
         self.retry = None;
     }
     pub fn reset(&mut self) {
+        if let Some(probe) = self.probe.take() {
+            probe.invalidate();
+        }
         self.idle();
         self.source_epoch = self.source_epoch.wrapping_add(1);
         self.last_frame = None;
         self.source = None;
     }
     pub fn candidate(&self, limit: StreamSize) -> Self {
+        if let Some(probe) = &self.probe {
+            probe.cancel();
+        }
         Self {
+            probe: self.probe.clone(),
+            selected: None,
             cadence: Cadence::default(),
             source_epoch: self.source_epoch,
             factories: self.factories.clone(),
@@ -196,6 +218,7 @@ impl Pipeline {
             worker.retire();
         }
         std::mem::swap(&mut self.active, &mut candidate.active);
+        std::mem::swap(&mut self.selected, &mut candidate.selected);
         self.limit = candidate.limit;
         self.retry = None;
         self.cadence = Cadence::default();
@@ -289,6 +312,17 @@ impl Pipeline {
     }
 
     pub fn prepare(&mut self, settings: Settings) -> Result<(), EncodeError> {
+        self.prepare_while(settings, || true)
+    }
+
+    pub fn prepare_while(
+        &mut self,
+        settings: Settings,
+        current: impl Fn() -> bool,
+    ) -> Result<(), EncodeError> {
+        if !current() {
+            return Err(EncodeError::Busy);
+        }
         if self.codec() == Some(settings.codec) {
             return Ok(());
         }
@@ -299,12 +333,19 @@ impl Pipeline {
             return Err(EncodeError::Busy);
         }
         let (device, size, reusable) = self.source.as_ref().ok_or(EncodeError::DeviceLost)?;
+        if let Some(probe) = &self.probe {
+            probe.cancel();
+        }
         self.active = None;
+        self.selected = None;
         let dst = self.limit.fit(*size);
         let processor = if self.native_nv12 || dst != *size {
             match Processor::new(device, *size, dst, settings.fps) {
                 Ok(p) => Some(p),
                 Err(err) => {
+                    if let Some(probe) = &self.probe {
+                        probe.invalidate();
+                    }
                     self.retry = Some((settings.codec, Instant::now() + Duration::from_secs(2)));
                     return Err(err);
                 }
@@ -318,10 +359,17 @@ impl Pipeline {
             InputFormat::Bgra
         };
         let mut failure = EncodeError::EncoderNotFound(settings.codec);
-        let backend = self.factories.iter().find_map(|factory| {
+        let backend = self.factories.iter().find_map(|(kind, factory)| {
+            if !current() {
+                failure = EncodeError::Busy;
+                return None;
+            }
             let candidate = factory
                 .open(device, dst, format, settings)
                 .and_then(|mut encoder| {
+                    if !current() {
+                        return Err(EncodeError::Busy);
+                    }
                     // A successful open does not prove registration or bitstream output.
                     // Keep the scaled surface registered, release the native test texture.
                     let native;
@@ -335,15 +383,33 @@ impl Pipeline {
                     let mut probe = Vec::new();
                     let (keyframe, _) =
                         encoder.encode(surface, true, processor.is_some(), &mut probe)?;
-                    if !keyframe || probe.is_empty() {
+                    if !keyframe
+                        || probe.is_empty()
+                        || (*kind != Backend::Custom
+                            && !crate::nvenc::has_refresh_headers(settings.codec, &probe))
+                    {
                         return Err(EncodeError::Unsupported("incomplete encoder refresh"));
                     }
                     Ok(encoder)
                 });
             match candidate {
-                Ok(encoder) => Some(encoder),
+                Ok(_) if !current() => {
+                    failure = EncodeError::Busy;
+                    None
+                }
+                Ok(encoder) => {
+                    let identity = (*kind, encoder.adapter_luid());
+                    self.selected = Some(identity);
+                    if let Some(probe) = &self.probe {
+                        probe.verify(device, *size, dst, *reusable, settings, identity);
+                    }
+                    Some(encoder)
+                }
                 Err(error) => {
-                    tracing::debug!(?format, %error, "encoder candidate unavailable");
+                    if let Some(probe) = &self.probe {
+                        probe.reject(*kind, &error);
+                    }
+                    tracing::debug!(?kind, ?format, %error, "encoder candidate unavailable");
                     failure = error;
                     None
                 }
@@ -435,6 +501,9 @@ impl Pipeline {
         };
         if let Err(ref error) = result {
             if !matches!(error, EncodeError::Busy) {
+                if let Some(probe) = &self.probe {
+                    probe.invalidate();
+                }
                 self.active = None;
                 self.retry = Some((
                     info.settings.codec,
@@ -481,6 +550,9 @@ impl Pipeline {
         };
         if let Err(ref error) = result {
             if !matches!(error, EncodeError::Busy) {
+                if let Some(probe) = &self.probe {
+                    probe.invalidate();
+                }
                 self.active = None;
                 self.retry = Some((
                     info.settings.codec,

@@ -4,7 +4,7 @@ use crate::{EncodeError, Encoder, EncoderFactory, InputFormat, Settings};
 use core_protocol::VideoCodec;
 use std::{
     mem::ManuallyDrop,
-    sync::mpsc,
+    sync::{mpsc, Arc, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -49,6 +49,7 @@ impl Drop for WorkerPermit {
     }
 }
 struct Handle {
+    adapter: Arc<OnceLock<i64>>,
     tx: Option<mpsc::SyncSender<Request>>,
     rx: mpsc::Receiver<Answer>,
     worker: Option<thread::JoinHandle<()>>,
@@ -103,6 +104,8 @@ impl EncoderFactory for Factory {
         let mode = *self;
         let hardware = mode != Factory::Software;
         let permit = WorkerPermit::acquire()?;
+        let adapter = Arc::new(OnceLock::new());
+        let selected = adapter.clone();
         let worker = thread::Builder::new()
             .name("mft-h264".into())
             .spawn(move || {
@@ -111,6 +114,9 @@ impl EncoderFactory for Factory {
                     let _mf = Runtime::new()?;
                     let dxgi = (mode == Factory::Dxgi).then_some(&device);
                     let mut codec = Transform::open(hardware, size, settings, dxgi)?;
+                    if let Some(luid) = codec.adapter {
+                        let _ = selected.set(luid);
+                    }
                     let mut profile = std::env::var("REMOTE_WARD_MFT_PROFILE")
                         .is_ok_and(|v| v == "1")
                         .then(|| Vec::with_capacity(60));
@@ -226,6 +232,7 @@ impl EncoderFactory for Factory {
             })
             .map_err(EncodeError::WorkerStart)?;
         Ok(Box::new(Handle {
+            adapter,
             tx: Some(tx),
             rx,
             worker: Some(worker),
@@ -234,6 +241,10 @@ impl EncoderFactory for Factory {
     }
 }
 impl Encoder<ID3D11Texture2D> for Handle {
+    fn adapter_luid(&self) -> Option<i64> {
+        self.adapter.get().copied()
+    }
+
     fn reconfigure(&mut self, s: Settings) -> Result<()> {
         validate_settings(s)?;
         self.settings = s;
@@ -326,6 +337,7 @@ fn hardware_transforms() -> Result<Vec<IMFActivate>> {
     }
 }
 struct Transform {
+    adapter: Option<i64>,
     transform: IMFTransform,
     _manager: Option<IMFDXGIDeviceManager>,
     api: ICodecAPI,
@@ -353,7 +365,16 @@ impl Transform {
                 unsafe {
                     if let Ok(transform) = activation.ActivateObject::<IMFTransform>() {
                         let _ = activation.DetachObject();
-                        if let Ok(codec) = Self::configure(transform, size, settings, device) {
+                        if let Ok(mut codec) = Self::configure(transform, size, settings, device) {
+                            let mut bytes = [0; 8];
+                            let mut written = 0;
+                            if activation
+                                .GetBlob(&MFT_ENUM_ADAPTER_LUID, &mut bytes, Some(&mut written))
+                                .is_ok()
+                                && written == 8
+                            {
+                                codec.adapter = Some(i64::from_le_bytes(bytes));
+                            }
                             return Ok(codec);
                         }
                     }
@@ -426,6 +447,7 @@ impl Transform {
             let mut input_info = MFT_INPUT_STREAM_INFO::default();
             t.GetInputStreamInfo(input[0], &mut input_info)?;
             Ok(Self {
+                adapter: None,
                 size: ((size.0 as u64) << 32) | size.1 as u64,
                 input_size: size.0 * size.1 * 3 / 2,
                 input_info,

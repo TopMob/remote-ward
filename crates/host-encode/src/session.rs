@@ -49,6 +49,9 @@ pub type Output = Arc<dyn Fn(AccessUnit<'_>) -> bool + Send + Sync>;
 /// A blocking backend owns its resources until encode returns. A backend
 /// with deferred completion must retain its own input until the driver releases it.
 pub trait Encoder<T>: Send {
+    fn adapter_luid(&self) -> Option<i64> {
+        None
+    }
     fn reconfigure(&mut self, settings: Settings) -> Result<(), EncodeError>;
     fn encode(
         &mut self,

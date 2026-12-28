@@ -1,5 +1,7 @@
 pub mod bandwidth;
 pub mod congestion;
+mod egress;
+pub use egress::Traffic;
 pub mod nack;
 pub mod pacer;
 pub mod reassembler;

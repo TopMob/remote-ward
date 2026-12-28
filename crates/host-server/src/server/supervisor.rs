@@ -1194,10 +1194,7 @@ pub(super) fn video_budget(state: &ServerState) -> u32 {
 }
 
 pub(super) fn media_budget(state: &ServerState) -> u32 {
-    let audio = crate::audio::reserve_kbps(
-        state.host_audio_enabled.load(Ordering::Relaxed),
-        state.virtual_mic.lock().is_some(),
-    );
+    let audio = crate::audio::reserve_kbps(state.host_audio_enabled.load(Ordering::Relaxed), false);
     state
         .target_bitrate_kbps
         .load(Ordering::Relaxed)

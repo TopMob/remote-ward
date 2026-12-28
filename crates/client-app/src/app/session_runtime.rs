@@ -622,6 +622,7 @@ pub(super) async fn spawn_streaming_pipeline(
     let _ = frame_queue.proxy.set(proxy);
     let session_id = server_hello.session_id;
     control_socket.activate(host_ctrl_addr, session_id);
+    control_socket.set_outbound_rate(target_bitrate.min(3_000));
     tracing::info!(session_id,codec=?server_hello.selected_codec,width=server_hello.width,height=server_hello.height,fps=server_hello.target_fps,"decoder ready");
     let host_video_addr = SocketAddr::new(host_ctrl_addr.ip(), server_hello.video_port);
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
@@ -673,6 +674,7 @@ pub(super) async fn spawn_streaming_pipeline(
         let running = is_running.clone();
         let rtt = current_rtt_us.clone();
         let stats = metrics.clone();
+        let outbound = control_socket.clone();
         host_server::clipboard::SharedExchange::start(
             control_socket.clone(),
             host_ctrl_addr,
@@ -682,7 +684,9 @@ pub(super) async fn spawn_streaming_pipeline(
                 running.load(Ordering::Acquire) && !input_suspended_ctrl.load(Ordering::Acquire)
             },
             move |_| {
-                let slow = rtt.load(Ordering::Relaxed) > 80_000 || stats.network.lock().missing > 0;
+                let slow = rtt.load(Ordering::Relaxed) > 80_000
+                    || stats.network.lock().missing > 0
+                    || outbound.outbound_delay() >= Duration::from_millis(30);
                 let available = target_bitrate
                     .min(3_000)
                     .saturating_sub(host_server::audio::MIC_WIRE_KBPS);

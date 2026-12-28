@@ -473,6 +473,7 @@ impl RemoteWardHost {
 
                                             if state.session_id.load(Ordering::Acquire) != new_sid {return;}
                                             paced_sender_ctrl.set_target_fps(negotiated_fps);
+                                            socket.set_outbound_rate(state.target_bitrate_kbps.load(Ordering::Acquire));
 
                                             let response = ControlMessage::ServerHello(ServerHello {
                                                 server_name: "remote-ward-host".into(),
@@ -552,6 +553,7 @@ impl RemoteWardHost {
                                             clip_sid = active_sid;
                                             let owner = state.clone();
                                             let congested = slow.clone();
+                                            let outbound = socket.clone();
                                             let budget = state.clone();
                                             clip = Some(crate::clipboard::SharedExchange::start(
                                                 socket.clone(),
@@ -564,7 +566,9 @@ impl RemoteWardHost {
                                                             == active_sid
                                                 },
                                                 move |sending| {
-                                                    let slow = congested.load(Ordering::Relaxed);
+                                                    let slow = congested.load(Ordering::Relaxed)
+                                                        || outbound.outbound_delay()
+                                                            >= Duration::from_millis(30);
                                                     let rate = crate::clipboard::transfer_kbps(
                                                         supervisor::media_budget(&budget),
                                                         slow,
@@ -620,6 +624,7 @@ impl RemoteWardHost {
                                         let old_fps =
                                             state.target_fps.swap(clamped_fps, Ordering::SeqCst);
                                         paced_sender_ctrl.set_target_fps(clamped_fps);
+                                        socket.set_outbound_rate(clamped);
                                         {
                                             let mut cc = state.congestion.write();
                                             cc.set_bitrate_ceiling(clamped);
@@ -773,7 +778,9 @@ impl RemoteWardHost {
                                             );
                                             (rate, cc.take_keyframe_request())
                                         };
+                                        let traffic = socket.set_outbound_rate(new_bitrate);
                                         tracing::debug!(
+                                            ?traffic,
                                             sent_packets,
                                             audio_sent,
                                             audio_errors,

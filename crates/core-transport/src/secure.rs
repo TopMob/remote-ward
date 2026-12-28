@@ -60,6 +60,7 @@ impl Window {
     }
 }
 struct Peer {
+    egress: Mutex<crate::egress::Egress>,
     addr: SocketAddr,
     state: snow::StatelessTransportState,
     media_session: AtomicU64,
@@ -69,6 +70,7 @@ struct Peer {
 impl Peer {
     fn new(addr: SocketAddr, h: snow::HandshakeState) -> io::Result<Arc<Self>> {
         Ok(Arc::new(Self {
+            egress: Default::default(),
             addr,
             state: h
                 .into_stateless_transport_mode()
@@ -113,6 +115,18 @@ pub struct Control {
     confirmed: Mutex<Option<Arc<Peer>>>,
 }
 impl Control {
+    pub fn set_outbound_rate(&self, kbps: u32) -> crate::Traffic {
+        self.active
+            .read()
+            .as_ref()
+            .map(|p| p.egress.lock().configure(kbps))
+            .unwrap_or_default()
+    }
+
+    pub fn outbound_delay(&self) -> Duration {
+        outbound_delay(&self.active)
+    }
+
     pub fn server(raw: Arc<UdpSocket>) -> Self {
         Self {
             raw,
@@ -208,7 +222,9 @@ impl Control {
             peer.media_session.store(session_id, Ordering::Release);
             *self.active.write() = Some(peer);
         } else if let Some(peer) = self.active.read().as_ref().filter(|p| p.addr == src) {
-            peer.media_session.store(session_id, Ordering::Release);
+            if peer.media_session.swap(session_id, Ordering::AcqRel) != session_id {
+                *peer.egress.lock() = Default::default();
+            }
         }
     }
     pub fn media(&self, raw: std::net::UdpSocket) -> Arc<Media> {
@@ -234,9 +250,11 @@ impl Control {
             })
             .ok_or(io::ErrorKind::NotConnected)?;
         let mut buf = [0; MAX + 24];
-        self.raw
+        let sent = self
+            .raw
             .send_to(peer.seal(0, data, &mut buf)?, target)
-            .await?;
+            .await;
+        peer.egress.lock().record(sent, None)?;
         Ok(data.len())
     }
     pub async fn send_to(&self, data: &[u8], target: SocketAddr) -> io::Result<usize> {
@@ -248,9 +266,11 @@ impl Control {
             .or_else(|| self.confirmed.lock().clone().filter(|p| p.addr == target))
             .ok_or(io::ErrorKind::NotConnected)?;
         let mut buf = [0; MAX + 24];
-        self.raw
+        let sent = self
+            .raw
             .send_to(peer.seal(0, data, &mut buf)?, target)
-            .await?;
+            .await;
+        peer.egress.lock().record(sent, None)?;
         Ok(data.len())
     }
     pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
@@ -269,6 +289,14 @@ impl Control {
         }
     }
 }
+fn outbound_delay(active: &Active) -> Duration {
+    active
+        .read()
+        .as_ref()
+        .map(|p| p.egress.lock().delay(std::time::Instant::now()))
+        .unwrap_or_default()
+}
+
 pub struct Media {
     raw: std::net::UdpSocket,
     active: Active,
@@ -293,7 +321,11 @@ impl Media {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let mut buf = [0; 2072];
-        self.raw.send_to(peer.seal(1, data, &mut buf)?, target)?;
+        let sent = self.raw.send_to(peer.seal(1, data, &mut buf)?, target);
+        let gap = peer.egress.lock().record(sent, Some(data))?;
+        if let Some(gap_us) = gap {
+            tracing::trace!(gap_us, "audio sent");
+        }
         Ok(data.len())
     }
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
@@ -363,6 +395,7 @@ mod tests {
                     );
                     assert!(host.send_session(41, b"stale", from).await.is_err());
                     host.send_session(42, b"ready", from).await.unwrap();
+                    assert_eq!(host.set_outbound_rate(1000).control, 5 + 24);
                     break;
                 }
             }

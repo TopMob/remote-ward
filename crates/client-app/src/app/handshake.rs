@@ -446,6 +446,7 @@ mod tests {
                 frame_id: i as u32,
                 timestamp_us: i as u64 * 16667,
                 is_keyframe: i % 4 == 0,
+                repaired: false,
                 data: bytes[start..end].to_vec(),
             };
             assert!(!worker.raw_frame_queue.push(super::super::DecoderInput {

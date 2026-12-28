@@ -9,7 +9,18 @@ pub struct ReassembledFrame {
     pub frame_id: u32,
     pub timestamp_us: u64,
     pub is_keyframe: bool,
+    pub repaired: bool,
     pub data: Vec<u8>,
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct RepairStats {
+    pub skipped: u32,
+    pub late: u32,
+    pub requests: u32,
+    pub unique: u32,
+    pub retries: u32,
+    pub assembled: u32,
 }
 
 struct PartialFrame {
@@ -23,6 +34,8 @@ struct PartialFrame {
     last_activity_at: Instant,
     insertion_seq: u64,
     requested: Vec<(u16, Instant)>,
+    skipped: bool,
+    repaired: bool,
     chunks: Vec<Option<Vec<u8>>>,
 }
 
@@ -42,6 +55,7 @@ pub struct FrameReassembler {
     /// Очередь неполных кадров, строго отсортированная по frame_id
     pending_frames: BTreeMap<u32, PartialFrame>,
     max_frame_age: Duration,
+    repair_stats: RepairStats,
     delivered: Option<u32>,
     completed: [Option<u32>; 16],
     latest_completed_frame_id: u32,
@@ -81,6 +95,7 @@ impl FrameReassembler {
             missing_fragments: 0,
             retransmitted_fragments: 0,
             max_frame_age,
+            repair_stats: RepairStats::default(),
             delivered: None,
             completed: [None; 16],
             latest_completed_frame_id: 0,
@@ -178,6 +193,7 @@ impl FrameReassembler {
         self.expected_fragments = 0;
         self.missing_fragments = 0;
         self.retransmitted_fragments = 0;
+        self.repair_stats = RepairStats::default();
         self.expected_session_id = session_id;
         let old_frames = std::mem::take(&mut self.pending_frames);
         for (_, frame) in old_frames {
@@ -220,7 +236,21 @@ impl FrameReassembler {
         self.process_packet_core(packet_bytes, out_frame, false, Instant::now())
     }
 
-    fn retire_incomplete(&mut self, frame: PartialFrame) {
+    pub fn take_repair_stats(&mut self) -> RepairStats {
+        std::mem::take(&mut self.repair_stats)
+    }
+
+    pub fn reset_chain(&mut self, through: Option<u32>) {
+        for (id, frame) in std::mem::take(&mut self.pending_frames) {
+            self.retire_incomplete(id, frame);
+        }
+        if let Some(last) = through {
+            self.delivered_through(last);
+        }
+    }
+
+    fn retire_incomplete(&mut self, id: u32, frame: PartialFrame) {
+        self.completed[id as usize % 16] = Some(id);
         self.expected_fragments += u64::from(frame.total_packets);
         self.missing_fragments += u64::from(frame.total_packets - frame.received_packets);
         self.recycle_frame_chunks(frame);
@@ -272,7 +302,7 @@ impl FrameReassembler {
                 });
             if let Some(oldest_id) = oldest_id_opt {
                 if let Some(evicted) = self.pending_frames.remove(&oldest_id) {
-                    self.retire_incomplete(evicted);
+                    self.retire_incomplete(oldest_id, evicted);
                 }
             }
         }
@@ -285,6 +315,14 @@ impl FrameReassembler {
         {
             self.delivered = Some(frame_id);
         }
+    }
+
+    pub fn has_pending_keyframe(&self) -> bool {
+        self.pending_frames.values().any(|f| f.is_keyframe)
+    }
+
+    pub fn set_max_frame_age(&mut self, limit: Duration) {
+        self.max_frame_age = limit;
     }
 
     fn finalize_completed_frame(&mut self, frame_id: u32, is_keyframe: bool, now: Instant) {
@@ -311,7 +349,7 @@ impl FrameReassembler {
             }
             while let Some(id) = self.evict_ids.pop() {
                 if let Some(evicted) = self.pending_frames.remove(&id) {
-                    self.retire_incomplete(evicted);
+                    self.retire_incomplete(id, evicted);
                 }
             }
         }
@@ -369,6 +407,13 @@ impl FrameReassembler {
             self.last_cleanup = now;
         }
 
+        if self.pending_frames.get(&frame_id).is_some_and(|frame| {
+            now.saturating_duration_since(frame.created_at) >= self.max_frame_age
+        }) {
+            if let Some(frame) = self.pending_frames.remove(&frame_id) {
+                self.retire_incomplete(frame_id, frame);
+            }
+        }
         let pending_len = self.pending_frames.len();
 
         let completed_partial = match self.pending_frames.entry(frame_id) {
@@ -396,6 +441,7 @@ impl FrameReassembler {
                 partial.received_packets += 1;
                 partial.last_activity_at = now;
                 if is_retransmit {
+                    partial.repaired = true;
                     self.retransmitted_fragments += 1;
                 }
 
@@ -406,6 +452,17 @@ impl FrameReassembler {
                 }
             }
             Entry::Vacant(vacant) => {
+                if is_retransmit {
+                    self.repair_stats.late += 1;
+                    return Ok(false);
+                }
+                if self.completed[frame_id as usize % 16] == Some(frame_id)
+                    || self
+                        .delivered
+                        .is_some_and(|last| !is_newer_frame(frame_id, last))
+                {
+                    return Ok(false);
+                }
                 // Reject stale older frames and excessive P-frame jumps while ensuring:
                 // 1) IDR keyframes always bypass MAX_FRAME_ID_JUMP so large gaps recover immediately;
                 // 2) Prolonged silence (>= 4 * max_frame_age) resets the jump baseline so the
@@ -415,8 +472,6 @@ impl FrameReassembler {
                         now.saturating_duration_since(last) >= self.max_frame_age.saturating_mul(4)
                     });
                     if silence_expired {
-                        self.delivered = None;
-                        self.completed.fill(None);
                         self.has_completed_any = false;
                         self.last_completed_at = None;
                     } else {
@@ -426,7 +481,6 @@ impl FrameReassembler {
                                 .is_some_and(|last| is_newer_frame(frame_id, last))
                                 || self.latest_completed_frame_id.wrapping_sub(frame_id)
                                     >= self.max_pending_frames as u32
-                                || self.completed[frame_id as usize % 16] == Some(frame_id)
                             {
                                 return Ok(false);
                             }
@@ -439,16 +493,13 @@ impl FrameReassembler {
                     }
                 }
 
-                if is_retransmit {
-                    self.retransmitted_fragments += 1;
-                }
-
                 // Быстрый путь для однопакетного кадра без вставки в BTreeMap и пулы
                 if total_packets == 1 {
                     out_frame.session_id = session_id;
                     out_frame.frame_id = frame_id;
                     out_frame.timestamp_us = timestamp_us;
                     out_frame.is_keyframe = is_keyframe;
+                    out_frame.repaired = false;
                     if take_pooled_data {
                         if let Some(pooled) = self.frame_data_pool.pop() {
                             out_frame.data = pooled;
@@ -486,6 +537,8 @@ impl FrameReassembler {
                         created_at: now,
                         last_activity_at: now,
                         requested: Vec::new(),
+                        skipped: false,
+                        repaired: false,
                         insertion_seq: seq,
                         chunks,
                     });
@@ -512,6 +565,8 @@ impl FrameReassembler {
                             created_at: now,
                             last_activity_at: now,
                             requested: Vec::new(),
+                            skipped: false,
+                            repaired: false,
                             insertion_seq: seq,
                             chunks,
                         },
@@ -522,6 +577,10 @@ impl FrameReassembler {
         };
 
         if let Some(mut partial) = completed_partial {
+            out_frame.repaired = partial.repaired;
+            if partial.repaired {
+                self.repair_stats.assembled += 1;
+            }
             // Все фрагменты получены — собираем целый кадр
             let total_size: usize = partial
                 .chunks
@@ -707,27 +766,52 @@ impl FrameReassembler {
         now: Instant,
         current: Option<u32>,
         rtt: Duration,
-        mut send: impl FnMut(u32, Vec<u16>),
+        send: impl FnMut(u32, Vec<u16>),
     ) {
+        self.schedule_repairs(now, current, rtt, |_, _, _| Duration::MAX, send);
+    }
+
+    pub fn schedule_repairs(
+        &mut self,
+        now: Instant,
+        current: Option<u32>,
+        rtt: Duration,
+        mut remaining: impl FnMut(u32, bool, Duration) -> Duration,
+        mut send: impl FnMut(u32, Vec<u16>),
+    ) -> bool {
+        let mut refresh = false;
         use crate::sender::{
             DEFAULT_NACK_MAX_PACKETS_PER_FRAME as BUDGET, MAX_NACK_INDICES_PER_REQUEST as BATCH,
         };
         let rtt = rtt.max(Duration::from_millis(5));
         for (&id, frame) in &mut self.pending_frames {
-            if now
-                .saturating_duration_since(frame.created_at)
-                .saturating_add(rtt)
-                >= self.max_frame_age
-                || (!current.is_some_and(|new| is_newer_frame(new, id))
-                    && now.saturating_duration_since(frame.last_activity_at)
-                        < Duration::from_millis(5))
-            {
+            if frame.skipped {
+                continue;
+            }
+            let newer = current.is_some_and(|new| is_newer_frame(new, id));
+            let idle = now.saturating_duration_since(frame.last_activity_at);
+            if !newer && idle < Duration::from_millis(5) {
+                continue;
+            }
+            let age = now.saturating_duration_since(frame.created_at);
+            let budget =
+                self.max_frame_age
+                    .saturating_sub(age)
+                    .min(remaining(id, frame.is_keyframe, age));
+            let in_flight = frame.requested.last().is_some_and(|(_, at)| {
+                now.saturating_duration_since(*at) < rtt + Duration::from_millis(2)
+            });
+            if rtt >= budget || frame.requested.len() >= BUDGET {
+                if age >= self.max_frame_age
+                    || (!in_flight && (newer || idle >= Duration::from_millis(12)))
+                {
+                    frame.skipped = true;
+                    self.repair_stats.skipped += 1;
+                    refresh = true;
+                }
                 continue;
             }
             let limit = BATCH.min(BUDGET.saturating_sub(frame.requested.len()));
-            if limit == 0 {
-                continue;
-            }
             let mut indices = Vec::new();
             for retry in [false, true] {
                 for (idx, chunk) in frame.chunks.iter().enumerate() {
@@ -744,6 +828,8 @@ impl FrameReassembler {
                             now.saturating_duration_since(*at) >= rtt + Duration::from_millis(2)
                         })
                     {
+                        self.repair_stats.retries += u32::from(retry);
+                        self.repair_stats.unique += u32::from(!retry);
                         indices.push(index);
                     }
                 }
@@ -752,9 +838,11 @@ impl FrameReassembler {
                 frame
                     .requested
                     .extend(indices.iter().map(|&idx| (idx, now)));
+                self.repair_stats.requests += 1;
                 send(id, indices);
             }
         }
+        refresh
     }
 
     fn cleanup_stale_frames(&mut self, now: Instant) {
@@ -767,7 +855,7 @@ impl FrameReassembler {
         }
         while let Some(id) = self.evict_ids.pop() {
             if let Some(evicted) = self.pending_frames.remove(&id) {
-                self.retire_incomplete(evicted);
+                self.retire_incomplete(id, evicted);
             }
         }
     }
@@ -1566,5 +1654,50 @@ mod tests {
         let out = reassembler.process_packet(&single_pkt[0]).unwrap().unwrap();
         assert_eq!(out.data, vec![0xAB; 16]);
         assert_eq!(out.data.as_ptr(), pooled_ptr);
+    }
+
+    #[test]
+    fn late_repair_and_original_do_not_double_count_expired_frame() {
+        let start = Instant::now();
+        let mut r = FrameReassembler::new(Duration::from_millis(50));
+        let packets = FramePacketizer::packetize_to_datagrams(7, u32::MAX, 1, true, &[1; 8], 4);
+        let mut history = crate::NackBuffer::new();
+        history.begin_frame_at(u32::MAX, start);
+        for (i, packet) in packets.iter().enumerate() {
+            history.buffer_packet_slice(u32::MAX, i as u16, packet);
+        }
+        r.process_packet_at(&packets[0], start).unwrap();
+        let late = start + Duration::from_millis(50);
+        let reply = history.packets_at(u32::MAX, &[1], late);
+        for packet in [&reply[0], &packets[1], &packets[0]] {
+            assert!(r.process_packet_at(packet, late).unwrap().is_none());
+        }
+        assert_eq!(r.take_loss_counts(), (1, 0, 2));
+        assert_eq!(r.take_loss_counts(), (0, 0, 0));
+        assert_eq!(r.take_repair_stats().late, 1);
+        assert!(!r.is_frame_pending(u32::MAX));
+    }
+
+    #[test]
+    fn reset_rejects_retired_idr_and_old_session_even_after_silence() {
+        let start = Instant::now();
+        let mut r = FrameReassembler::new(Duration::from_millis(50));
+        r.set_expected_session_id(Some(7));
+        let packets = FramePacketizer::packetize_to_datagrams(7, u32::MAX, 1, true, &[1; 8], 4);
+        r.process_packet_at(&packets[0], start).unwrap();
+        r.reset_chain(Some(u32::MAX));
+        assert!(!r.has_pending_keyframe());
+        let fresh = FramePacketizer::packetize_to_datagrams(7, 0, 2, true, &[2; 4], 4);
+        assert!(r.process_packet_at(&fresh[0], start).unwrap().is_some());
+        for packet in packets {
+            assert!(r
+                .process_packet_at(&packet, start + Duration::from_secs(1))
+                .unwrap()
+                .is_none());
+        }
+        assert!(!r.has_pending_keyframe());
+        r.set_expected_session_id(Some(8));
+        assert!(r.process_packet_at(&fresh[0], start).unwrap().is_none());
+        assert_eq!(r.take_loss_counts(), (0, 0, 0));
     }
 }

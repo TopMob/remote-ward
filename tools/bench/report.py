@@ -1,7 +1,7 @@
 import re
 from statistics import median
 
-from metrics import number
+from metrics import REPAIRS, number
 from video import REVISION, require
 
 INTERVALS = ("interval_p50_ms", "interval_p95_ms", "interval_p99_ms")
@@ -132,6 +132,7 @@ def compare(config, runs):
         ("Счётчики клиента", "client", ("startup_us", "raw_max_us", "decoded_max_us", "assembled",
                                      "decoded", "presented", "evicted", "lost_before", "missing",
                                      "expected", "audio_gap_ms", "plc", "underruns", "audio_drops")),
+        ("Восстановление видео", "client", ("repaired", *REPAIRS)),
         ("Хост", "host_load", ("cpu_pct", "gpu_peak_engine_pct", "working_set_mib")),
         ("Клиент", "viewer_load", ("cpu_pct", "gpu_peak_engine_pct", "working_set_mib")),
         ("От нажатия до изменения пикселя", None, ("input_ms",)),

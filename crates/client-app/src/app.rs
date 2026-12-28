@@ -2,6 +2,7 @@ mod bench;
 mod input_controller;
 #[cfg(test)]
 mod peer_baseline;
+mod repair;
 #[cfg(test)]
 mod repair_tests;
 mod resolution;
@@ -277,6 +278,8 @@ impl DecodeOrder {
 
 type PendingInputs = core_transport::ReferenceQueue<(DecoderInput, Option<Instant>)>;
 struct RawFrameQueue {
+    generation: Arc<AtomicU64>,
+    repaired_inputs: AtomicU32,
     age: bench::QueueAge,
     state: parking_lot::Mutex<(PendingInputs, bool)>,
     notify: parking_lot::Condvar,
@@ -285,6 +288,8 @@ impl RawFrameQueue {
     fn new(capacity: usize) -> Self {
         Self {
             age: bench::QueueAge::new(),
+            generation: Arc::new(AtomicU64::new(0)),
+            repaired_inputs: AtomicU32::new(0),
             state: parking_lot::Mutex::new((core_transport::ReferenceQueue::new(capacity), false)),
             notify: parking_lot::Condvar::new(),
         }
@@ -305,6 +310,12 @@ impl RawFrameQueue {
         let mut guard = self.state.lock();
         loop {
             if let Some((item, queued_at)) = guard.0.pop_front() {
+                if item.recovery_epoch != self.generation.load(Ordering::Acquire) {
+                    continue;
+                }
+                if item.frame.repaired {
+                    self.repaired_inputs.fetch_add(1, Ordering::Relaxed);
+                }
                 self.age.observe(queued_at);
                 return Some(item);
             }
@@ -461,6 +472,7 @@ impl StreamingSession {
 
     fn reset_decoder(&self, probe: &Arc<DecoderProbe>) {
         let _ = self.device_reset_tx.send(probe.clone());
+        self.recovery_epoch.fetch_add(1, Ordering::AcqRel);
         let _ = self.control_tx.send(ControlMessage::RequestKeyframe {
             session_id: self.session_id,
             reason: core_protocol::KeyframeReason::DecoderReset,
@@ -748,9 +760,7 @@ impl RemoteWardClientApp {
             session.input_suspended.store(true, Ordering::Release);
         }
         if status == Status::Refreshing && previous != status {
-            session
-                .recovery_epoch
-                .store(session.recovery.epoch(), Ordering::Release);
+            session.recovery_epoch.fetch_add(1, Ordering::AcqRel);
             session.next_refresh_request = now;
         }
         if session.recovery.wants_snapshot(now) && now >= session.next_refresh_request {
@@ -1667,6 +1677,7 @@ mod receive_tests {
                     session_id: 1,
                     timestamp_us: 0,
                     data: vec![],
+                    repaired: false,
                     is_keyframe: id == 10
                 },
                 now,
@@ -1793,6 +1804,7 @@ mod receive_tests {
             session_id: 1,
             timestamp_us: 0,
             data: vec![],
+            repaired: false,
             is_keyframe: key,
         };
         assert!(!order.receive(frame(1, true), now, |_| false));
@@ -1833,6 +1845,7 @@ mod receive_tests {
                 session_id: 1,
                 frame_id: fid,
                 timestamp_us: fid as u64,
+                repaired: false,
                 is_keyframe: keyframe,
                 data: vec![fid as u8],
             },

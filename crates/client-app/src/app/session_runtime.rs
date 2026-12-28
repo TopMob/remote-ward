@@ -172,31 +172,6 @@ pub(super) fn dispatch_decoded_output(
     }
 }
 
-pub(super) fn send_pending_nacks(
-    reassembler: &mut FrameReassembler,
-    session_id: u64,
-    current_frame_id: Option<u32>,
-    rtt_us: u32,
-    last_nack_instant: &mut Instant,
-    nack_sent_window: &mut u32,
-    control_cmd_tx: &mpsc::UnboundedSender<ControlMessage>,
-) {
-    if last_nack_instant.elapsed() < Duration::from_millis(5) {
-        return;
-    }
-
-    let rtt = Duration::from_micros(if rtt_us == 0 { 10_000 } else { rtt_us.into() });
-    reassembler.schedule_nacks(Instant::now(), current_frame_id, rtt, |fid, missing| {
-        *nack_sent_window = nack_sent_window.saturating_add(missing.len() as u32);
-        let _ = control_cmd_tx.send(ControlMessage::Nack {
-            session_id,
-            frame_id: fid,
-            missing_packet_indices: missing,
-        });
-    });
-    *last_nack_instant = Instant::now();
-}
-
 pub(super) fn validate_reply(
     reply: &core_protocol::ServerHello,
     offered: &[VideoCodec],
@@ -321,6 +296,19 @@ pub(super) fn start_decoder(
             let mut suppressed_decode_warns = 0u32;
             const DECODER_RESET_COOLDOWN: Duration = Duration::from_millis(400);
             let mut last_decoder_idr_request = Instant::now() - DECODER_RESET_COOLDOWN;
+            let mut request_decoder_reset = |epoch: u64| {
+                if last_decoder_idr_request.elapsed() >= DECODER_RESET_COOLDOWN
+                    && raw_frame_queue_dec.generation.compare_exchange(
+                        epoch, epoch.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire,
+                    ).is_ok()
+                {
+                    let _ = control_cmd_tx_dec.send(ControlMessage::RequestKeyframe {
+                        session_id,
+                        reason: core_protocol::KeyframeReason::DecoderReset,
+                    });
+                    last_decoder_idr_request = Instant::now();
+                }
+            };
 
             let mut active_epoch = 0;
             while is_running_dec.load(Ordering::Acquire) {
@@ -433,18 +421,7 @@ pub(super) fn start_decoder(
                                             let _ = buf_pool_tx.try_send(buffer);
                                         }
                                     } else {
-                                        if last_decoder_idr_request.elapsed()
-                                            >= DECODER_RESET_COOLDOWN
-                                        {
-                                            let _ = control_cmd_tx_dec.send(
-                                                ControlMessage::RequestKeyframe {
-                                                    session_id,
-                                                    reason:
-                                                        core_protocol::KeyframeReason::DecoderReset,
-                                                },
-                                            );
-                                            last_decoder_idr_request = Instant::now();
-                                        }
+                                        request_decoder_reset(recovery_epoch);
                                         let _ = buf_pool_tx.try_send(buffer);
                                     }
                                 }
@@ -475,13 +452,7 @@ pub(super) fn start_decoder(
                                 let _ = buf_pool_tx.try_send(buffer);
                             }
                         } else {
-                            if last_decoder_idr_request.elapsed() >= DECODER_RESET_COOLDOWN {
-                                let _ = control_cmd_tx_dec.send(ControlMessage::RequestKeyframe {
-                                    session_id,
-                                    reason: core_protocol::KeyframeReason::DecoderReset,
-                                });
-                                last_decoder_idr_request = Instant::now();
-                            }
+                            request_decoder_reset(recovery_epoch);
                             let _ = buf_pool_tx.try_send(buffer);
                         }
                     }
@@ -677,7 +648,8 @@ pub(super) async fn spawn_streaming_pipeline(
     let now = Instant::now();
     let heartbeat = Arc::new(parking_lot::Mutex::new(Heartbeat::new(now)));
     let heartbeat_rx = Arc::clone(&heartbeat);
-    let recovery_epoch = Arc::new(AtomicU64::new(0));
+    let recovery_epoch = raw_frame_queue.generation.clone();
+    let format_generation = recovery_epoch.clone();
     let input_suspended = Arc::new(AtomicBool::new(true));
     let input_suspended_ctrl = Arc::clone(&input_suspended);
     let disconnect_reason = Arc::new(parking_lot::Mutex::new(None::<String>));
@@ -761,6 +733,7 @@ pub(super) async fn spawn_streaming_pipeline(
                                     dimensions = (width, height);
                                     report_metrics.network.lock().dimensions = dimensions;
                                     let _ = monitor_resize_tx.send(dimensions);
+                                    format_generation.fetch_add(1, Ordering::AcqRel);
                                 }
                             }
                             ControlMessage::PrivacyDisplayAck {
@@ -785,6 +758,7 @@ pub(super) async fn spawn_streaming_pipeline(
                                         dimensions = (width, height);
                                         report_metrics.network.lock().dimensions = dimensions;
                                         let _ = monitor_resize_tx.send(dimensions);
+                                        format_generation.fetch_add(1, Ordering::AcqRel);
                                     }
                                 }
                             }
@@ -838,6 +812,7 @@ pub(super) async fn spawn_streaming_pipeline(
                                 if dimensions != (width, height) {
                                     dimensions = (width, height);
                                     let _ = monitor_resize_tx.send(dimensions);
+                                    format_generation.fetch_add(1, Ordering::AcqRel);
                                     // The first IDR can arrive before its control acknowledgement.
                                     let _ =
                                         control_feedback.send(ControlMessage::RequestKeyframe {
@@ -1149,11 +1124,16 @@ pub(super) async fn spawn_streaming_pipeline(
     let decoded_queue = frame_queue.clone();
     let sound_stats = sound.clone();
     let mut benchmark = bench::start();
+    let mut repair = repair::RepairPolicy::new(
+        server_hello.target_fps,
+        std::env::var("REMOTE_WARD_REPAIR").as_deref() == Ok("extended"),
+    );
+    let nack_enabled = server_hello.nack_enabled;
     let receiver = std::thread::Builder::new()
         .name("video-receiver".into())
         .spawn(move || {
             let (recycle, returned) = crossbeam_channel::bounded(4);
-            let mut reassembler = FrameReassembler::new(Duration::from_millis(50));
+            let mut reassembler = FrameReassembler::new(repair.max_age(0));
             reassembler.set_expected_session_id(Some(session_id));
 
             let mut buf = [0u8; 2048];
@@ -1174,33 +1154,52 @@ pub(super) async fn spawn_streaming_pipeline(
             let mut previous_audio = None;
             let mut nack_sent_window = 0u32;
             let mut last_stats_sent = Instant::now();
-            let mut last_nack_instant = Instant::now() - Duration::from_millis(50);
             let mut last_idr_request = Instant::now() - Duration::from_secs(1);
 
             while is_running_rx.load(Ordering::Acquire) {
                 let epoch = recovery_epoch_rx.load(Ordering::Acquire);
                 if epoch != active_epoch {
                     active_epoch = epoch;
-                    reassembler.set_expected_session_id(Some(session_id));
+                    reassembler.reset_chain(latest_rx_frame_id);
+                    repair.reset();
+                    last_idr_request = Instant::now();
+                    decoded_queue.clear();
                     raw_frame_queue_rx.state.lock().0.clear();
                     order = DecodeOrder::default();
                     window = ReceiveWindow::default();
-                    latest_rx_frame_id = None;
                     previous_complete = None;
                     sequence_gaps = 0;
                     nack_sent_window = 0;
                     need_idr = true;
                 }
                 let rtt_us = current_rtt_stats.load(Ordering::Relaxed);
-                let next_is_pending = order
-                    .next_expected()
-                    .is_some_and(|fid| reassembler.is_frame_pending(fid));
-                need_idr |= order.expire(
-                    Instant::now(),
-                    decode_order_wait_budget(rtt_us),
-                    decode_order_missing_budget(target_fps),
-                    next_is_pending,
-                );
+                let now = Instant::now();
+                if repair.expire(now, &mut order, &reassembler, rtt_us) {
+                    need_idr = true;
+                }
+                if nack_enabled {
+                    let feedback = repair::Feedback {
+                        latest: latest_rx_frame_id,
+                        rtt_us,
+                        jitter_us: window.jitter_us as u32,
+                        decode_us: rx_metrics.decode_us.load(Ordering::Relaxed),
+                    };
+                    need_idr |= repair.poll(
+                        now,
+                        &order,
+                        &mut reassembler,
+                        feedback,
+                        |frame_id, missing| {
+                            nack_sent_window =
+                                nack_sent_window.saturating_add(missing.len() as u32);
+                            let _ = control_cmd_tx_rx.send(ControlMessage::Nack {
+                                session_id,
+                                frame_id,
+                                missing_packet_indices: missing,
+                            });
+                        },
+                    );
+                }
                 if need_idr && last_idr_request.elapsed() >= keyframe_request_cooldown(rtt_us) {
                     let _ = control_cmd_tx_rx.send(ControlMessage::RequestKeyframe {
                         session_id,
@@ -1245,8 +1244,12 @@ pub(super) async fn spawn_streaming_pipeline(
                         sample.repaired = repaired_pkts;
                         sample.jitter_ms = window.jitter_us / 1000.;
                     }
+                    let repair_stats = reassembler.take_repair_stats();
+                    let repaired_inputs = raw_frame_queue_rx
+                        .repaired_inputs
+                        .swap(0, Ordering::Relaxed);
                     if let Some(writer) = &benchmark {
-                        let sample = bench::Sample::collect(
+                        let mut sample = bench::Sample::collect(
                             &rx_metrics,
                             &sound_stats,
                             elapsed,
@@ -1254,6 +1257,13 @@ pub(super) async fn spawn_streaming_pipeline(
                             &raw_frame_queue_rx,
                             &decoded_queue,
                         );
+                        sample.repair_skipped = repair_stats.skipped;
+                        sample.repair_late = repair_stats.late;
+                        sample.repair_requests = repair_stats.requests;
+                        sample.repair_unique = repair_stats.unique;
+                        sample.repair_retries = repair_stats.retries;
+                        sample.repair_assembled = repair_stats.assembled;
+                        sample.repaired_inputs = repaired_inputs;
                         if writer.try_send(sample).is_err() {
                             tracing::warn!("Incomplete benchmark recording");
                             benchmark = None;
@@ -1281,6 +1291,8 @@ pub(super) async fn spawn_streaming_pipeline(
                         invalid_media = completed_reads.invalid,
                         socket_errors = completed_reads.socket_errors,
                         missing = packets_lost_window,
+                        ?repair_stats,
+                        repaired_inputs,
                         repaired = repaired_pkts,
                         nack_reqs = nack_sent_window,
                         expected = total_pkts,
@@ -1351,15 +1363,6 @@ pub(super) async fn spawn_streaming_pipeline(
                             if let Some(ref player) = audio_player_task {
                                 player.packets.push(hdr, payload, received);
                             }
-                            send_pending_nacks(
-                                &mut reassembler,
-                                session_id,
-                                latest_rx_frame_id,
-                                rtt_us,
-                                &mut last_nack_instant,
-                                &mut nack_sent_window,
-                                &control_cmd_tx_rx,
-                            );
                             continue;
                         }
 
@@ -1371,6 +1374,7 @@ pub(super) async fn spawn_streaming_pipeline(
                         let pkt_idx = hdr.get_packet_index();
                         let total_pkts = hdr.get_total_packets();
                         if total_pkts == 0
+                            || total_pkts > FrameReassembler::MAX_PACKETS_PER_FRAME
                             || pkt_idx >= total_pkts
                             || pkt_idx.checked_add(1).is_none()
                         {
@@ -1383,72 +1387,46 @@ pub(super) async fn spawn_streaming_pipeline(
                         });
 
                         let datagram = &buf[..len];
-                        match reassembler.process_packet(datagram) {
-                            Ok(Some(assembled_frame)) => {
-                                for data in returned.try_iter() {
-                                    reassembler.recycle_frame_buffer(data);
-                                }
-                                let fid = assembled_frame.frame_id;
-                                if previous_complete
-                                    .is_none_or(|old| core_transport::is_newer_frame(fid, old))
-                                {
-                                    if let Some(old) = previous_complete {
-                                        sequence_gaps += u64::from(fid.wrapping_sub(old) - 1);
-                                    }
-                                    previous_complete = Some(fid);
-                                }
-                                reads.assembled += 1;
-                                window.complete(
-                                    assembled_frame.timestamp_us,
-                                    Instant::now(),
-                                    assembled_frame.data.len(),
-                                );
-                                tracing::trace!(
-                                    frame_id = fid,
-                                    pts_us = assembled_frame.timestamp_us,
-                                    "reassembled"
-                                );
-                                if assembled_frame.is_keyframe {
-                                    need_idr = false;
-                                }
-                                need_idr |=
-                                    order.receive(assembled_frame, Instant::now(), |frame| {
-                                        raw_frame_queue_rx.push(DecoderInput {
-                                            recycle: Some(recycle.clone()),
-                                            frame,
-                                            recovery_epoch: active_epoch,
-                                        })
-                                    });
-                                if let Some(last) = order.last {
-                                    reassembler.delivered_through(last);
-                                }
+                        if let Ok(Some(assembled_frame)) = reassembler.process_packet(datagram) {
+                            for data in returned.try_iter() {
+                                reassembler.recycle_frame_buffer(data);
                             }
-
-                            Ok(None) => {
-                                send_pending_nacks(
-                                    &mut reassembler,
-                                    session_id,
-                                    Some(pkt_fid),
-                                    rtt_us,
-                                    &mut last_nack_instant,
-                                    &mut nack_sent_window,
-                                    &control_cmd_tx_rx,
-                                );
+                            let fid = assembled_frame.frame_id;
+                            if previous_complete
+                                .is_none_or(|old| core_transport::is_newer_frame(fid, old))
+                            {
+                                if let Some(old) = previous_complete {
+                                    sequence_gaps += u64::from(fid.wrapping_sub(old) - 1);
+                                }
+                                previous_complete = Some(fid);
                             }
-                            Err(_) => {}
+                            reads.assembled += 1;
+                            window.complete(
+                                assembled_frame.timestamp_us,
+                                Instant::now(),
+                                assembled_frame.data.len(),
+                            );
+                            tracing::trace!(
+                                frame_id = fid,
+                                pts_us = assembled_frame.timestamp_us,
+                                "reassembled"
+                            );
+                            if assembled_frame.is_keyframe {
+                                need_idr = false;
+                            }
+                            need_idr |= order.receive(assembled_frame, Instant::now(), |frame| {
+                                raw_frame_queue_rx.push(DecoderInput {
+                                    recycle: Some(recycle.clone()),
+                                    frame,
+                                    recovery_epoch: active_epoch,
+                                })
+                            });
+                            if let Some(last) = order.last {
+                                reassembler.delivered_through(last);
+                            }
                         }
                     }
-                    Err(e) if !reads.needs_backoff(e.kind()) => {
-                        send_pending_nacks(
-                            &mut reassembler,
-                            session_id,
-                            latest_rx_frame_id,
-                            rtt_us,
-                            &mut last_nack_instant,
-                            &mut nack_sent_window,
-                            &control_cmd_tx_rx,
-                        );
-                    }
+                    Err(e) if !reads.needs_backoff(e.kind()) => {}
                     Err(_) => {
                         std::thread::sleep(Duration::from_millis(1));
                     }

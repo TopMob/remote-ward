@@ -5,7 +5,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from bench import template
-from metrics import client_metrics, resources
+from metrics import REPAIRS, client_metrics, resources
 from report import ENVIRONMENT, compare, order, validate_config, validate_result
 
 
@@ -80,6 +80,16 @@ class BenchTests(unittest.TestCase):
             self.assertEqual(data["rtt_ms"], 30)
             self.assertEqual(data["lost_before"], 9)
             self.assertEqual(data["presented"], 174)
+            self.assertNotIn("repaired_inputs", data)
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            for sample in rows:
+                sample.update(dict.fromkeys(REPAIRS, 2))
+            path.write_text("\n".join(map(json.dumps, rows)))
+            self.assertEqual(client_metrics(path, 2100, 6500)["repaired_inputs"], 6)
+            del rows[4]["repair_requests"]
+            path.write_text("\n".join(map(json.dumps, rows)))
+            with self.assertRaises(ValueError):
+                client_metrics(path, 2100, 6500)
             self.assertIsNone(data["decoded_max_us"])
             self.assertIsNone(resources(path)["gpu_peak_engine_pct"])
             with self.assertRaises(ValueError):

@@ -4,6 +4,9 @@ from statistics import mean, median
 
 from video import require
 
+REPAIRS = ("repair_requests", "repair_unique", "repair_retries", "repair_skipped", "repair_late",
+           "repair_assembled", "repaired_inputs")
+
 
 def number(value, lower=0):
     return type(value) in (float, int) and math.isfinite(value) and value >= lower
@@ -31,6 +34,11 @@ def client_metrics(path, start, end):
     result = {"windows": len(windows), "startup_us": windows[-1]["startup_us"]}
     for key in ("assembled", "decoded", "evicted", "presented", "expected", "missing", "repaired"):
         result[key] = sum(s[key] for s in windows)
+    if any(key in s for s in windows for key in REPAIRS):
+        require(all(type(s.get(key)) is int and s[key] >= 0 for s in windows for key in REPAIRS),
+                "Неполные или неверные счётчики восстановления")
+        for key in REPAIRS:
+            result[key] = sum(s[key] for s in windows)
     for key in ("plc", "audio_drops", "underruns"):
         result[key] = rows[-1][key] - rows[0][key]
     for key in ("raw_max_us", "decoded_max_us", "audio_gap_ms"):

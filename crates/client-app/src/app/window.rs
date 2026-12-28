@@ -862,7 +862,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                 session.frame_queue.drain_into(&mut drained);
                 for frame in drained {
                     if session.recovery.status() == Status::Unreachable
-                        || frame.recovery_epoch != session.recovery.epoch()
+                        || frame.recovery_epoch != session.recovery_epoch.load(Ordering::Acquire)
                     {
                         if let StreamFrameData::Cpu { data } = frame.payload {
                             let _ = session.buf_pool_tx.try_send(data);
@@ -1022,6 +1022,11 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                     if drew_frame {
                         self.frames_rendered += 1;
                         if let Some(session) = &mut self.session {
+                            if frame.recovery_epoch
+                                != session.recovery_epoch.load(Ordering::Acquire)
+                            {
+                                return;
+                            }
                             session.metrics.presented.fetch_add(1, Ordering::Relaxed);
                             if !session.recovery.has_presented() {
                                 let now = Instant::now();
@@ -1042,7 +1047,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                             let was_live = session.accepts_input();
                             session
                                 .recovery
-                                .present(frame.recovery_epoch, Instant::now());
+                                .present(session.recovery.epoch(), Instant::now());
                             let live = session.recovery.status() == Status::Live
                                 && session.is_running.load(Ordering::Acquire);
                             if live {

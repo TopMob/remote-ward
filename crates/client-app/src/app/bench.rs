@@ -1,0 +1,182 @@
+use super::*;
+use std::io::{self, Write};
+use std::time::SystemTime;
+
+pub(super) struct QueueAge {
+    enabled: bool,
+    max_us: AtomicU64,
+}
+
+impl QueueAge {
+    pub fn new() -> Self {
+        Self {
+            enabled: std::env::var_os("REMOTE_WARD_BENCH_DIR").is_some(),
+            max_us: AtomicU64::default(),
+        }
+    }
+
+    pub fn timestamp(&self) -> Option<Instant> {
+        self.enabled.then(Instant::now)
+    }
+
+    pub fn observe(&self, queued_at: Option<Instant>) {
+        if let Some(at) = queued_at {
+            self.max_us
+                .fetch_max(at.elapsed().as_micros() as u64 + 1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn take(&self) -> Option<u64> {
+        self.max_us.swap(0, Ordering::Relaxed).checked_sub(1)
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct Sample {
+    pub end_ms: u64,
+    pub interval_us: u64,
+    pub startup_us: Option<u64>,
+    pub rtt_us: Option<u32>,
+    pub raw_max_us: Option<u64>,
+    pub decoded_max_us: Option<u64>,
+    pub codec: Option<VideoCodec>,
+    pub width: u32,
+    pub height: u32,
+    pub video_kbps: u32,
+    pub audio_kbps: u32,
+    pub assembled: u32,
+    pub decoded: u32,
+    pub presented: u32,
+    pub evicted: u32,
+    pub missing: u64,
+    pub repaired: u64,
+    pub expected: u64,
+    pub audio_gap_ms: u32,
+    pub plc: u32,
+    pub underruns: u32,
+    pub audio_drops: u32,
+}
+
+impl Sample {
+    pub fn collect(
+        metrics: &VideoMetrics,
+        audio: &crate::audio_player::Sound,
+        elapsed: Duration,
+        rtt_us: u32,
+        raw: &RawFrameQueue,
+        decoded: &DecodedFrameQueue,
+    ) -> Self {
+        let n = *metrics.network.lock();
+        let startup = metrics.startup_us.load(Ordering::Relaxed);
+        Self {
+            end_ms: now_ms(),
+            interval_us: elapsed.as_micros() as u64,
+            startup_us: (startup > 0).then_some(startup),
+            rtt_us: (rtt_us > 0).then_some(rtt_us),
+            raw_max_us: raw.age.take(),
+            decoded_max_us: decoded.age.take(),
+            codec: n.codec,
+            width: n.dimensions.0,
+            height: n.dimensions.1,
+            video_kbps: n.video_kbps,
+            audio_kbps: n.audio_kbps,
+            assembled: n.assembled,
+            decoded: n.decoded,
+            presented: n.presented,
+            evicted: n.evicted,
+            missing: n.missing,
+            repaired: n.repaired,
+            expected: n.expected,
+            audio_gap_ms: n.audio_gap_ms,
+            plc: audio.concealed.load(Ordering::Relaxed),
+            underruns: audio.underruns.load(Ordering::Relaxed),
+            audio_drops: audio.dropped.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn write_samples(
+    mut output: impl Write,
+    samples: std::sync::mpsc::Receiver<Sample>,
+) -> io::Result<()> {
+    for sample in samples {
+        serde_json::to_writer(&mut output, &sample)?;
+        output.write_all(b"\n")?;
+        output.flush()?;
+    }
+    Ok(())
+}
+
+pub(super) fn start() -> Option<std::sync::mpsc::SyncSender<Sample>> {
+    let dir = std::path::PathBuf::from(std::env::var_os("REMOTE_WARD_BENCH_DIR")?);
+    if !dir.is_absolute() {
+        tracing::warn!("Benchmark directory must be absolute");
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(4);
+    let path = dir.join(format!("client-{}.jsonl", now_ms()));
+    match std::thread::Builder::new()
+        .name("benchmark-writer".into())
+        .spawn(move || {
+            if let Err(error) = std::fs::File::create_new(path)
+                .and_then(|file| write_samples(io::BufWriter::new(file), rx))
+            {
+                tracing::warn!(kind = ?error.kind(), "Benchmark recording stopped");
+            }
+        }) {
+        Ok(_) => Some(tx),
+        Err(_) => {
+            tracing::warn!("Benchmark writer unavailable");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn benchmark_window_is_local_and_resets() {
+        let metrics = VideoMetrics::default();
+        metrics.startup_us.store(55_000, Ordering::Relaxed);
+        metrics.network.lock().repaired = 4;
+        let raw = RawFrameQueue::new(1);
+        let decoded = DecodedFrameQueue::new(2, crossbeam_channel::bounded(1).0);
+        raw.age
+            .observe(Some(Instant::now() - Duration::from_millis(5)));
+        let sample = Sample::collect(
+            &metrics,
+            &Default::default(),
+            Duration::from_secs(1),
+            0,
+            &raw,
+            &decoded,
+        );
+        assert!(sample.raw_max_us.unwrap() >= 5000);
+        assert_eq!(raw.age.take(), None);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(sample).unwrap();
+        drop(tx);
+        let mut output = Vec::new();
+        write_samples(&mut output, rx).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(record["interval_us"], 1_000_000);
+        assert_eq!(record["startup_us"], 55_000);
+        assert_eq!(record["repaired"], 4);
+        assert!(record["rtt_us"].is_null());
+        assert!(record["decoded_max_us"].is_null());
+        assert!(record
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|v| v.is_number() || v.is_null()));
+    }
+}

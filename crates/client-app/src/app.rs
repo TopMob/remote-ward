@@ -1,3 +1,4 @@
+mod bench;
 mod input_controller;
 #[cfg(test)]
 mod peer_baseline;
@@ -60,6 +61,7 @@ pub enum StreamFrameData {
 }
 
 pub struct StreamFrame {
+    queued_at: Option<Instant>,
     pub width: u32,
     pub height: u32,
     pub latency_us: u64,
@@ -69,6 +71,7 @@ pub struct StreamFrame {
 
 #[derive(Default)]
 struct VideoMetrics {
+    startup_us: AtomicU64,
     network: parking_lot::Mutex<crate::launcher::NetworkSample>,
     details: parking_lot::Mutex<crate::launcher::HostDetails>,
     kbps: AtomicU32,
@@ -108,6 +111,7 @@ fn kbps_for_bytes(bytes: u64, elapsed: Duration) -> u32 {
 }
 
 pub struct DecodedFrameQueue {
+    age: bench::QueueAge,
     decoded: AtomicU32,
     evicted: AtomicU32,
     proxy: std::sync::OnceLock<Option<EventLoopProxy<tray::Event>>>,
@@ -119,6 +123,7 @@ pub struct DecodedFrameQueue {
 impl DecodedFrameQueue {
     fn new(capacity: usize, buf_pool_tx: crossbeam_channel::Sender<Vec<u8>>) -> Self {
         Self {
+            age: bench::QueueAge::new(),
             decoded: AtomicU32::new(0),
             evicted: AtomicU32::new(0),
             proxy: Default::default(),
@@ -152,6 +157,9 @@ impl DecodedFrameQueue {
     fn drain_into(&self, out: &mut Vec<StreamFrame>) {
         out.clear();
         let mut q = self.inner.lock();
+        if let Some(oldest) = q.front() {
+            self.age.observe(oldest.queued_at);
+        }
         out.extend(q.drain(..));
     }
 
@@ -265,13 +273,16 @@ impl DecodeOrder {
     }
 }
 
+type PendingInputs = core_transport::ReferenceQueue<(DecoderInput, Option<Instant>)>;
 struct RawFrameQueue {
-    state: parking_lot::Mutex<(core_transport::ReferenceQueue<DecoderInput>, bool)>,
+    age: bench::QueueAge,
+    state: parking_lot::Mutex<(PendingInputs, bool)>,
     notify: parking_lot::Condvar,
 }
 impl RawFrameQueue {
     fn new(capacity: usize) -> Self {
         Self {
+            age: bench::QueueAge::new(),
             state: parking_lot::Mutex::new((core_transport::ReferenceQueue::new(capacity), false)),
             notify: parking_lot::Condvar::new(),
         }
@@ -282,14 +293,17 @@ impl RawFrameQueue {
             return false;
         }
         let keyframe = input.frame.is_keyframe;
-        let broken = guard.0.push(input, keyframe, |_| {});
+        let broken = guard
+            .0
+            .push((input, self.age.timestamp()), keyframe, |_| {});
         self.notify.notify_one();
         broken
     }
     fn pop_blocking(&self) -> Option<DecoderInput> {
         let mut guard = self.state.lock();
         loop {
-            if let Some(item) = guard.0.pop_front() {
+            if let Some((item, queued_at)) = guard.0.pop_front() {
+                self.age.observe(queued_at);
                 return Some(item);
             }
             if guard.1 {
@@ -1577,6 +1591,7 @@ mod receive_tests {
         let q = DecodedFrameQueue::new(2, pool_tx);
         for id in [1u32, 2, 3] {
             q.push(StreamFrame {
+                queued_at: None,
                 width: id,
                 height: id,
                 latency_us: 0,

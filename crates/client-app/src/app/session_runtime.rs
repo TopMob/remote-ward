@@ -142,6 +142,7 @@ pub(super) fn dispatch_decoded_output(
         } => {
             let _ = buf_pool_tx.try_send(buffer);
             frame_queue.push(StreamFrame {
+                queued_at: frame_queue.age.timestamp(),
                 width,
                 height,
                 latency_us: decode_time_us,
@@ -160,6 +161,7 @@ pub(super) fn dispatch_decoded_output(
             decode_time_us,
         } => {
             frame_queue.push(StreamFrame {
+                queued_at: frame_queue.age.timestamp(),
                 width,
                 height,
                 latency_us: decode_time_us,
@@ -1146,6 +1148,7 @@ pub(super) async fn spawn_streaming_pipeline(
     let raw_frame_queue_rx = raw_frame_queue.clone();
     let decoded_queue = frame_queue.clone();
     let sound_stats = sound.clone();
+    let mut benchmark = bench::start();
     let receiver = std::thread::Builder::new()
         .name("video-receiver".into())
         .spawn(move || {
@@ -1241,6 +1244,20 @@ pub(super) async fn spawn_streaming_pipeline(
                         sample.missing = packets_lost_window;
                         sample.repaired = repaired_pkts;
                         sample.jitter_ms = window.jitter_us / 1000.;
+                    }
+                    if let Some(writer) = &benchmark {
+                        let sample = bench::Sample::collect(
+                            &rx_metrics,
+                            &sound_stats,
+                            elapsed,
+                            rtt_us,
+                            &raw_frame_queue_rx,
+                            &decoded_queue,
+                        );
+                        if writer.try_send(sample).is_err() {
+                            tracing::warn!("Incomplete benchmark recording");
+                            benchmark = None;
+                        }
                     }
                     let gaps = std::mem::take(&mut sequence_gaps);
                     tracing::debug!(

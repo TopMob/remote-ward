@@ -82,6 +82,8 @@
 
 ## 3. Определять, где остановилась картинка
 
+**Реализовано и проверено локально.** В [отчёте по этапу 3](implementation-report.md#video-watchdog) приведены результаты тестов с искусственными часами и проверок HUD. Остались сценарии на двух ПК и проверка реального сбоя D3D11.
+
 **Образец.** [Проверка фактического показа TailRemote](https://github.com/LewisOrton/tailremote/blob/aeb64bb/web/presentation-watchdog.js). В [Recovery](../crates/client-app/src/app/health.rs) уже есть контроль показа, проверка после 5 с, предупреждение после 8 с и переподключение после 12 с без изображения. Использовать текущие счётчики приёма, сборки, декодирования и показа.
 
 | Наблюдение за одним интервалом | Первая реакция |
@@ -197,7 +199,7 @@ cargo test --locked -p core-transport --lib reassembler::tests::
 cargo test --locked -p core-transport --lib nack::tests::
 cargo test --locked -p client-app --lib -- whole_frame_reorder reorder_repaired_reference missing_frame_expires
 cargo test --locked -p core-transport --test congestion_profile -- --nocapture
-cargo test --locked -p client-app --lib app::health::tests
+cargo test --locked -p client-app --lib -- app::health:: launcher::hud:: app::input_controller::
 ```
 
 Использовать [правила стенда](../readme.md#проверка) и [Windows CI](../.github/workflows/windows.yml). Моделирование допустимо до готовности двух ПК. Физические результаты помечать отдельно. Для каждого изменения сохранять способ вернуться к прежней политике. Не менять текущие значения по умолчанию по результатам одной симуляции.

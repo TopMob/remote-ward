@@ -6,6 +6,8 @@ pub enum EncodeError {
     Unsupported(&'static str),
     #[error("encoder busy")]
     Busy,
+    #[error("encoder timed out: {0}")]
+    Timeout(&'static str),
     #[error("capture device unavailable")]
     DeviceLost,
     #[error("encoder worker stopped")]

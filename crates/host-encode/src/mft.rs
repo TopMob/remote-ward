@@ -240,6 +240,18 @@ impl EncoderFactory for Factory {
         }))
     }
 }
+impl Handle {
+    fn receive(&mut self, timeout: Duration) -> Answer {
+        match self.rx.recv_timeout(timeout) {
+            Ok(reply) => reply,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(EncodeError::WorkerStopped),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.tx.take();
+                Err(EncodeError::Timeout("MFT worker response"))
+            }
+        }
+    }
+}
 impl Encoder<ID3D11Texture2D> for Handle {
     fn adapter_luid(&self) -> Option<i64> {
         self.adapter.get().copied()
@@ -271,14 +283,7 @@ impl Encoder<ID3D11Texture2D> for Handle {
         if matches!(sent, Err(mpsc::TrySendError::Full(_))) {
             return Err(EncodeError::Busy);
         }
-        let (mut output, key) = match self.rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(reply) => reply?,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(EncodeError::WorkerStopped),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                self.tx.take();
-                return Err(EncodeError::Unsupported("MFT worker response timeout"));
-            }
-        };
+        let (mut output, key) = self.receive(Duration::from_secs(2))?;
         std::mem::swap(bytes, &mut output);
         Ok((key, now.elapsed().as_micros() as u64))
     }
@@ -519,7 +524,7 @@ impl Transform {
                 }
             }
         }
-        Err(EncodeError::Unsupported("MFT event timeout"))
+        Err(EncodeError::Timeout("MFT event"))
     }
     fn frame(
         &mut self,
@@ -669,6 +674,32 @@ impl Drop for Transform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_timeout_closes_requests_and_preserves_failure_kind() {
+        let (tx, requests) = mpsc::sync_channel(1);
+        let (_answers, rx) = mpsc::channel();
+        let mut handle = Handle {
+            adapter: Arc::default(),
+            tx: Some(tx),
+            rx,
+            worker: None,
+            settings: Settings {
+                codec: VideoCodec::H264,
+                fps: 60,
+                bitrate_kbps: 10_000,
+            },
+        };
+        assert!(matches!(
+            handle.receive(Duration::ZERO),
+            Err(EncodeError::Timeout(_))
+        ));
+        assert!(matches!(
+            requests.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
     #[test]
     fn rejects_incompatible_surfaces_and_invalid_rates() {
         let desc = D3D11_TEXTURE2D_DESC {

@@ -45,7 +45,7 @@ fn check(probe: &Probe, start: Instant) -> Result<(), EncodeError> {
         return Err(EncodeError::Unsupported("encoder comparison cancelled"));
     }
     if start.elapsed() >= MAX_RUN {
-        return Err(EncodeError::Unsupported("encoder comparison timed out"));
+        return Err(EncodeError::Timeout("encoder comparison"));
     }
     Ok(())
 }
@@ -82,7 +82,13 @@ pub(super) fn compare(
         if let Err(error) = candidate.prepare_while(settings, || check(probe, start).is_ok()) {
             check(probe, start)?;
             tracing::info!(?backend, %error, "encoder probe rejected");
-            if matches!(error, EncodeError::DeviceLost | EncodeError::Busy) {
+            if matches!(
+                error,
+                EncodeError::DeviceLost
+                    | EncodeError::Busy
+                    | EncodeError::Timeout(_)
+                    | EncodeError::WorkerStopped
+            ) {
                 return Err(error);
             }
             continue;
@@ -112,7 +118,10 @@ pub(super) fn compare(
             candidate.submit(&frame, info, &output)?;
             let (ready, sequence, valid, keyframe) = rx
                 .recv_timeout(TIMEOUT.saturating_sub(admitted.elapsed()))
-                .map_err(|_| EncodeError::Unsupported("missing probe output"))?;
+                .map_err(|error| match error {
+                    mpsc::RecvTimeoutError::Timeout => EncodeError::Timeout("probe output"),
+                    mpsc::RecvTimeoutError::Disconnected => EncodeError::WorkerStopped,
+                })?;
             if sequence != info.timestamp_us || !valid || (refresh && !keyframe) {
                 return Err(EncodeError::Unsupported("invalid probe output"));
             }
@@ -149,14 +158,14 @@ pub(super) fn measure(
     let mut samples = Vec::with_capacity(SAMPLES);
     for i in 0..WARMUP {
         if frame(i)? >= TIMEOUT {
-            return Err(EncodeError::Unsupported("encoder warmup timeout"));
+            return Err(EncodeError::Timeout("encoder warmup"));
         }
     }
     let start = Instant::now();
     for i in WARMUP..WARMUP + SAMPLES {
         let latency = frame(i)?;
         if latency >= TIMEOUT {
-            return Err(EncodeError::Unsupported("encoder frame timeout"));
+            return Err(EncodeError::Timeout("encoder frame"));
         }
         samples.push(latency);
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::Encoder;
 use windows::Win32::Graphics::{
     Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0},
     Direct3D11::*,
@@ -217,66 +218,98 @@ fn test_device(hardware: bool) -> ID3D11Device {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Refresh {
+    Valid,
+    Invalid,
+    Timeout,
+}
+struct Fake(Arc<AtomicBool>, Refresh);
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+impl Encoder<ID3D11Texture2D> for Fake {
+    fn reconfigure(&mut self, _: Settings) -> Result<(), EncodeError> {
+        Ok(())
+    }
+    fn encode(
+        &mut self,
+        _: &ID3D11Texture2D,
+        _: bool,
+        _: bool,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(bool, u64), EncodeError> {
+        let nal = match self.1 {
+            Refresh::Valid => 5,
+            Refresh::Invalid => 1,
+            Refresh::Timeout => return Err(EncodeError::Timeout("MFT event")),
+        };
+        bytes.extend_from_slice(&[0, 0, 1, 7, 1, 0, 0, 1, 8, 2, 0, 0, 1, nal, 3]);
+        Ok((true, 1))
+    }
+}
+impl EncoderFactory for Fake {
+    fn open(
+        &self,
+        _: &ID3D11Device,
+        _: (u32, u32),
+        _: InputFormat,
+        _: Settings,
+    ) -> Result<Box<dyn Encoder<ID3D11Texture2D>>, EncodeError> {
+        Ok(Box::new(Self(self.0.clone(), self.1)))
+    }
+}
+
+#[test]
+fn first_refresh_timeout_discards_completed_trials_but_auto_can_fall_back() {
+    let device = test_device(false);
+    let size = (64, 64);
+    let texture = crate::processor::probe_frame(&device, size).unwrap();
+    let mut slot = Pipeline::new(Box::new(Fake(Arc::default(), Refresh::Valid)), false);
+    slot.factories[0].0 = Backend::Software;
+    slot.factories.push((
+        Backend::Hardware,
+        Arc::new(Fake(Arc::default(), Refresh::Timeout)),
+    ));
+    slot.ensure_source(&CaptureFrame {
+        texture: &texture,
+        device: &device,
+        size,
+        reusable: false,
+    })
+    .unwrap();
+    let settings = Settings {
+        codec: VideoCodec::H264,
+        fps: 60,
+        bitrate_kbps: 10_000,
+    };
+    let mut trials = Vec::new();
+    let result = benchmark::compare(&slot, settings, &Probe::default(), |trial| {
+        trials.push(trial.backend)
+    });
+    assert_eq!(trials, [Backend::Software]);
+    assert!(matches!(result, Err(EncodeError::Timeout(_))));
+
+    slot.factories.reverse();
+    slot.prepare(settings).unwrap();
+    assert_eq!(slot.selected.unwrap().0, Backend::Software);
+}
+
 #[test]
 fn rejected_cached_idr_falls_back_and_cancelled_encoder_drops_before_install() {
-    use crate::Encoder;
-    struct Fake(Arc<AtomicBool>, bool);
-    impl Drop for Fake {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-    impl Encoder<ID3D11Texture2D> for Fake {
-        fn reconfigure(&mut self, _: Settings) -> Result<(), EncodeError> {
-            Ok(())
-        }
-        fn encode(
-            &mut self,
-            _: &ID3D11Texture2D,
-            _: bool,
-            _: bool,
-            bytes: &mut Vec<u8>,
-        ) -> Result<(bool, u64), EncodeError> {
-            bytes.extend_from_slice(&[
-                0,
-                0,
-                1,
-                7,
-                1,
-                0,
-                0,
-                1,
-                8,
-                2,
-                0,
-                0,
-                1,
-                if self.1 { 5 } else { 1 },
-                3,
-            ]);
-            Ok((true, 1))
-        }
-    }
-    impl EncoderFactory for Fake {
-        fn open(
-            &self,
-            _: &ID3D11Device,
-            _: (u32, u32),
-            _: InputFormat,
-            _: Settings,
-        ) -> Result<Box<dyn Encoder<ID3D11Texture2D>>, EncodeError> {
-            Ok(Box::new(Self(self.0.clone(), self.1)))
-        }
-    }
     let device = test_device(false);
     let size = (64, 64);
     let texture = crate::processor::probe_frame(&device, size).unwrap();
     let rejected = Arc::new(AtomicBool::new(false));
     let accepted = Arc::new(AtomicBool::new(false));
-    let mut slot = Pipeline::new(Box::new(Fake(rejected.clone(), false)), false);
+    let mut slot = Pipeline::new(Box::new(Fake(rejected.clone(), Refresh::Invalid)), false);
     slot.factories[0].0 = Backend::Nvenc;
-    slot.factories
-        .push((Backend::Software, Arc::new(Fake(accepted.clone(), true))));
+    slot.factories.push((
+        Backend::Software,
+        Arc::new(Fake(accepted.clone(), Refresh::Valid)),
+    ));
     slot.ensure_source(&CaptureFrame {
         texture: &texture,
         device: &device,

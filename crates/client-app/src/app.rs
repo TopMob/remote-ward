@@ -2,6 +2,8 @@ mod bench;
 mod input_controller;
 #[cfg(test)]
 mod peer_baseline;
+#[cfg(test)]
+mod repair_tests;
 mod resolution;
 mod session_runtime;
 mod window;

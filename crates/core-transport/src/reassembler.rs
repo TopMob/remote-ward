@@ -195,8 +195,16 @@ impl FrameReassembler {
         &mut self,
         packet_bytes: &[u8],
     ) -> Result<Option<ReassembledFrame>, PacketError> {
+        self.process_packet_at(packet_bytes, Instant::now())
+    }
+
+    pub fn process_packet_at(
+        &mut self,
+        packet_bytes: &[u8],
+        now: Instant,
+    ) -> Result<Option<ReassembledFrame>, PacketError> {
         let mut frame = ReassembledFrame::default();
-        if self.process_packet_core(packet_bytes, &mut frame, true)? {
+        if self.process_packet_core(packet_bytes, &mut frame, true, now)? {
             Ok(Some(frame))
         } else {
             Ok(None)
@@ -209,7 +217,7 @@ impl FrameReassembler {
         packet_bytes: &[u8],
         out_frame: &mut ReassembledFrame,
     ) -> Result<bool, PacketError> {
-        self.process_packet_core(packet_bytes, out_frame, false)
+        self.process_packet_core(packet_bytes, out_frame, false, Instant::now())
     }
 
     fn retire_incomplete(&mut self, frame: PartialFrame) {
@@ -220,7 +228,7 @@ impl FrameReassembler {
 
     /// Missing and expected fragments of retired frames after selective repair.
     pub fn take_fragment_counts(&mut self) -> (u64, u64) {
-        self.cleanup_stale_frames();
+        self.cleanup_stale_frames(Instant::now());
         (
             std::mem::take(&mut self.missing_fragments),
             std::mem::take(&mut self.expected_fragments),
@@ -244,8 +252,8 @@ impl FrameReassembler {
         self.pending_frames.contains_key(&frame_id)
     }
 
-    fn evict_for_capacity(&mut self) {
-        self.cleanup_stale_frames();
+    fn evict_for_capacity(&mut self, now: Instant) {
+        self.cleanup_stale_frames(now);
         if self.pending_frames.len() >= self.max_pending_frames {
             // При переполнении сначала вытесняем самый старый по времени вставки P-кадр
             // (строгий полный порядок `(created_at, insertion_seq)`), сохраняя
@@ -314,6 +322,7 @@ impl FrameReassembler {
         packet_bytes: &[u8],
         out_frame: &mut ReassembledFrame,
         take_pooled_data: bool,
+        now: Instant,
     ) -> Result<bool, PacketError> {
         let (header, payload) = DatagramHeader::parse(packet_bytes)?;
 
@@ -355,12 +364,11 @@ impl FrameReassembler {
         // Периодическая очистка устаревших кадров раз в 25 мс.
         // Выполняем до проверки pending_frames, чтобы просроченный старый кадр
         // не мог «воскреснуть» при приходе запоздалого пакета.
-        if self.last_cleanup.elapsed() >= Duration::from_millis(25) {
-            self.cleanup_stale_frames();
-            self.last_cleanup = Instant::now();
+        if now.saturating_duration_since(self.last_cleanup) >= Duration::from_millis(25) {
+            self.cleanup_stale_frames(now);
+            self.last_cleanup = now;
         }
 
-        let now = Instant::now();
         let pending_len = self.pending_frames.len();
 
         let completed_partial = match self.pending_frames.entry(frame_id) {
@@ -483,7 +491,7 @@ impl FrameReassembler {
                     });
                     return Ok(false);
                 } else {
-                    self.evict_for_capacity();
+                    self.evict_for_capacity(now);
 
                     let mut chunks = Self::alloc_slot_vec_from_pool(
                         &mut self.slot_vec_pool,
@@ -749,8 +757,7 @@ impl FrameReassembler {
         }
     }
 
-    fn cleanup_stale_frames(&mut self) {
-        let now = Instant::now();
+    fn cleanup_stale_frames(&mut self, now: Instant) {
         let max_age = self.max_frame_age;
         self.evict_ids.clear();
         for (&id, frame) in &self.pending_frames {

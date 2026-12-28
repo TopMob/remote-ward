@@ -242,7 +242,8 @@ impl FrameReassembler {
 
     pub fn reset_chain(&mut self, through: Option<u32>) {
         for (id, frame) in std::mem::take(&mut self.pending_frames) {
-            self.retire_incomplete(id, frame);
+            self.completed[id as usize % 16] = Some(id);
+            self.recycle_frame_chunks(frame);
         }
         if let Some(last) = through {
             self.delivered_through(last);
@@ -1676,6 +1677,28 @@ mod tests {
         assert_eq!(r.take_loss_counts(), (0, 0, 0));
         assert_eq!(r.take_repair_stats().late, 1);
         assert!(!r.is_frame_pending(u32::MAX));
+    }
+
+    #[test]
+    fn resetting_mid_frame_does_not_inflate_loss_or_erase_real_loss() {
+        let start = Instant::now();
+        let mut r = FrameReassembler::new(Duration::from_millis(50));
+        r.set_expected_session_id(Some(7));
+        let packets = |id| FramePacketizer::packetize_to_datagrams(7, id, 1, true, &[1; 100], 1);
+        let expired = FramePacketizer::packetize_to_datagrams(7, 41, 1, true, &[1; 8], 4);
+        r.process_packet_at(&expired[0], start).unwrap();
+        let now = start + Duration::from_millis(51);
+        let interrupted = packets(42);
+        r.process_packet_at(&interrupted[0], now).unwrap();
+        r.reset_chain(Some(42));
+        for packet in &interrupted[1..] {
+            assert!(r.process_packet_at(packet, now).unwrap().is_none());
+        }
+        assert_eq!(r.take_loss_counts(), (1, 0, 2));
+        r.process_packet_at(&packets(43)[0], now).unwrap();
+        r.reset_chain(None);
+        assert_eq!(r.take_loss_counts(), (0, 0, 0));
+        assert!(!r.has_pending_keyframe());
     }
 
     #[test]

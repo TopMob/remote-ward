@@ -1,4 +1,3 @@
-use super::supervisor::sync_injector_region_blocking;
 use super::*;
 #[derive(Default)]
 struct AutomaticRefresh {
@@ -461,26 +460,24 @@ impl RemoteWardHost {
                                             let session_state = Arc::clone(&state);
                                             let slot = Arc::clone(&control_video);
                                             let request = hello.clone();
-                                            let association = socket.clone();
-                                            let release = injector.clone();
                                             let negotiated_fps =
                                                 negotiate_client_fps(hello.target_fps, config_fps);
                                             let prepared = encoder_setup::run(deadline, permit, move |pending| {
-                                                prepare_session(
+                                                let plan = prepare_session(
                                                     &session_state,
                                                     &slot,
                                                     &request,
                                                     src,
-                                                    (expected_token, active_sid, |sid| {
-                                                        if active_sid != sid { release.release_all(); }
-                                                        association.activate(src, sid)
-                                                    }, pending),
+                                                    (expected_token, active_sid, pending),
                                                     negotiated_fps,
                                                     initial_limits,
-                                                )
+                                                )?;
+                                                let monitor = session_state.target_monitor_index.load(Ordering::Acquire);
+                                                let region = ScreenCaptureSession::monitor_region(monitor as usize);
+                                                Ok::<_, &'static str>((plan, monitor, region))
                                             })
                                             .await;
-                                            let (new_sid, selected, real_w, real_h) = match prepared {
+                                            let (mut plan, monitor, region) = match prepared {
                                                 Ok(Ok(plan)) => plan,
                                                 Ok(Err(reason)) => {
                                                     tracing::warn!(stage = "host_handshake", reason,
@@ -504,28 +501,9 @@ impl RemoteWardHost {
                                                 }
                                             };
 
-                                            tracing::info!(
-                                                "Клиент подключился: {} (v{}) с адреса {} [session_id={}]",
-                                                hello.client_name,
-                                                hello.client_version,
-                                                src,
-                                                new_sid
-                                            );
-
-                                            // Синхронизируем инжектор ввода с координатами и разрешением активного монитора хоста
-                                            if real_w > 0 && real_h > 0 {
-                                                let mon_idx =
-                                                    state.target_monitor_index.load(Ordering::Relaxed);
-                                                sync_injector_region_blocking(
-                                                    &injector,
-                                                    mon_idx,
-                                                    state.display_width.load(Ordering::Relaxed),
-                                                    state.display_height.load(Ordering::Relaxed),
-                                                )
-                                                .await;
-                                            }
-
-                                            // Авто-согласование стратегии трансляции (UltraLAN, StandardWiFi, WanRemote)
+                                            let new_sid = plan.sid;
+                                            let selected = plan.codec;
+                                            let (real_w, real_h) = plan.dimensions;
                                             let is_local_lan = src.ip().is_loopback()
                                                 || match src.ip() {
                                                     std::net::IpAddr::V4(ipv4) => ipv4.is_private(),
@@ -544,15 +522,6 @@ impl RemoteWardHost {
                                                 core_protocol::StreamingStrategy::WanRemote
                                             };
 
-                                            tracing::info!(
-                                                "[АВТО-СТРАТЕГИЯ] Согласована стратегия: {:?} [FPS: {}, FastSync: {}, Кодек: {:?}]",
-                                                strategy, negotiated_fps, hello.supports_tearing, selected
-                                            );
-
-                                            if state.session_id.load(Ordering::Acquire) != new_sid {return;}
-                                            paced_sender_ctrl.set_target_fps(negotiated_fps);
-                                            socket.set_outbound_rate(state.target_bitrate_kbps.load(Ordering::Acquire));
-
                                             let response = ControlMessage::ServerHello(ServerHello {
                                                 server_name: "remote-ward-host".into(),
                                                 server_version: "0.1.0".into(),
@@ -567,12 +536,25 @@ impl RemoteWardHost {
                                                 video_port,
                                             });
 
-                                            if let Ok(resp_bytes) = response.to_packet() {
-                                                let _ = socket.send_to(&resp_bytes, src).await;
-                                                tracing::info!(
-                                                    "Сессия установлена. Кодек: {:?}, адрес клиента: {}",
-                                                    selected, src
-                                                );
+                                            let Ok(bytes) = response.to_packet() else { return };
+                                            let result = plan.commit(&state, &control_video, deadline, || {
+                                                if state.target_monitor_index.load(Ordering::Acquire) != monitor {
+                                                    return Err(std::io::ErrorKind::ConnectionAborted.into());
+                                                }
+                                                socket.try_accept_session(src, new_sid, &bytes, deadline)
+                                            }, |replacement| {
+                                                if replacement { injector.release_all(); }
+                                                let (x, y, w, h) = region.unwrap_or_else(|| (0, 0,
+                                                    state.display_width.load(Ordering::Relaxed),
+                                                    state.display_height.load(Ordering::Relaxed),
+                                                ));
+                                                injector.update_region(x, y, w, h);
+                                                paced_sender_ctrl.set_target_fps(negotiated_fps);
+                                                socket.set_outbound_rate(state.target_bitrate_kbps.load(Ordering::Acquire));
+                                            }).await;
+                                            match result {
+                                                Ok(()) => tracing::info!(?selected, ?strategy, negotiated_fps, real_w, real_h, "session established"),
+                                                Err(error) => tracing::warn!(%error, "session activation cancelled"),
                                             }
                                         });
                                     }

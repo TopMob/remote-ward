@@ -206,12 +206,22 @@ impl Pipeline {
     }
 
     pub fn install(&mut self, candidate: &mut Self) -> bool {
+        self.install_after(candidate, || Ok::<_, std::convert::Infallible>(()))
+            .unwrap()
+    }
+
+    pub fn install_after<E>(
+        &mut self,
+        candidate: &mut Self,
+        accept: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
         if self.source_epoch != candidate.source_epoch
             || self.source != candidate.source
             || candidate.active.is_none()
         {
-            return false;
+            return Ok(false);
         }
+        accept()?;
         if let Some((_, Execution::Worker(worker, _) | Execution::ScaledWorker(worker, _))) =
             &self.active
         {
@@ -222,7 +232,7 @@ impl Pipeline {
         self.limit = candidate.limit;
         self.retry = None;
         self.cadence = Cadence::default();
-        true
+        Ok(true)
     }
 
     pub fn limit(&self) -> StreamSize {

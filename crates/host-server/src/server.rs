@@ -609,11 +609,12 @@ mod tests {
                 &slot,
                 &h,
                 src,
-                (42, 0, |_| {}, || true),
+                (42, 0, || true),
                 60,
                 (Some(2000), StreamSize::Native)
-            ),
-            Err("waiting for capture device")
+            )
+            .err(),
+            Some("waiting for capture device")
         );
         for invalid_rate in [0, 999, 100_001, u32::MAX] {
             assert_eq!(
@@ -622,11 +623,12 @@ mod tests {
                     &slot,
                     &h,
                     src,
-                    (42, 0, |_| {}, || true),
+                    (42, 0, || true),
                     60,
                     (Some(invalid_rate), StreamSize::Native)
-                ),
-                Err("invalid video rate")
+                )
+                .err(),
+                Some("invalid video rate")
             );
         }
         assert_eq!(
@@ -635,11 +637,12 @@ mod tests {
                 &slot,
                 &h,
                 src,
-                (42, 99, |_| {}, || true),
+                (42, 99, || true),
                 60,
                 (None, StreamSize::Native)
-            ),
-            Err("expired handshake")
+            )
+            .err(),
+            Some("expired handshake")
         );
         h.protocol_version += 1;
         assert_eq!(
@@ -648,11 +651,12 @@ mod tests {
                 &slot,
                 &h,
                 src,
-                (42, 0, |_| {}, || true),
+                (42, 0, || true),
                 60,
                 (Some(2000), StreamSize::Native)
-            ),
-            Err("incompatible protocol")
+            )
+            .err(),
+            Some("incompatible protocol")
         );
         assert_eq!(state.session_id.load(Ordering::Acquire), 0);
         assert!(state.client_endpoint.read().is_none());
@@ -683,11 +687,12 @@ mod tests {
                     &slot,
                     &h,
                     src,
-                    (42, 0, |_| {}, || true),
+                    (42, 0, || true),
                     clamped,
                     (Some(10_000), StreamSize::Native)
-                ),
-                Err("waiting for capture device"),
+                )
+                .err(),
+                Some("waiting for capture device"),
                 "clamped FPS {} (from {}) should pass FPS validation",
                 clamped,
                 requested
@@ -705,11 +710,12 @@ mod tests {
                 &slot,
                 &h,
                 src,
-                (42, 0, |_| {}, || true),
+                (42, 0, || true),
                 5,
                 (Some(10_000), StreamSize::Native)
-            ),
-            Err("invalid frame rate")
+            )
+            .err(),
+            Some("invalid frame rate")
         );
     }
 

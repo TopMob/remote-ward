@@ -209,6 +209,40 @@ impl Control {
         }
         None
     }
+    pub fn try_accept_session(
+        &self,
+        src: SocketAddr,
+        session_id: u64,
+        response: &[u8],
+        deadline: std::time::Instant,
+    ) -> io::Result<()> {
+        let mut active = self.active.write();
+        let mut confirmed = self.confirmed.lock();
+        let pending = confirmed.as_ref().filter(|p| p.addr == src);
+        let peer = pending
+            .or_else(|| active.as_ref().filter(|p| p.addr == src))
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let mut buf = [0; MAX + 24];
+        let wire = peer.seal(0, response, &mut buf)?;
+        if std::time::Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let sent = self.raw.try_send_to(wire, src)?;
+        if sent != wire.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        let mut budget = peer.egress.lock();
+        if peer.media_session.swap(session_id, Ordering::AcqRel) != session_id {
+            *budget = Default::default();
+        }
+        budget.record(Ok(sent), None)?;
+        drop(budget);
+        if pending.is_some() {
+            *active = confirmed.take();
+        }
+        Ok(())
+    }
+
     pub fn activate(&self, src: SocketAddr, session_id: u64) {
         let peer = {
             let mut confirmed = self.confirmed.lock();
@@ -384,6 +418,8 @@ mod tests {
             let mut plain = [0; 512];
             let (n, _) = client.recv_from(&mut plain).await.unwrap();
             assert_eq!(&plain[..n], b"ready");
+            let (n, _) = client.recv_from(&mut plain).await.unwrap();
+            assert_eq!(&plain[..n], b"active");
         };
         let server = async {
             let mut wire = [0; 512];
@@ -395,7 +431,18 @@ mod tests {
                         core_protocol::ControlMessage::from_packet(&plain[..n]),
                         Ok(core_protocol::ControlMessage::ClientHello(_))
                     ));
-                    host.activate(from, 42);
+                    host.raw.writable().await.unwrap();
+                    let now = std::time::Instant::now();
+                    assert_eq!(
+                        host.try_accept_session(from, 41, b"expired", now)
+                            .unwrap_err()
+                            .kind(),
+                        io::ErrorKind::TimedOut
+                    );
+                    assert!(host.active.read().is_none());
+                    assert!(host.confirmed.lock().is_some());
+                    host.try_accept_session(from, 42, b"ready", now + Duration::from_secs(2))
+                        .unwrap();
                     let media = host.media(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
                     let stale = core_protocol::DatagramHeader::new_hole_punch(41);
                     assert_eq!(
@@ -403,8 +450,8 @@ mod tests {
                         io::ErrorKind::InvalidData
                     );
                     assert!(host.send_session(41, b"stale", from).await.is_err());
-                    host.send_session(42, b"ready", from).await.unwrap();
                     assert_eq!(host.set_outbound_rate(1000).control, 5 + 24);
+                    host.send_session(42, b"active", from).await.unwrap();
                     break;
                 }
             }

@@ -46,20 +46,38 @@ fn encoder_probe_matches_first_frame_budget_with_default_audio() {
     }
 }
 
+pub(super) struct PreparedSession {
+    pub sid: u64,
+    pub codec: VideoCodec,
+    pub dimensions: (u32, u32),
+    previous: u64,
+    candidate: Option<Pipeline>,
+    src: SocketAddr,
+    video_addr: SocketAddr,
+    size: StreamSize,
+    bitrate_kbps: u32,
+    fps: u32,
+}
+
+impl Drop for PreparedSession {
+    fn drop(&mut self) {
+        if let Some(candidate) = self.candidate.take() {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_blocking(move || drop(candidate));
+            }
+        }
+    }
+}
+
 pub(super) fn prepare_session(
     state: &ServerState,
     video: &Mutex<Pipeline>,
     hello: &core_protocol::ClientHello,
     src: SocketAddr,
-    (expected_token, expected_session, activate, pending): (
-        u64,
-        u64,
-        impl FnOnce(u64),
-        impl Fn() -> bool,
-    ),
+    (expected_token, expected_session, pending): (u64, u64, impl Fn() -> bool),
     fps: u32,
     (requested_rate, size): (Option<u32>, StreamSize),
-) -> Result<(u64, VideoCodec, u32, u32), &'static str> {
+) -> Result<PreparedSession, &'static str> {
     if hello.protocol_version != u32::from(PROTOCOL_VERSION) {
         return Err("incompatible protocol");
     }
@@ -101,9 +119,19 @@ pub(super) fn prepare_session(
     } else {
         SocketAddr::new(src.ip(), hello.video_port)
     };
-    // A delayed reply may race a retransmitted hello. Reuse an identical live
-    // session so the client can safely consume either response.
-    let active = state.session_id.load(Ordering::Acquire);
+    let active = expected_session;
+    let plan = |sid, codec, candidate| PreparedSession {
+        sid,
+        codec,
+        candidate,
+        previous: active,
+        dimensions: (w, h),
+        src,
+        video_addr,
+        size,
+        bitrate_kbps,
+        fps,
+    };
     if active != 0
         && endpoint == Some(src)
         && *state.client_endpoint.read() == Some(video_addr)
@@ -115,11 +143,7 @@ pub(super) fn prepare_session(
             .is_some_and(|codec| hello.supported_codecs.contains(&codec))
         && elapsed < Duration::from_secs(2)
     {
-        *state.last_client_activity.lock() = Instant::now();
-        state.force_keyframe.store(true, Ordering::Release);
-        state.keyframe_notify.notify_one();
-        activate(active);
-        return Ok((active, slot.codec().ok_or("no common encoder")?, w, h));
+        return Ok(plan(active, slot.codec().ok_or("no common encoder")?, None));
     }
     let sid = generate_nonzero_random_u64().map_err(|_| "session ID unavailable")?;
     let mut candidate = slot.candidate(size);
@@ -151,42 +175,131 @@ pub(super) fn prepare_session(
         return Err("expired encoder probe");
     }
     let codec = codec.ok_or("no common encoder")?;
-    let mut slot = video.lock();
-    let _guard = state.session_lifecycle_lock.lock();
-    if !current() || !slot.install(&mut candidate) {
-        return Err("expired encoder probe");
+    Ok(plan(sid, codec, Some(candidate)))
+}
+
+impl PreparedSession {
+    pub(super) async fn commit(
+        &mut self,
+        state: &ServerState,
+        video: &Mutex<Pipeline>,
+        deadline: Instant,
+        mut reply: impl FnMut() -> std::io::Result<()>,
+        mut activate: impl FnMut(bool),
+    ) -> std::io::Result<()> {
+        use std::io::ErrorKind;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            match self.try_commit(state, video, &mut reply, &mut activate) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                result => return result,
+            }
+        }
     }
-    tracing::info!(
-        stage = "encoder_prepare",
-        ?codec,
-        width = w,
-        height = h,
-        fps,
-        bitrate_kbps,
-        ?size,
-        "encoder opened and produced a probe frame"
-    );
-    // A replacement session needs its own explicit microphone request.
-    *state.virtual_mic.lock() = None;
-    *state.last_held_input.lock() = None;
-    *state.stream_ceiling.write() = size;
-    state.capture_us.store(0, Ordering::Relaxed);
-    state.encode_us.store(0, Ordering::Relaxed);
-    *state.stream_size.write() = size;
-    *state.last_client_activity.lock() = Instant::now();
-    *state.client_control_endpoint.write() = Some(src);
-    *state.client_endpoint.write() = Some(video_addr);
-    *state.selected_codec.write() = codec;
-    start_congestion(state, bitrate_kbps);
-    state.target_fps.store(fps, Ordering::Relaxed);
-    state
-        .host_audio_enabled
-        .store(INITIAL_HOST_AUDIO_ENABLED, Ordering::Release);
-    state.force_keyframe.store(true, Ordering::Release);
-    activate(sid);
-    state.session_id.store(sid, Ordering::Release);
-    state.keyframe_notify.notify_one();
-    Ok((sid, codec, w, h))
+
+    fn try_commit(
+        &mut self,
+        state: &ServerState,
+        video: &Mutex<Pipeline>,
+        reply: impl FnOnce() -> std::io::Result<()>,
+        activate: impl FnOnce(bool),
+    ) -> std::io::Result<()> {
+        use std::io::ErrorKind;
+        let mut slot = video.try_lock().ok_or(ErrorKind::WouldBlock)?;
+        let _guard = state
+            .session_lifecycle_lock
+            .try_lock()
+            .ok_or(ErrorKind::WouldBlock)?;
+        if !state.is_running.load(Ordering::Acquire)
+            || state.session_id.load(Ordering::Acquire) != self.previous
+            || (state
+                .client_control_endpoint
+                .read()
+                .is_some_and(|p| p != self.src)
+                && state.last_client_activity.lock().elapsed() <= Duration::from_secs(2))
+        {
+            return Err(ErrorKind::ConnectionAborted.into());
+        }
+        if let Some(candidate) = self.candidate.as_mut() {
+            if !slot.install_after(candidate, reply)? {
+                return Err(ErrorKind::ConnectionAborted.into());
+            }
+            self.configure(state);
+        } else {
+            if slot.codec() != Some(self.codec)
+                || slot.limit() != self.size
+                || slot.dimensions().map(|d| self.size.fit(d)) != Some(self.dimensions)
+            {
+                return Err(ErrorKind::ConnectionAborted.into());
+            }
+            reply()?;
+        }
+        activate(self.candidate.is_some());
+        *state.last_client_activity.lock() = Instant::now();
+        state.force_keyframe.store(true, Ordering::Release);
+        state.session_id.store(self.sid, Ordering::Release);
+        state.keyframe_notify.notify_one();
+        Ok(())
+    }
+
+    fn configure(&self, state: &ServerState) {
+        // A replacement session needs its own explicit microphone request.
+        *state.virtual_mic.lock() = None;
+        *state.last_held_input.lock() = None;
+        *state.stream_ceiling.write() = self.size;
+        state.capture_us.store(0, Ordering::Relaxed);
+        state.encode_us.store(0, Ordering::Relaxed);
+        *state.stream_size.write() = self.size;
+        *state.client_control_endpoint.write() = Some(self.src);
+        *state.client_endpoint.write() = Some(self.video_addr);
+        *state.selected_codec.write() = self.codec;
+        start_congestion(state, self.bitrate_kbps);
+        state.target_fps.store(self.fps, Ordering::Relaxed);
+        state
+            .host_audio_enabled
+            .store(INITIAL_HOST_AUDIO_ENABLED, Ordering::Release);
+    }
+}
+
+#[tokio::test]
+async fn expired_or_superseded_preparation_cannot_reply_or_activate() {
+    use std::io::ErrorKind;
+    let state = RemoteWardHost::new(HostConfig::default()).state();
+    let video = Mutex::new(Pipeline::default());
+    let src = SocketAddr::from(([127, 0, 0, 1], 8080));
+    let mut plan = PreparedSession {
+        sid: 8,
+        previous: 0,
+        candidate: Some(Pipeline::default()),
+        src,
+        video_addr: src,
+        size: StreamSize::Native,
+        codec: VideoCodec::H264,
+        dimensions: (1280, 720),
+        bitrate_kbps: 10_000,
+        fps: 60,
+    };
+    let no_reply = || panic!("stale reply");
+    let no_activation = |_| panic!("stale activation");
+    {
+        let _locked = video.lock();
+        let result = plan.try_commit(&state, &video, no_reply, no_activation);
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+    let result = plan
+        .commit(&state, &video, Instant::now(), no_reply, no_activation)
+        .await;
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+    assert_eq!(state.session_id.load(Ordering::Acquire), 0);
+    state.session_id.store(9, Ordering::Release);
+    let result = plan.try_commit(&state, &video, no_reply, no_activation);
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::ConnectionAborted);
+    assert_eq!(state.session_id.load(Ordering::Acquire), 9);
+    assert!(state.client_control_endpoint.read().is_none());
 }
 
 /// Сравнение двух 64-битных токенов за постоянное время (защита от timing-атак).

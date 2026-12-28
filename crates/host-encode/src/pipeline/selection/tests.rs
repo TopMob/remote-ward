@@ -301,6 +301,12 @@ fn rejected_cached_idr_falls_back_and_cancelled_encoder_drops_before_install() {
     assert!(!accepted.load(Ordering::Acquire));
     let mut retry = slot.candidate(StreamSize::Native);
     retry.prepare(settings).unwrap();
+    assert_eq!(
+        slot.install_after(&mut retry, || Err("reply expired")),
+        Err("reply expired")
+    );
+    assert!(slot.codec().is_none());
+    assert_eq!(retry.codec(), Some(settings.codec));
     assert!(slot.install(&mut retry));
     assert_eq!(slot.selected.unwrap().0, Backend::Software);
     slot.idle();

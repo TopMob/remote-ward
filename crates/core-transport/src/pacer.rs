@@ -2,6 +2,9 @@ use std::time::Duration;
 
 /// Минимальный интервал между пачками (burst) для предотвращения busy-spin на 60–120 FPS
 const MIN_BURST_INTERVAL_NS: u128 = 750_000; // 0.75 мс
+pub const BURST_BYTES: usize = 24 * 1024;
+pub const BURST_TIME: Duration = Duration::from_micros(350);
+pub const BURST_GAP: Duration = Duration::from_micros(160);
 
 /// План отправки кадра пачками с наносекундными абсолютными смещениями
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +15,29 @@ pub struct BurstSchedule {
 }
 
 impl BurstSchedule {
+    pub fn bounded(self, packets: usize, largest: usize, cap: usize) -> Self {
+        let burst_size = self
+            .burst_size
+            .min(cap.max(1))
+            .min((BURST_BYTES / largest.max(1)).max(1));
+        let burst_count = packets.div_ceil(burst_size);
+        let span = self.deadline_offset(self.burst_count.saturating_sub(1));
+        Self {
+            burst_size,
+            burst_count,
+            burst_interval: span / burst_count.saturating_sub(1).max(1) as u32,
+        }
+    }
+
+    pub fn next(&self, sent: usize, elapsed: Duration, bounded: bool) -> Duration {
+        let nominal = self.deadline_offset(sent / self.burst_size);
+        if bounded {
+            nominal.max(elapsed + BURST_GAP)
+        } else {
+            nominal
+        }
+    }
+
     /// Абсолютное смещение дедлайна от `frame_start` для пачки с индексом `burst_index`
     #[inline]
     pub fn deadline_offset(&self, burst_index: usize) -> Duration {
@@ -116,6 +142,19 @@ impl PacketPacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_wakeup_does_not_merge_bursts_or_bank_idle_credit() {
+        let schedule = PacketPacer::default()
+            .calculate_burst_schedule(240, 144)
+            .bounded(240, 1264, usize::MAX);
+        assert_eq!(schedule.burst_size, 19);
+        for elapsed in [Duration::from_millis(12), Duration::from_secs(30)] {
+            for sent in [1, 19, 38, 57] {
+                assert_eq!(schedule.next(sent, elapsed, true), elapsed + BURST_GAP);
+            }
+        }
+    }
 
     #[test]
     fn test_pacer_calculation() {

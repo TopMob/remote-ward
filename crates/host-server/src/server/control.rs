@@ -1,6 +1,7 @@
 use super::supervisor::sync_injector_region_blocking;
 use super::*;
 pub(super) struct NackRequest {
+    pub(super) queued: Instant,
     pub(super) session_id: u64,
     pub(super) frame_id: u32,
     pub(super) missing_indices: Vec<u16>,
@@ -526,6 +527,7 @@ impl RemoteWardHost {
                                                 if let Err(
                                                     tokio::sync::mpsc::error::TrySendError::Full(_),
                                                 ) = nack_tx_ctrl.try_send(NackRequest {
+                                                    queued: Instant::now(),
                                                     session_id: active_sid,
                                                     frame_id,
                                                     missing_indices: sanitized,

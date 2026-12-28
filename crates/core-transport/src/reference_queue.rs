@@ -35,10 +35,34 @@ impl<T> ReferenceQueue<T> {
     pub fn pop_front(&mut self) -> Option<T> {
         self.frames.pop_front()
     }
+    pub fn invalidate_chain(
+        &mut self,
+        independent: impl FnOnce(&T) -> bool,
+        discard: impl FnMut(T),
+    ) -> bool {
+        if self.waiting || self.frames.front().is_some_and(independent) {
+            return false;
+        }
+        self.frames.drain(..).for_each(discard);
+        self.waiting = true;
+        true
+    }
     pub fn clear(&mut self) {
         self.frames.clear();
         self.waiting = true;
     }
+}
+
+#[test]
+fn partial_send_discards_dependents_but_preserves_new_idr() {
+    let mut q = ReferenceQueue::new(4);
+    q.push(1, false, |_| {});
+    assert!(q.invalidate_chain(|_| false, |x| assert_eq!(x, 1)));
+    assert!(!q.invalidate_chain(|_| false, |_| unreachable!()));
+    q.push(2, false, |x| assert_eq!(x, 2));
+    q.push(3, true, |_| {});
+    assert!(!q.invalidate_chain(|x| *x == 3, |_| unreachable!()));
+    assert_eq!(q.pop_front(), Some(3));
 }
 
 #[test]

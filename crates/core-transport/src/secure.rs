@@ -349,10 +349,19 @@ impl Media {
     }
 }
 impl crate::sender::Datagram for Media {
+    fn wire_overhead(&self) -> usize {
+        24
+    }
+    fn outbound_delay(&self) -> Duration {
+        outbound_delay(&self.active)
+    }
     fn send_datagram(&self, data: &[u8], target: SocketAddr) -> io::Result<usize> {
         self.send_to(data, target)
     }
 }
+
+#[cfg(test)]
+mod pacing_probe;
 
 #[cfg(test)]
 mod tests {

@@ -89,6 +89,7 @@ impl RemoteWardHost {
 
         // Структура исходящего кадра для развязки захвата экрана и сетевой отправки с пейсингом
         struct OutgoingVideoFrame {
+            keyframe: bool,
             generation: host_encode::Generation,
             session_id: u64,
             frame_id: u32,
@@ -142,18 +143,32 @@ impl RemoteWardHost {
                                 paced_sender_worker.nack_buffer().lock().clear();
                                 history = Some((frame.session_id, frame.generation.clone()));
                             }
-                            match paced_sender_worker.send_frame_packets(
+                            let active = || is_running_sender.load(Ordering::Acquire)
+                                && frame.generation.is_active()
+                                && frame.session_id == sender_state.session_id.load(Ordering::Acquire);
+                            let start = Instant::now();
+                            let result = paced_sender_worker.send_frame_while(
                                 frame.frame_id,
                                 &frame.packets[..frame.packet_count],
                                 frame.target_addr,
-                            ) {
-                                Ok(()) => {
-                                    sender_state
-                                        .video_packets_sent_window
-                                        .fetch_add(frame.packet_count as u32, Ordering::Relaxed);
-                                }
-                                Err(e) => {
-                                    tracing::warn!("Ошибка отправки видеопакетов: {:?}", e);
+                                active,
+                            );
+                            let sent = result.as_ref().map_or_else(|(n, _)| *n, |n| *n);
+                            tracing::trace!(frame_id = frame.frame_id, keyframe = frame.keyframe,
+                                sent, total = frame.packet_count,
+                                duration_us = start.elapsed().as_micros() as u64, "frame sent");
+                            if active() {
+                                sender_state.video_packets_sent_window.fetch_add(sent as u32, Ordering::Relaxed);
+                                if let Err((_, e)) = result {
+                                    tracing::warn!(sent, total = frame.packet_count, %e, "video send failed");
+                                    let mut queue = outgoing_worker.lock();
+                                    if active() && queue.invalidate_chain(
+                                        |next| next.keyframe,
+                                        |old| { let _ = packet_pool_tx.try_send(old.packets); },
+                                    ) {
+                                        sender_state.force_keyframe.store(true, Ordering::Release);
+                                        sender_state.keyframe_notify.notify_one();
+                                    }
                                 }
                             }
                             let _ = packet_pool_tx.try_send(frame.packets);
@@ -280,6 +295,7 @@ impl RemoteWardHost {
             }
             let broken = queue.push(
                 OutgoingVideoFrame {
+                    keyframe: unit.keyframe,
                     generation: unit.generation,
                     session_id: unit.session_id,
                     frame_id,

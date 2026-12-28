@@ -396,6 +396,9 @@ impl AudioRx {
     }
 }
 #[cfg(test)]
+mod pacing_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

@@ -75,6 +75,17 @@ impl NackBuffer {
         self.frames.clear();
         self.allocated = 0;
     }
+    pub(crate) fn discard(&mut self, frame_id: u32) {
+        if let Some(idx) = self
+            .frames
+            .iter()
+            .rposition(|slot| slot.frame_id == frame_id)
+        {
+            if let Some(slot) = self.frames.remove(idx) {
+                self.allocated -= slot.allocated;
+            }
+        }
+    }
     fn remove_oldest(&mut self) {
         if let Some(old) = self.frames.pop_front() {
             self.allocated -= old.allocated;

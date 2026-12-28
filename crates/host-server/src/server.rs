@@ -452,7 +452,11 @@ impl RemoteWardHost {
                 })?
         };
 
-        let paced_sender = Arc::new(PacedSender::new(Arc::clone(&video_socket), self.config.fps));
+        let bounded = std::env::var("REMOTE_WARD_PACING").as_deref() != Ok("legacy");
+        let paced_sender = Arc::new(
+            PacedSender::new(Arc::clone(&video_socket), self.config.fps)
+                .with_bounded_bursts(bounded),
+        );
 
         // Выделенный поток с ограниченной очередью для ретрансмита NACK, чтобы блокирующие
         // UDP send_to не останавливали воркеры асинхронного рантайма Tokio
@@ -468,15 +472,23 @@ impl RemoteWardHost {
                     while is_running_nack.load(Ordering::Relaxed) {
                         match nack_rx.blocking_recv() {
                             Some(req) => {
-                                if nack_owner.session_id.load(Ordering::Acquire) != req.session_id
-                                    || *nack_owner.client_endpoint.read() != Some(req.target_addr)
-                                {
+                                let active = || {
+                                    nack_owner.is_running.load(Ordering::Acquire)
+                                        && nack_owner.session_id.load(Ordering::Acquire)
+                                            == req.session_id
+                                        && *nack_owner.client_endpoint.read()
+                                            == Some(req.target_addr)
+                                        && req.queued.elapsed() < Duration::from_millis(50)
+                                };
+                                if !active() {
                                     continue;
                                 }
-                                let count = paced_sender_nack.handle_nack_retransmit(
+                                let count = paced_sender_nack.retransmit_while(
                                     req.frame_id,
                                     &req.missing_indices,
                                     req.target_addr,
+                                    nack_owner.host_audio_enabled.load(Ordering::Relaxed),
+                                    active,
                                 );
                                 tracing::trace!(
                                     "[NACK] Повторно отправлено {} пакетов для кадра #{}",

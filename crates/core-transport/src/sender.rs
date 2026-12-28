@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::nack::NackBuffer;
-use crate::pacer::PacketPacer;
+use crate::pacer::{BurstSchedule, PacketPacer, BURST_TIME};
 
 /// Максимальное число уникальных индексов пакетов в одном запросе NACK
 pub const MAX_NACK_INDICES_PER_REQUEST: usize = 32;
@@ -210,7 +210,13 @@ fn send_to_with_retry(
     packet: &[u8],
     target_addr: SocketAddr,
 ) -> std::io::Result<usize> {
-    send_packet_with_retry(|| socket.send_datagram(packet, target_addr))
+    send_packet_with_retry(|| {
+        let n = socket.send_datagram(packet, target_addr)?;
+        if n != packet.len() {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        Ok(n)
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -253,6 +259,12 @@ impl NackRetransmitState {
 }
 
 pub trait Datagram {
+    fn wire_overhead(&self) -> usize {
+        0
+    }
+    fn outbound_delay(&self) -> Duration {
+        Duration::ZERO
+    }
     fn send_datagram(&self, data: &[u8], target: SocketAddr) -> std::io::Result<usize>;
 }
 impl Datagram for UdpSocket {
@@ -261,6 +273,7 @@ impl Datagram for UdpSocket {
     }
 }
 pub struct PacedSender<S = UdpSocket> {
+    bounded: bool,
     socket: Arc<S>,
     pacer: PacketPacer,
     nack_buffer: Arc<Mutex<NackBuffer>>,
@@ -271,6 +284,7 @@ pub struct PacedSender<S = UdpSocket> {
 impl<S: Datagram> PacedSender<S> {
     pub fn new(socket: Arc<S>, target_fps: u32) -> Self {
         Self {
+            bounded: true,
             socket,
             pacer: PacketPacer::default(),
             nack_buffer: Arc::new(Mutex::new(NackBuffer::new())),
@@ -286,6 +300,7 @@ impl<S: Datagram> PacedSender<S> {
         target_fps: u32,
     ) -> Self {
         Self {
+            bounded: true,
             socket,
             pacer,
             nack_buffer,
@@ -302,6 +317,7 @@ impl<S: Datagram> PacedSender<S> {
         nack_config: NackRateLimitConfig,
     ) -> Self {
         Self {
+            bounded: true,
             socket,
             pacer,
             nack_buffer,
@@ -312,6 +328,11 @@ impl<S: Datagram> PacedSender<S> {
 
     pub fn nack_buffer(&self) -> Arc<Mutex<NackBuffer>> {
         Arc::clone(&self.nack_buffer)
+    }
+
+    pub fn with_bounded_bursts(mut self, enabled: bool) -> Self {
+        self.bounded = enabled;
+        self
     }
 
     pub fn target_fps(&self) -> u32 {
@@ -329,24 +350,27 @@ impl<S: Datagram> PacedSender<S> {
         packets: &[Vec<u8>],
         target_addr: SocketAddr,
     ) -> Result<(), std::io::Error> {
-        let total_packets = packets.len();
-        if total_packets == 0 {
-            return Ok(());
-        }
-        if total_packets > core_protocol::MAX_PACKETS_PER_FRAME {
-            tracing::warn!(
-                "[PacedSender] Кадр #{} отброшен: {} пакетов превышает лимит {}",
-                frame_id,
-                total_packets,
-                core_protocol::MAX_PACKETS_PER_FRAME
-            );
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "frame packet count exceeds MAX_PACKETS_PER_FRAME",
-            ));
-        }
+        self.send_frame_while(frame_id, packets, target_addr, || true)
+            .map(|_| ())
+            .map_err(|(_, e)| e)
+    }
 
-        // 1. Инициализируем запись в буфере NACK без аллокаций при повторном использовании слотов
+    pub fn send_frame_while(
+        &self,
+        frame_id: u32,
+        packets: &[Vec<u8>],
+        target: SocketAddr,
+        active: impl Fn() -> bool,
+    ) -> Result<usize, (usize, std::io::Error)> {
+        if packets.is_empty() {
+            return Ok(0);
+        }
+        if packets.len() > core_protocol::MAX_PACKETS_PER_FRAME {
+            return Err((0, std::io::ErrorKind::InvalidInput.into()));
+        }
+        if !active() {
+            return Err((0, std::io::ErrorKind::Interrupted.into()));
+        }
         {
             let mut nb = self.nack_buffer.lock();
             nb.begin_frame(frame_id);
@@ -354,29 +378,89 @@ impl<S: Datagram> PacedSender<S> {
                 nb.buffer_packet_slice(frame_id, idx as u16, pkt);
             }
         }
-
-        // 2. Рассчитываем наносекундное расписание пачек (bursts) от абсолютного старта кадра
-        let frame_start = Instant::now();
-        let effective_fps = self.target_fps.load(Ordering::Relaxed);
-        let schedule = self
-            .pacer
-            .calculate_burst_schedule(total_packets, effective_fps);
-
-        // 3. Отправляем пакеты пачками, выдерживая абсолютные дедлайны `frame_start + burst_idx * burst_interval`
-        for (idx, packet) in packets.iter().enumerate() {
-            send_to_with_retry(self.socket.as_ref(), packet, target_addr)?;
-
-            if schedule.burst_count > 1
-                && (idx + 1) % schedule.burst_size == 0
-                && idx + 1 < total_packets
-            {
-                let burst_idx = (idx + 1) / schedule.burst_size;
-                let deadline = frame_start + schedule.deadline_offset(burst_idx);
-                sleep_until(deadline);
-            }
+        let result = self.send_batches(frame_id, packets, target, None, active);
+        if result.is_err() {
+            self.nack_buffer.lock().discard(frame_id);
         }
+        result
+    }
 
-        Ok(())
+    fn send_batches(
+        &self,
+        frame_id: u32,
+        packets: &[Vec<u8>],
+        target: SocketAddr,
+        repair_cap: Option<usize>,
+        active: impl Fn() -> bool,
+    ) -> Result<usize, (usize, std::io::Error)> {
+        let repairs = repair_cap.is_some();
+        let mut schedule = if repairs {
+            BurstSchedule {
+                burst_size: packets.len(),
+                burst_count: 1,
+                burst_interval: Duration::ZERO,
+            }
+        } else {
+            self.pacer
+                .calculate_burst_schedule(packets.len(), self.target_fps())
+        };
+        let overhead = self.socket.wire_overhead();
+        if self.bounded {
+            let largest = packets.iter().map(Vec::len).max().unwrap_or_default() + overhead;
+            schedule = schedule.bounded(packets.len(), largest, repair_cap.unwrap_or(usize::MAX));
+        }
+        let start = Instant::now();
+        let mut deadline = start;
+        let mut sent = 0;
+        let mut previous = start;
+        while sent < packets.len() {
+            sleep_until(deadline);
+            if !active() {
+                return Err((sent, std::io::ErrorKind::Interrupted.into()));
+            }
+            let opened = Instant::now();
+            let first = sent;
+            let mut bytes = 0;
+            let mut failure = None;
+            while sent < packets.len() && sent - first < schedule.burst_size {
+                if self.bounded && sent != first && opened.elapsed() >= BURST_TIME {
+                    break;
+                }
+                let packet = &packets[sent];
+                if let Err(e) = send_to_with_retry(self.socket.as_ref(), packet, target) {
+                    failure = Some(e);
+                    break;
+                }
+                let now = Instant::now();
+                tracing::trace!(
+                    frame_id,
+                    repairs,
+                    index = sent,
+                    interval_us = now.duration_since(previous).as_micros() as u64,
+                    "datagram sent"
+                );
+                previous = now;
+                bytes += packet.len() + overhead;
+                sent += 1;
+            }
+            let end = Instant::now();
+            tracing::trace!(
+                frame_id,
+                repairs,
+                first,
+                count = sent - first,
+                bytes,
+                duration_us = end.duration_since(opened).as_micros() as u64,
+                late_us = opened.saturating_duration_since(deadline).as_micros() as u64,
+                failed = failure.is_some(),
+                "send burst"
+            );
+            if let Some(e) = failure {
+                return Err((sent, e));
+            }
+            deadline = start + schedule.next(sent, end.duration_since(start), self.bounded);
+        }
+        Ok(sent)
     }
 
     /// Повторная отправка пакетов по запросу NACK клиента с защитой от NACK-шторма.
@@ -390,6 +474,17 @@ impl<S: Datagram> PacedSender<S> {
         frame_id: u32,
         missing_indices: &[u16],
         target_addr: SocketAddr,
+    ) -> usize {
+        self.retransmit_while(frame_id, missing_indices, target_addr, false, || true)
+    }
+
+    pub fn retransmit_while(
+        &self,
+        frame_id: u32,
+        missing_indices: &[u16],
+        target_addr: SocketAddr,
+        audio: bool,
+        active: impl Fn() -> bool,
     ) -> usize {
         if missing_indices.is_empty() {
             return 0;
@@ -424,7 +519,13 @@ impl<S: Datagram> PacedSender<S> {
             .config
             .max_packets_per_frame
             .saturating_sub(budget.sent);
+        let pressure = self.bounded && self.socket.outbound_delay() >= Duration::from_millis(60);
         let allowed_count = MAX_NACK_INDICES_PER_REQUEST
+            .min(if pressure {
+                4
+            } else {
+                MAX_NACK_INDICES_PER_REQUEST
+            })
             .min(remaining_frame_budget)
             .min(state.tokens.floor() as usize);
         if allowed_count == 0 {
@@ -486,12 +587,42 @@ impl<S: Datagram> PacedSender<S> {
         }
         drop(nb);
 
-        let mut sent = 0usize;
-        for pkt in &state.packets_scratch[..copied_count] {
-            if send_to_with_retry(self.socket.as_ref(), pkt, target_addr).is_ok() {
-                sent += 1;
-            }
-        }
+        let packets = std::mem::take(&mut state.packets_scratch);
+        drop(state);
+        tracing::trace!(
+            frame_id,
+            copied_count,
+            history_us = now.elapsed().as_micros() as u64,
+            "repair prepared"
+        );
+        let valid = || {
+            active()
+                && self
+                    .nack_buffer
+                    .lock()
+                    .budget(frame_id, Instant::now())
+                    .is_some()
+        };
+        let cap = if pressure {
+            2
+        } else if audio {
+            4
+        } else {
+            8
+        };
+        let sent = self
+            .send_batches(
+                frame_id,
+                &packets[..copied_count],
+                target_addr,
+                Some(cap),
+                valid,
+            )
+            .unwrap_or_else(|(sent, error)| {
+                tracing::debug!(frame_id, sent, %error, "repair interrupted");
+                sent
+            });
+        self.nack_state.lock().packets_scratch = packets;
         sent
     }
 }
@@ -499,6 +630,85 @@ impl<S: Datagram> PacedSender<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Probe {
+        calls: AtomicU32,
+        fail_at: u32,
+        pressure: bool,
+    }
+
+    impl Datagram for Probe {
+        fn wire_overhead(&self) -> usize {
+            24
+        }
+        fn outbound_delay(&self) -> Duration {
+            Duration::from_millis(if self.pressure { 70 } else { 0 })
+        }
+        fn send_datagram(&self, data: &[u8], _: SocketAddr) -> std::io::Result<usize> {
+            if self.calls.fetch_add(1, Ordering::Relaxed) == self.fail_at {
+                return Err(std::io::ErrorKind::NetworkDown.into());
+            }
+            Ok(data.len())
+        }
+    }
+
+    #[test]
+    fn failed_and_cancelled_frames_are_not_repairable() {
+        let target = "127.0.0.1:42".parse().unwrap();
+        let probe = Arc::new(Probe {
+            calls: AtomicU32::new(0),
+            fail_at: 7,
+            pressure: false,
+        });
+        let sender = PacedSender::new(probe.clone(), 144);
+        let packets = vec![vec![0; 1240]; 100];
+        let (sent, e) = sender
+            .send_frame_while(1, &packets, target, || true)
+            .unwrap_err();
+        assert_eq!((sent, e.kind()), (7, std::io::ErrorKind::NetworkDown));
+        assert_eq!(sender.handle_nack_retransmit(1, &[1, 8], target), 0);
+        let (sent, e) = sender
+            .send_frame_while(2, &packets, target, || {
+                probe.calls.load(Ordering::Relaxed) == 8
+            })
+            .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::Interrupted);
+        assert!((1..=19).contains(&sent));
+        assert_eq!(sender.nack_buffer.lock().frame_count(), 0);
+        sender.send_frame_packets(3, &packets[..1], target).unwrap();
+        assert_eq!(sender.handle_nack_retransmit(3, &[0], target), 1);
+    }
+
+    #[test]
+    fn audio_limits_repair_batches_and_pressure_limits_total() {
+        let target = "127.0.0.1:42".parse().unwrap();
+        for (pressure, audio, cap, total) in [
+            (false, true, 4, 32),
+            (false, false, 8, 32),
+            (true, true, 2, 4),
+        ] {
+            let probe = Arc::new(Probe {
+                calls: AtomicU32::new(0),
+                fail_at: u32::MAX,
+                pressure,
+            });
+            let sender = PacedSender::new(probe.clone(), 144);
+            sender
+                .send_frame_packets(7, &vec![vec![0; 1240]; 32], target)
+                .unwrap();
+            let last = std::cell::Cell::new(32);
+            let sent =
+                sender.retransmit_while(7, &(0..32).collect::<Vec<_>>(), target, audio, || {
+                    assert!(sender.nack_buffer.try_lock().is_some());
+                    assert!(sender.nack_state.try_lock().is_some());
+                    let n = probe.calls.load(Ordering::Relaxed);
+                    assert!(n - last.replace(n) <= cap);
+                    true
+                });
+            assert!(probe.calls.load(Ordering::Relaxed) - last.get() <= cap);
+            assert_eq!(sent, total);
+        }
+    }
 
     #[test]
     fn test_handle_nack_retransmit_cap_dedup_and_rate_limits() {

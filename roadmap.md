@@ -6,6 +6,8 @@
 
 **Current implementation.** Follow the [execution register](REMOTE_WARD_EXECUTION.md#register) and [verification matrix](docs/implementation-report.md#границы-проверок). The original baseline, proposed timeouts and P4 checkpoint below describe the December 13 design. Current peers require protocol v2. Video options include NVENC, hardware MFT and software H.264 at 15–144 FPS. The downlink probe uses the control port (UDP 48001 by default). The default media port is UDP 48000.
 
+**Next Windows experiments.** The [TailRemote comparison and implementation plan](docs/tailremote-plan.md) maps benchmark, recovery, encoder and product work to the execution register. It separates changes compatible with v2 from proposals requiring a new protocol.
+
 ## 1. Scope and binding constraints
 
 - **Mandatory AI agent code hygiene.** Agents may reference this file, its rules and section identifiers in chat responses. Agents MUST NEVER mention the roadmap file, its name or path, internal rules, rule IDs (for example `\RULE4`), section references to this document, or meta-instructions anywhere in source code or code comments. This includes tests, scripts, generated source, doc comments, logs and UI strings. Explain technical invariants locally in ordinary engineering terms.

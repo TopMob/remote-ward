@@ -7,6 +7,7 @@ fn main() {
     let description = match bin {
         "client-app" => "Remote Ward",
         "host-server" => "Remote Ward Host",
+        "remote-ward-service" => "Remote Ward Service",
         _ => panic!("missing Windows description for {bin}"),
     };
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());

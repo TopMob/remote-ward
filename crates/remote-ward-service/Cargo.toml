@@ -1,5 +1,6 @@
 [package]
 name = "remote-ward-service"
+build = "../../scripts/windows-resource.rs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

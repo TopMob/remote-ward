@@ -99,7 +99,7 @@ fn elevated(token: &Handle) -> Result<bool> {
     Ok(elevation.TokenIsElevated != 0)
 }
 
-fn user_sid(token: &Handle) -> Result<String> {
+pub(super) fn user_sid(token: &Handle) -> Result<String> {
     let mut buffer = [0usize; 32];
     let mut size = 0;
     let mut sid = PWSTR::null();

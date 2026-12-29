@@ -499,7 +499,7 @@ impl RemoteWardHost {
         let mut timer = None;
         loop {
             let should_stop = tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
+                Ok(()) = tokio::signal::ctrl_c() => {
                     tracing::info!("Получен сигнал завершения (Ctrl+C). Остановка сервера...");
                     true
                 }

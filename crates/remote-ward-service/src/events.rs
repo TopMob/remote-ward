@@ -133,6 +133,21 @@ impl WorkerEvents {
 }
 
 #[test]
+fn service_rejects_an_ordinary_local_event() {
+    let name = HSTRING::from(format!("Local\\RemoteWard.Test.{}", std::process::id()));
+    // SAFETY: this test uses a new process-local name and owns both handles.
+    unsafe {
+        let _event = Handle::take(CreateEventW(None, true, false, &name).unwrap());
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).unwrap();
+        let token = Handle::take(token);
+        if crate::session::user_sid(&token).unwrap() != "S-1-5-18" {
+            assert!(open(name, SYNCHRONIZATION_SYNCHRONIZE).is_err());
+        }
+    }
+}
+
+#[test]
 fn events_are_scoped_to_session_launch_and_direction() {
     let stop = name(1, 2, "stop");
     assert_ne!(stop, name(2, 2, "stop"));

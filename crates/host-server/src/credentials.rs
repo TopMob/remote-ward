@@ -155,6 +155,22 @@ pub fn migrate(path: &Path, text: &str) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn service_access_reads_only_a_nonzero_protected_u64() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.bin");
+        assert!(service_access(&path).is_err());
+        fs::write(&path, [1; 8]).unwrap();
+        assert!(service_access(&path).is_err());
+        for mut bytes in [vec![0; 8], vec![1; 7], vec![1; 9]] {
+            fs::write(&path, transform(&mut bytes, true).unwrap()).unwrap();
+            assert!(service_access(&path).is_err());
+        }
+        let mut bytes = 42u64.to_le_bytes();
+        fs::write(&path, transform(&mut bytes, true).unwrap()).unwrap();
+        assert_eq!(service_access(&path).unwrap(), 42);
+    }
+
+    #[test]
     fn migrate_legacy_user_file_and_reject_corruption_without_rewriting() {
         let path =
             std::env::temp_dir().join(format!("remote-ward-dpapi-{}.json", std::process::id()));

@@ -1,3 +1,16 @@
+function Get-DriverFailureCode([string]$Message) {
+    if ($Message -match 'SHA-256|signature|certificate') { return 12 }
+    if ($Message -match 'download failed') { return 13 }
+    if ($Message -match '7-Zip is required') { return 14 }
+    if ($Message -match 'requires an elevated') { return 15 }
+    return 16
+}
+
+function Save-DriverArchive([string]$Uri, [string]$Path) {
+    try { Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Path -TimeoutSec 120 }
+    catch { throw 'Driver download failed' }
+}
+
 function Get-DriverStageSecurity {
     $security = [Security.AccessControl.DirectorySecurity]::new()
     $security.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;OW)')

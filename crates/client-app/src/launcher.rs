@@ -7,6 +7,7 @@
 //! - Внутриигровой HUD оверлей (Ctrl+Shift+O)
 
 mod connect;
+mod devices;
 mod diagnostics;
 mod files;
 mod host;
@@ -177,6 +178,7 @@ pub struct LauncherUI {
     pub(crate) hud: Hud,
     pub(crate) host_transfer: Option<host_server::transfer::Handle>,
     speed: connect::SpeedTest,
+    pub(crate) devices: devices::Devices,
     profile_dirty: bool,
     pub recording: Option<ShortcutAction>,
     pub binding_error: Option<&'static str>,
@@ -219,6 +221,7 @@ impl LauncherUI {
             hud: Default::default(),
             host_transfer: None,
             profile_dirty: false,
+            devices: Default::default(),
             recording: None,
             binding_error: None,
             active_tab: if config.is_host_mode {
@@ -323,6 +326,7 @@ impl LauncherUI {
         }
 
         let quick_start = self.host_server_info.is_none()
+            && !self.devices.installing()
             && !self.service.owns_host()
             && self.connecting_addr.is_none()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5));

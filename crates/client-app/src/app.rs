@@ -1078,6 +1078,7 @@ impl RemoteWardClientApp {
             h.host.stop();
         } else if self.session.is_none()
             && !self.launcher_ui.service.owns_host()
+            && !self.launcher_ui.devices.installing()
             && self.connecting_target.is_none()
             && self.auto_reconnect.is_none()
         {
@@ -1131,6 +1132,7 @@ impl RemoteWardClientApp {
     }
 
     fn update_host_status(&mut self) {
+        self.launcher_ui.devices.poll();
         if self
             .host_handle
             .as_ref()

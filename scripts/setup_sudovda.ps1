@@ -1,14 +1,20 @@
 ﻿param(
     [string]$DriverDir = "",
-    [switch]$AutoInstall
+    [switch]$AutoInstall,
+    [switch]$Launcher
 )
 
 $ErrorActionPreference = "Stop"
+if ($Launcher) { . "$PSScriptRoot\driver-stage.ps1" }
+trap {
+    if ($Launcher) { exit (Get-DriverFailureCode $_.Exception.Message) }
+    throw
+}
 
 function Get-SudoVdaDevice {
-    Get-PnpDevice -Class Display -ErrorAction SilentlyContinue |
+    Get-PnpDevice -PresentOnly -ErrorAction Stop |
         Where-Object {
-            $_.InstanceId -like "*SUDOVDA*" -or $_.FriendlyName -like "*Sudo*Virtual*Display*"
+            $_.Class -eq "Display" -and ($_.InstanceId -like "*SUDOVDA*" -or $_.FriendlyName -like "*Sudo*Virtual*Display*")
         }
 }
 
@@ -57,6 +63,11 @@ function Install-FromDriverDir([string]$Source, [string]$Stage) {
 Write-Host "=== Проверка драйвера виртуального монитора SudoVDA ===" -ForegroundColor Cyan
 
 $existing = Get-SudoVdaDevice
+if ($Launcher -and -not $AutoInstall) {
+    if (-not $existing) { exit 10 }
+    if ($existing.Status -eq 'OK') { exit 0 }
+    exit 11
+}
 if ($existing) {
     $existing | Select-Object FriendlyName, InstanceId, Status | Format-Table -AutoSize
     if ($existing.Status -eq "OK") {
@@ -93,7 +104,7 @@ if (-not [string]::IsNullOrWhiteSpace($DriverDir)) {
         $sevenZip = Find-SevenZip
         if (-not $sevenZip) { throw '7-Zip is required for extraction. Alternatively use -DriverDir.' }
         $tmpExe = Join-Path $stage 'Apollo-0.4.6.exe'
-        Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe' -OutFile $tmpExe
+        Save-DriverArchive -Uri 'https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe' -Path $tmpExe
         if ((Get-FileHash -LiteralPath $tmpExe -Algorithm SHA256).Hash -ne '42B2AEFAACB3474511517A56B96EE9F0517F30AC38B5DD2FDA9FD5B478F5021A') {
             throw 'Apollo SHA-256 mismatch'
         }
@@ -119,4 +130,5 @@ if ($verified -and $verified.Status -eq "OK") {
 }
 
 Write-Host "[WARN] Установка выполнена, но устройство SudoVDA пока не в статусе OK. Проверьте Диспетчер устройств." -ForegroundColor Yellow
+if ($Launcher) { exit 11 }
 exit 1

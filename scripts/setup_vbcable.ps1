@@ -4,20 +4,31 @@
     чтобы микрофон клиента (ноутбука) передавался в виртуальный аудиовход (CABLE Output).
 #>
 param(
-    [switch]$AutoInstall
+    [switch]$AutoInstall,
+    [switch]$Launcher
 )
 
 $ErrorActionPreference = "Stop"
+if ($Launcher) { . "$PSScriptRoot\driver-stage.ps1" }
+trap {
+    if ($Launcher) { exit (Get-DriverFailureCode $_.Exception.Message) }
+    throw
+}
 
 function Get-VbCableDevice {
-    Get-PnpDevice -Class AudioEndpoint -ErrorAction SilentlyContinue | Where-Object {
-        $_.FriendlyName -like "*CABLE Input*" -or $_.FriendlyName -like "*VB-Audio*"
-    } | Select-Object -First 1
+    Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object {
+        $_.Class -eq 'AudioEndpoint' -and $_.FriendlyName -like "*CABLE Input*"
+    }
 }
 
 Write-Host "=== Проверка виртуального аудиокабеля (VB-Audio Virtual Cable) ===" -ForegroundColor Cyan
 
 $existing = Get-VbCableDevice
+if ($Launcher -and -not $AutoInstall) {
+    if (-not $existing) { exit 10 }
+    if ($existing.Status -eq 'OK') { exit 0 }
+    exit 11
+}
 if ($existing) {
     if ($existing.Status -eq "OK") {
         Write-Host "[OK] VB-Audio Virtual Cable найден и активен: $($existing.FriendlyName)" -ForegroundColor Green
@@ -39,7 +50,7 @@ Invoke-DriverStage {
     $url = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip"
     $tmpDir = Join-Path $stage 'install'
     $tmpZip = Join-Path $stage 'vb-cable.zip'
-    Invoke-WebRequest -Uri $url -OutFile $tmpZip -UseBasicParsing
+    Save-DriverArchive -Uri $url -Path $tmpZip
     if ((Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash -ne 'B950E39F01AF1D04EA623C8F6D8EB9B6EA5C477C637295FABF20631C85116BFB') {
         throw 'VB-CABLE SHA-256 mismatch'
     }
@@ -65,4 +76,5 @@ if ($verified -and $verified.Status -eq "OK") {
     Write-Host "[OK] VB-Audio Virtual Cable успешно установлен. В Windows появится микрофон 'CABLE Output'." -ForegroundColor Green
 } else {
     Write-Host "[WARN] Установка выполнена. Если устройство ещё не появилось, перезагрузите ПК." -ForegroundColor Yellow
+    if ($Launcher) { exit 11 }
 }

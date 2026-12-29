@@ -27,6 +27,8 @@ impl LauncherUI {
                 }
             });
             ui.add_space(12.0);
+            self.devices.draw(ui, self.host_server_info.is_none() && !self.service.owns_host() && self.connecting_addr.is_none());
+            ui.add_space(12.0);
             let target = self.parse_manual_endpoint().unwrap_or_default().to_ascii_lowercase();
             if !target.is_empty() {
                 let mut separate = config.profiles.contains_key(&target);

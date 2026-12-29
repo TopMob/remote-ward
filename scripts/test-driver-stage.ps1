@@ -1,6 +1,17 @@
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\driver-stage.ps1"
 
+foreach ($case in @(
+    @('Windows does not trust the pinned signature', 12),
+    @('Unexpected SudoVDA certificate', 12),
+    @('VB-CABLE SHA-256 mismatch', 12),
+    @('Driver download failed', 13),
+    @('7-Zip is required', 14),
+    @('Installation failed', 16)
+)) {
+    if ((Get-DriverFailureCode $case[0]) -ne $case[1]) { throw 'Wrong driver error classification' }
+}
+
 foreach ($name in 'setup_sudovda.ps1', 'setup_vbcable.ps1') {
     $parseErrors = $null
     $null = [Management.Automation.Language.Parser]::ParseFile(

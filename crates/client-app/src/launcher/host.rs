@@ -81,7 +81,9 @@ impl LauncherUI {
                     ui.add_space(14.0);
 
                     // 2. Кнопка Запуска / Остановки хоста
-                    if is_stopping {
+                    if self.devices.installing() && !is_running {
+                        ui.label("Дождитесь окончания установки драйвера.");
+                    } else if is_stopping {
                         ui.add_enabled(false, egui::Button::new("Остановка хоста…"));
                     } else if !is_running {
                         let start_btn = ui.add_sized(

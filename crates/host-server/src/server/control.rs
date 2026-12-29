@@ -223,6 +223,9 @@ impl RemoteWardHost {
             let config_fps = self.config.fps;
             let share = self.config.clipboard;
             let files = self.config.clipboard_files;
+            let allow_transfer = self.config.file_transfer;
+            let mut transfer: Option<crate::transfer::Endpoint> = None;
+            let mut caps = None;
             let slow = Arc::new(AtomicBool::new(false));
             let mut clip = None;
             let mut clip_sid = 0;
@@ -250,6 +253,12 @@ impl RemoteWardHost {
                 let mut next_hud = Instant::now();
                 let mut hud = tokio::task::JoinSet::new();
                 while state.is_running.load(Ordering::Relaxed) {
+                    if caps.is_some_and(|(sid, _)| sid != state.session_id.load(Ordering::Acquire))
+                    {
+                        caps = None;
+                        transfer = None;
+                        *state.transfer.lock() = None;
+                    }
                     if clip.is_some() && state.session_id.load(Ordering::Acquire) != clip_sid {
                         clip = None;
                         clip_sid = 0;
@@ -340,6 +349,15 @@ impl RemoteWardHost {
                                                     continue;
                                                 }
                                                 if !state.capture_primed.load(Ordering::Acquire) {
+                                                    continue;
+                                                }
+                                                if transfer.as_ref().is_some_and(|t| {
+                                                    t.handle.dialog.load(Ordering::Acquire)
+                                                }) {
+                                                    if state.last_held_input.lock().take().is_some()
+                                                    {
+                                                        injector.release_all();
+                                                    }
                                                     continue;
                                                 }
                                                 if !accept_input(
@@ -617,6 +635,68 @@ impl RemoteWardHost {
                                         }
                                     }
 
+                                    ControlMessage::Capabilities {
+                                        bits, reply: false, ..
+                                    } if is_authorized_session => {
+                                        if !caps.is_some_and(|(sid, _)| sid == active_sid) {
+                                            transfer = None;
+                                            let mut agreed = core_protocol::transfer::negotiate(
+                                                allow_transfer,
+                                                bits,
+                                            );
+                                            if agreed != 0 {
+                                                let owner = state.clone();
+                                                let budget = state.clone();
+                                                let congested = slow.clone();
+                                                transfer = crate::transfer::Endpoint::start(
+                                                    socket.clone(),
+                                                    src,
+                                                    active_sid,
+                                                    true,
+                                                    move || {
+                                                        owner.is_running.load(Ordering::Acquire)
+                                                            && owner
+                                                                .session_id
+                                                                .load(Ordering::Acquire)
+                                                                == active_sid
+                                                    },
+                                                    move || {
+                                                        let rate =
+                                                            supervisor::media_budget(&budget);
+                                                        let slow =
+                                                            congested.load(Ordering::Relaxed);
+                                                        (if slow { rate / 2 } else { rate }, false)
+                                                    },
+                                                )
+                                                .ok();
+                                                if transfer.is_none() {
+                                                    agreed = 0;
+                                                }
+                                            }
+                                            *state.transfer.lock() =
+                                                transfer.as_ref().map(|t| t.handle.clone());
+                                            caps = Some((active_sid, agreed));
+                                        }
+                                        if let Some((_, bits)) = caps {
+                                            let reply = ControlMessage::Capabilities {
+                                                session_id: active_sid,
+                                                bits,
+                                                reply: true,
+                                            };
+                                            if let Ok(bytes) = reply.to_packet() {
+                                                let _ = socket
+                                                    .send_session(active_sid, &bytes, src)
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                    ControlMessage::Transfer { id, packet, .. }
+                                        if is_authorized_session =>
+                                    {
+                                        if let Some(peer) = &transfer {
+                                            peer.receive(active_sid, id, packet);
+                                        }
+                                    }
                                     ControlMessage::ClipboardSync { packet, .. }
                                         if share && is_authorized_session =>
                                     {

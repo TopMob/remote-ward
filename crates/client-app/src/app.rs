@@ -458,6 +458,7 @@ pub struct StreamingSession {
     microphone: Arc<parking_lot::Mutex<Microphone>>,
     sound: Arc<crate::audio_player::Sound>,
     clipboard: Option<Arc<host_server::clipboard::Progress>>,
+    transfer: Option<host_server::transfer::Handle>,
     pub disconnect_reason: Arc<parking_lot::Mutex<Option<String>>>,
 }
 
@@ -1088,6 +1089,7 @@ impl RemoteWardClientApp {
                 monitor_index: self.app_config.selected_monitor,
                 clipboard: self.app_config.clipboard,
                 clipboard_files: self.app_config.clipboard_files,
+                file_transfer: self.app_config.file_transfer,
                 auth_token: self.app_config.active_host_token(),
                 video_port: self.app_config.host_video_port,
                 bind_ip: match self.app_config.bind_address.parse() {
@@ -1158,8 +1160,14 @@ impl RemoteWardClientApp {
     }
 
     fn update_host_info(&mut self) {
+        self.launcher_ui.host_transfer = None;
         if let Some(ref h) = self.host_handle {
             let state = h.host.state();
+            self.launcher_ui.host_transfer = state
+                .transfer
+                .lock()
+                .clone()
+                .filter(|t| t.session_id == state.session_id.load(Ordering::Acquire));
             let is_running = state.is_running.load(Ordering::Relaxed);
             let client = *state.client_endpoint.read();
             let frames = state.frame_counter.load(Ordering::Relaxed);

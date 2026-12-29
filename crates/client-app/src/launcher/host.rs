@@ -81,6 +81,10 @@ impl LauncherUI {
                         }
                     }
 
+                    if let Some(peer) = &self.host_transfer {
+                        ui.separator();
+                        super::files::draw(ui,peer);
+                    }
                     ui.add_space(20.0);
 
                     // 3. Сетевые адреса и токен доступа хоста

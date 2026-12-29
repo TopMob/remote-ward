@@ -41,6 +41,7 @@ pub struct HostConfig {
     pub minimize_on_privacy_loss: bool,
     pub clipboard: bool,
     pub clipboard_files: bool,
+    pub file_transfer: bool,
     pub video_port: u16,
     pub control_port: u16,
     pub bitrate_kbps: u32,
@@ -165,6 +166,7 @@ impl Default for HostConfig {
             preferred_codec: VideoCodec::H264, // H.264 по умолчанию для гарантированной аппаратной совместимости
             monitor_index: 0,
             clipboard_files: std::env::var("REMOTE_WARD_CLIPBOARD_FILES").as_deref() == Ok("1"),
+            file_transfer: false,
             clipboard: std::env::var("REMOTE_WARD_CLIPBOARD").as_deref() == Ok("1"),
             auth_token: Self::resolve_auth_token(),
         }
@@ -217,6 +219,7 @@ pub struct ServerState {
     audio_packets_sent_window: AtomicU32,
     audio_send_errors_window: AtomicU32,
     pub congestion: Arc<RwLock<CongestionController>>,
+    pub transfer: Mutex<Option<crate::transfer::Handle>>,
 }
 
 pub struct RemoteWardHost {
@@ -277,6 +280,7 @@ impl RemoteWardHost {
             audio_packets_sent_window: AtomicU32::new(0),
             audio_send_errors_window: AtomicU32::new(0),
             congestion,
+            transfer: Mutex::new(None),
         });
 
         let input_injector = Arc::new(WindowsInputInjector::new());
@@ -644,20 +648,22 @@ mod tests {
             .err(),
             Some("expired handshake")
         );
-        h.protocol_version += 1;
-        assert_eq!(
-            prepare_session(
-                &state,
-                &slot,
-                &h,
-                src,
-                (42, 0, || true),
-                60,
-                (Some(2000), StreamSize::Native)
-            )
-            .err(),
-            Some("incompatible protocol")
-        );
+        for version in [2, u32::from(PROTOCOL_VERSION) + 1] {
+            h.protocol_version = version;
+            assert_eq!(
+                prepare_session(
+                    &state,
+                    &slot,
+                    &h,
+                    src,
+                    (42, 0, || true),
+                    60,
+                    (Some(2000), StreamSize::Native)
+                )
+                .err(),
+                Some("incompatible protocol")
+            );
+        }
         assert_eq!(state.session_id.load(Ordering::Acquire), 0);
         assert!(state.client_endpoint.read().is_none());
         assert!(state.client_control_endpoint.read().is_none());

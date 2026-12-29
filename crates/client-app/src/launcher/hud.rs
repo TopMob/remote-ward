@@ -55,6 +55,7 @@ pub(crate) struct Hud {
     panel: Option<Panel>,
     pub sound: Arc<Sound>,
     pub clipboard: Option<Arc<Progress>>,
+    pub transfer: Option<host_server::transfer::Handle>,
     pub details: HostDetails,
     pub monitor: u32,
     pub gpu: bool,
@@ -72,6 +73,10 @@ pub(crate) struct Hud {
 }
 
 impl Hud {
+    pub(crate) fn open_files(&mut self) {
+        self.panel = Some(Panel::Clipboard);
+    }
+
     pub fn close_panel(&mut self) -> bool {
         self.sound.meter.store(false, Release);
         self.last_probe = None;
@@ -200,7 +205,11 @@ impl Hud {
             ),
             (mic_label, None, mic_color),
             (
-                "Буфер",
+                match self.transfer.as_ref().map(|t| t.view().phase) {
+                    Some(host_server::transfer::Phase::Waiting) => "Файлы •",
+                    Some(_) => "Файлы",
+                    None => "Буфер",
+                },
                 Some(Panel::Clipboard),
                 match clip {
                     Some(s) if s.busy() => theme::SUCCESS,
@@ -483,6 +492,11 @@ impl Hud {
     }
 
     fn clip(&self, ui: &mut Ui, clip: Option<Status>) {
+        if let Some(peer) = &self.transfer {
+            super::files::draw(ui, peer);
+            ui.separator();
+            ui.strong("Буфер обмена");
+        }
         let Some(progress) = &self.clipboard else {
             ui.label("Общий буфер выключен в настройках клиента.");
             return;

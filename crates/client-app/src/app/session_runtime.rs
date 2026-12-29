@@ -249,6 +249,20 @@ pub(super) fn validate_reply(
     Ok(())
 }
 
+#[test]
+fn v3_rejects_v2_server_before_decoder() {
+    let reply = core_protocol::ServerHello {
+        protocol_version: 2,
+        session_id: 77,
+        ..Default::default()
+    };
+    assert!(
+        validate_reply(&reply, &[reply.selected_codec], reply.target_fps)
+            .unwrap_err()
+            .contains("версия")
+    );
+}
+
 pub(super) struct DecoderWorker {
     queue: Arc<RawFrameQueue>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -751,6 +765,30 @@ pub(super) async fn spawn_streaming_pipeline(
         )
     });
     let clipboard = clip.as_ref().map(|exchange| exchange.progress.clone());
+    let files = if config.file_transfer {
+        let running = is_running.clone();
+        let stats = metrics.clone();
+        host_server::transfer::Endpoint::start(
+            control_socket.clone(),
+            host_ctrl_addr,
+            session_id,
+            false,
+            move || running.load(Ordering::Acquire),
+            move || {
+                (
+                    target_bitrate
+                        .min(3000)
+                        .saturating_sub(host_server::audio::MIC_WIRE_KBPS),
+                    stats.network.lock().missing > 0,
+                )
+            },
+        )
+        .map_err(|_| tracing::warn!("Не удалось запустить передачу файлов"))
+        .ok()
+    } else {
+        None
+    };
+    let transfer = files.as_ref().map(|peer| peer.handle.clone());
     let current_rtt_rx = Arc::clone(&current_rtt_us);
     let feedback_heartbeat = heartbeat.clone();
     tasks.push(tokio::spawn(async move {
@@ -774,6 +812,18 @@ pub(super) async fn spawn_streaming_pipeline(
                             continue;
                         }
                         match msg {
+                            ControlMessage::Capabilities {
+                                bits, reply: true, ..
+                            } => {
+                                if let Some(peer) = &files {
+                                    peer.negotiate(bits);
+                                }
+                            }
+                            ControlMessage::Transfer { id, packet, .. } => {
+                                if let Some(peer) = &files {
+                                    peer.receive(session_id, id, packet);
+                                }
+                            }
                             ControlMessage::ClipboardSync { packet, .. } => {
                                 if let Some(exchange) = &clip {
                                     exchange.receive(packet);
@@ -1573,6 +1623,7 @@ pub(super) async fn spawn_streaming_pipeline(
         microphone,
         sound,
         clipboard,
+        transfer,
         disconnect_reason,
     };
 

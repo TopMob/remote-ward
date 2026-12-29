@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod credentials;
 pub mod mic_output;
 pub mod server;
+pub mod transfer;
 pub mod virtual_display;
 
 pub use audio_capture::WasapiAudioCapture;

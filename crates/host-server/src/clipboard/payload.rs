@@ -102,7 +102,7 @@ fn dib_len(data: &[u8], kind: Kind) -> Option<usize> {
     (size <= data.len()).then_some(size)
 }
 
-fn safe_name(name: &str) -> bool {
+pub(crate) fn safe_name(name: &str) -> bool {
     let stem = name
         .split('.')
         .next()

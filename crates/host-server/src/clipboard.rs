@@ -1,4 +1,5 @@
 mod payload;
+pub(crate) use payload::safe_name;
 mod transfer;
 use clipboard_win::{seq_num, Monitor};
 use core_protocol::{

@@ -119,6 +119,12 @@ pub struct Control {
     confirmed: Mutex<Option<Arc<Peer>>>,
 }
 impl Control {
+    pub fn outbound_bytes(&self) -> u64 {
+        self.active
+            .read()
+            .as_ref()
+            .map_or(0, |p| p.egress.lock().total)
+    }
     pub fn set_outbound_rate(&self, kbps: u32) -> crate::Traffic {
         self.active
             .read()
@@ -424,6 +430,43 @@ mod pacing_probe;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_peers_exchange_v2_hello_without_v3_extensions() {
+        let mut c = handshake(55, true).unwrap();
+        let mut h = handshake(55, false).unwrap();
+        let mut wire = [0; 512];
+        let mut plain = [0; 512];
+        let n = c.write_message(&[], &mut wire).unwrap();
+        h.read_message(&wire[..n], &mut plain).unwrap();
+        let n = h.write_message(&[], &mut wire).unwrap();
+        assert_eq!(n, 48);
+        assert_eq!(c.read_message(&wire[..n], &mut plain).unwrap(), 0);
+        let addr = "127.0.0.1:48001".parse().unwrap();
+        let c = Peer::new(addr, c).unwrap();
+        let h = Peer::new(addr, h).unwrap();
+        let hello = core_protocol::ControlMessage::ClientHello(core_protocol::ClientHello {
+            protocol_version: 2,
+            ..Default::default()
+        });
+        let reply = core_protocol::ControlMessage::ServerHello(core_protocol::ServerHello {
+            protocol_version: 2,
+            session_id: 7,
+            ..Default::default()
+        });
+        for (src, dst, msg) in [(&c, &h, hello), (&h, &c, reply)] {
+            let bytes = msg.to_packet().unwrap();
+            let data = src.seal(0, &bytes, &mut wire).unwrap();
+            let (len, _) = dst.open(0, data, &mut plain).unwrap();
+            assert_eq!(
+                core_protocol::ControlMessage::from_packet(&plain[..len])
+                    .unwrap()
+                    .to_packet()
+                    .unwrap(),
+                bytes
+            );
+        }
+    }
+
     #[tokio::test]
     async fn legacy_noise_response_is_not_a_downgrade() {
         let host = UdpSocket::bind("127.0.0.1:0").await.unwrap();

@@ -118,6 +118,9 @@ impl LauncherUI {
                     .on_hover_text("Включите на обоих ПК. При копировании файлы будут отправлены автоматически. До 20 МиБ при передаче, до 100 МиБ после распаковки.")
                     .changed() {config.save();}
                 ui.add_space(6.0);
+                if ui.checkbox(&mut config.file_transfer, "Файлы и папки с подтверждением")
+                    .on_hover_text("Включите на обоих ПК и перезапустите хост. Только для доверенного сеанса. До 64 ГиБ за передачу.")
+                    .changed() { config.save(); }
                 let audio_kbps = host_server::audio::reserve_kbps(profile.audio_enabled, profile.mic_auto_enable);
                 ui.label(theme::dim(format!("Резерв для аудио · {audio_kbps} кбит/с")));
             });

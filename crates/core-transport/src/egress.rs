@@ -12,6 +12,7 @@ pub struct Traffic {
 
 #[derive(Default)]
 pub(crate) struct Egress {
+    pub(crate) total: u64,
     rate: u32,
     last: Option<Instant>,
     debt: u64,
@@ -47,6 +48,7 @@ impl Egress {
         media: Option<&[u8]>,
     ) -> std::io::Result<Option<u64>> {
         let bytes = bytes.inspect_err(|_| self.traffic.errors += 1)? as u64;
+        self.total = self.total.wrapping_add(bytes + 48);
         let now = Instant::now();
         self.charge(now, bytes);
         let mut audio_gap = None;

@@ -8,6 +8,7 @@
 
 mod connect;
 mod diagnostics;
+mod files;
 mod host;
 mod hud;
 
@@ -174,6 +175,7 @@ impl PrivacyDisplayState {
 pub(crate) use hud::{HostDetails, Hud};
 pub struct LauncherUI {
     pub(crate) hud: Hud,
+    pub(crate) host_transfer: Option<host_server::transfer::Handle>,
     speed: connect::SpeedTest,
     profile_dirty: bool,
     pub recording: Option<ShortcutAction>,
@@ -214,6 +216,7 @@ impl LauncherUI {
         Self {
             speed: Default::default(),
             hud: Default::default(),
+            host_transfer: None,
             profile_dirty: false,
             recording: None,
             binding_error: None,

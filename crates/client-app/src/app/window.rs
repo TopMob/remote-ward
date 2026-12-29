@@ -497,6 +497,22 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
             return;
         }
         let is_overlay = self.launcher_ui.show_overlay || self.stream_notice().is_some();
+        if let WindowEvent::DroppedFile(path) = &event {
+            if let Some(session) = &self.session {
+                if let Some(peer) = session.transfer.clone() {
+                    if !self.launcher_ui.show_overlay {
+                        self.toggle_hud_overlay();
+                    }
+                    self.launcher_ui.hud.open_files();
+                    peer.send(path.clone());
+                }
+            } else if self.launcher_ui.active_tab == LauncherTab::Host {
+                if let Some(peer) = &self.launcher_ui.host_transfer {
+                    peer.send(path.clone());
+                }
+            }
+            return;
+        }
         let is_streaming = self
             .session
             .as_ref()
@@ -818,6 +834,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                         }
                         self.launcher_ui.hud.sound = session.sound.clone();
                         self.launcher_ui.hud.clipboard = session.clipboard.clone();
+                        self.launcher_ui.hud.transfer = session.transfer.clone();
                         self.session = Some(session);
                         self.sync_stream_input();
                     }

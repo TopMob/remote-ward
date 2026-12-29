@@ -1225,6 +1225,7 @@ impl RemoteWardClientApp {
     }
 
     fn start_connection(&mut self, target_endpoint: String) {
+        self.launcher_ui.wake.cancel();
         if self.closing
             || self.session.is_some()
             || self.session_rx.is_some()

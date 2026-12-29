@@ -204,16 +204,22 @@ impl LauncherUI {
                 }
             }
             if addr.changed() || token.changed() {
+                self.wake.cancel();
                 self.speed = SpeedTest::default();
             }
             let endpoint = self.parse_manual_endpoint().unwrap_or_default();
+            let idle = self.connecting_addr.is_none() && self.speed.result.is_none();
+            self.wake
+                .draw(ui, config, &endpoint, &self.auth_token_input, idle);
             if config.profiles.contains_key(&endpoint.to_ascii_lowercase()) {
                 ui.label(theme::dim("Действует отдельный профиль видео и звука"));
             }
-            if self
-                .speed
-                .draw(ui, config, &endpoint, self.connecting_addr.is_none())
-            {
+            if self.speed.draw(
+                ui,
+                config,
+                &endpoint,
+                self.connecting_addr.is_none() && !self.wake.busy(),
+            ) {
                 if let Some(target) = self.parse_manual_endpoint() {
                     if self.ensure_valid_auth_token(config, &target) {
                         self.speed

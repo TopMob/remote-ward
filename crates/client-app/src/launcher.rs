@@ -12,6 +12,7 @@ mod diagnostics;
 mod files;
 mod host;
 mod hud;
+mod wake;
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct NetworkSample {
@@ -178,6 +179,7 @@ pub struct LauncherUI {
     pub(crate) hud: Hud,
     pub(crate) host_transfer: Option<host_server::transfer::Handle>,
     speed: connect::SpeedTest,
+    pub(crate) wake: wake::HostCheck,
     pub(crate) devices: devices::Devices,
     profile_dirty: bool,
     pub recording: Option<ShortcutAction>,
@@ -222,6 +224,7 @@ impl LauncherUI {
             host_transfer: None,
             profile_dirty: false,
             devices: Default::default(),
+            wake: Default::default(),
             recording: None,
             binding_error: None,
             active_tab: if config.is_host_mode {

@@ -141,6 +141,8 @@ pub struct AppConfig {
     pub stream: StreamProfile,
     #[serde(default)]
     pub profiles: std::collections::BTreeMap<String, StreamProfile>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub wake_macs: std::collections::BTreeMap<String, [u8; 6]>,
     pub is_host_mode: bool,
     #[serde(default)]
     pub autostart_host: bool,
@@ -175,6 +177,7 @@ impl Default for AppConfig {
             recent_ips: vec![],
             stream: StreamProfile::default(),
             profiles: Default::default(),
+            wake_macs: Default::default(),
             is_host_mode: false,
             autostart_host: false,
             cas_sharpening: default_cas(),
@@ -341,6 +344,22 @@ impl AppConfig {
         if let Err(error) = self.save_to_path(&Self::config_path()) {
             tracing::error!(%error, "Не удалось сохранить настройки");
         }
+    }
+
+    pub(crate) fn set_wake_mac(
+        &mut self,
+        target: &str,
+        mac: Option<[u8; 6]>,
+    ) -> anyhow::Result<()> {
+        let mut next = self.clone();
+        if let Some(mac) = mac {
+            next.wake_macs.insert(target.to_owned(), mac);
+        } else {
+            next.wake_macs.remove(target);
+        }
+        next.save_to_path(&Self::config_path())?;
+        self.wake_macs = next.wake_macs;
+        Ok(())
     }
 
     fn save_to_path(&self, path: &std::path::Path) -> anyhow::Result<()> {

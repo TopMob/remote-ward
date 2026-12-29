@@ -1,4 +1,6 @@
 use super::*;
+mod feedback;
+use core_transport::congestion::DelaySignal;
 #[derive(Default)]
 struct AutomaticRefresh {
     last: Option<(u64, Instant)>,
@@ -227,6 +229,8 @@ impl RemoteWardHost {
             let mic_opening = Arc::new(AtomicU64::new(0));
             let mut mic_command = MicCommand::default();
             let mut automatic_refresh = AutomaticRefresh::default();
+            let mode = feedback::Mode::configured();
+            let mut feedback = feedback::Feedback::new(mode);
             let expected_token = self.config.auth_token;
             tokio::spawn(async move {
                 let mut buf = [0u8; 4120];
@@ -260,7 +264,7 @@ impl RemoteWardHost {
                             let revision = revision.clone();
                             next_resize = Instant::now() + Duration::from_secs(3);
                             setup.spawn_blocking(move || {
-                                resize(&peer, &video, sid, size, &revision, version)
+                                resize(&peer, &video, sid, size, &revision, version, mode)
                             });
                         }
                     }
@@ -308,8 +312,9 @@ impl RemoteWardHost {
                                 }
                             }
 
-                            let Some(n) =
-                                socket.incoming(src, expected_token, data, &mut plain).await
+                            let Some((n, control_sequence)) = socket
+                                .incoming_with_sequence(src, expected_token, data, &mut plain)
+                                .await
                             else {
                                 continue;
                             };
@@ -691,6 +696,7 @@ impl RemoteWardHost {
                                             let mut cc = state.congestion.write();
                                             cc.set_bitrate_ceiling(clamped);
                                             cc.set_target_bitrate(clamped);
+                                            feedback.settings(active_sid, control_sequence);
                                         }
                                         tracing::info!(
                                             "[СЕТЬ] Клиент запросил изменение параметров: битрейт {} -> {} кбит/с, FPS {} -> {}",
@@ -804,51 +810,58 @@ impl RemoteWardHost {
                                             .await;
                                         }
                                     }
-                                    ControlMessage::ClientStats {
-                                        rtt_us,
-                                        packet_loss_rate,
-                                        nack_sent_count,
-                                        ..
-                                    } if is_authorized_session => {
-                                        if !packet_loss_rate.is_finite() {
+                                    ControlMessage::ClientStats { .. } if is_authorized_session => {
+                                        let Some(mut report) =
+                                            feedback.accept(&ctrl_msg, control_sequence)
+                                        else {
+                                            continue;
+                                        };
+                                        let now = Instant::now();
+                                        let guard = state.session_lifecycle_lock.lock();
+                                        if state.session_id.load(Ordering::Acquire) != active_sid {
                                             continue;
                                         }
-                                        // Полноценная динамическая ABR-адаптация через CongestionController (EWMA RTT + AIMD + нормированный NACK)
                                         let sent_packets = state
                                             .video_packets_sent_window
                                             .swap(0, Ordering::Relaxed);
+                                        report.sent = sent_packets;
                                         let audio_sent = state
                                             .audio_packets_sent_window
                                             .swap(0, Ordering::Relaxed);
                                         let audio_errors = state
                                             .audio_send_errors_window
                                             .swap(0, Ordering::Relaxed);
-                                        let (new_bitrate, want_keyframe) = {
-                                            slow.store(
-                                                rtt_us == 0
-                                                    || rtt_us > 80_000
-                                                    || packet_loss_rate > 0.01
-                                                    || nack_sent_count > 2,
-                                                Ordering::Relaxed,
-                                            );
+                                        let (new_bitrate, want_keyframe, signal, shadow_rate) = {
                                             let mut cc = state.congestion.write();
-                                            let rate = cc.update_feedback_with_packet_stats(
-                                                rtt_us,
-                                                packet_loss_rate,
-                                                nack_sent_count,
-                                                sent_packets,
-                                            );
-                                            (rate, cc.take_keyframe_request())
+                                            let (signal, shadow) =
+                                                feedback.update(&mut cc, report, now);
+                                            (
+                                                cc.current_bitrate_kbps(),
+                                                cc.take_keyframe_request(),
+                                                signal,
+                                                shadow,
+                                            )
                                         };
+                                        slow.store(
+                                            signal != DelaySignal::Normal
+                                                || report.rtt_us > 80_000
+                                                || report.loss > 0.01
+                                                || report.repaired > 2,
+                                            Ordering::Relaxed,
+                                        );
                                         let traffic = socket.set_outbound_rate(new_bitrate);
                                         tracing::debug!(
                                             ?traffic,
+                                            ?mode,
+                                            ?signal,
+                                            ?shadow_rate,
                                             sent_packets,
                                             audio_sent,
                                             audio_errors,
-                                            rtt_us,
-                                            packet_loss_rate,
-                                            repaired = nack_sent_count,
+                                            rtt_us = report.rtt_us,
+                                            jitter_us = report.jitter_us,
+                                            packet_loss_rate = report.loss,
+                                            repaired = report.repaired,
                                             new_bitrate,
                                             want_keyframe,
                                             "media send"
@@ -859,16 +872,17 @@ impl RemoteWardHost {
 
                                         if automatic_refresh.observe(
                                             active_sid,
-                                            Instant::now(),
+                                            now,
                                             want_keyframe,
                                             sent_packets >= 50
-                                                && rtt_us != 0
-                                                && packet_loss_rate < 0.005
-                                                && nack_sent_count <= 2,
+                                                && signal == DelaySignal::Normal
+                                                && report.loss < 0.005
+                                                && report.repaired <= 2,
                                         ) {
                                             state.force_keyframe.store(true, Ordering::SeqCst);
                                             state.keyframe_notify.notify_one();
                                         }
+                                        drop(guard);
                                     }
 
                                     ControlMessage::SwitchMonitor { monitor_index, .. }
@@ -1126,8 +1140,11 @@ fn resize(
     size: StreamSize,
     revision: &AtomicU64,
     version: u64,
+    mode: feedback::Mode,
 ) {
-    if state.session_id.load(Ordering::Acquire) != sid || !state.is_running.load(Ordering::Acquire)
+    if state.session_id.load(Ordering::Acquire) != sid
+        || !state.is_running.load(Ordering::Acquire)
+        || !mode.allow_size(state, size)
     {
         return;
     }
@@ -1154,7 +1171,10 @@ fn resize(
     } else {
         let mut slot = video.lock();
         let _guard = state.session_lifecycle_lock.lock();
-        if !current_probe(state, sid, revision, version, started) || !slot.install(&mut candidate) {
+        if !current_probe(state, sid, revision, version, started)
+            || !mode.allow_size(state, size)
+            || !slot.install(&mut candidate)
+        {
             return;
         }
         *state.stream_size.write() = size;

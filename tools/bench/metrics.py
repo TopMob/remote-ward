@@ -6,6 +6,7 @@ from video import require
 
 REPAIRS = ("repair_requests", "repair_unique", "repair_retries", "repair_skipped", "repair_late",
            "repair_assembled", "repaired_inputs")
+SENT_NACKS = ("nack_sent", "nack_indices_sent")
 
 
 def number(value, lower=0):
@@ -52,10 +53,12 @@ def client_metrics(path, start, end):
               "startup_us": windows[-1]["startup_us"]}
     for key in ("assembled", "decoded", "evicted", "presented", "expected", "missing", "repaired"):
         result[key] = sum(s[key] for s in windows)
-    if any(key in s for s in windows for key in REPAIRS):
-        require(all(type(s.get(key)) is int and s[key] >= 0 for s in windows for key in REPAIRS),
+    for fields in (REPAIRS, SENT_NACKS):
+        if not any(key in s for s in windows for key in fields):
+            continue
+        require(all(type(s.get(key)) is int and s[key] >= 0 for s in windows for key in fields),
                 "Неполные или неверные счётчики восстановления")
-        for key in REPAIRS:
+        for key in fields:
             result[key] = sum(s[key] for s in windows)
     for key in ("plc", "audio_drops", "underruns"):
         baseline = previous[key] if previous is not None else 0

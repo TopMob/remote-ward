@@ -14,6 +14,7 @@ pub(super) const EXPIRE_AFTER: Duration =
 pub(super) struct Heartbeat {
     origin: Instant,
     last_pong: Instant,
+    feedback_rtt: Option<u32>,
     pending: VecDeque<(u32, u64)>,
     sequence: u32,
 }
@@ -23,6 +24,7 @@ impl Heartbeat {
         Self {
             origin: now,
             last_pong: now,
+            feedback_rtt: None,
             pending: VecDeque::with_capacity(4),
             sequence: 0,
         }
@@ -50,7 +52,15 @@ impl Heartbeat {
             return None;
         }
         self.last_pong = now;
+        self.feedback_rtt = Some(rtt as u32);
         Some(rtt as u32)
+    }
+
+    pub fn take_feedback(&mut self, now: Instant) -> u32 {
+        self.feedback_rtt
+            .take()
+            .filter(|_| now.saturating_duration_since(self.last_pong) <= PING_INTERVAL)
+            .unwrap_or(0)
     }
 
     pub fn last_pong(&self) -> Instant {

@@ -1,6 +1,61 @@
 use super::*;
 
 #[derive(Default)]
+struct SentNacks {
+    requests: u32,
+    indices: u32,
+}
+
+fn client_stats(
+    session_id: u64,
+    sample: &crate::launcher::NetworkSample,
+    rtt_us: u32,
+    decode_latency_us: u32,
+    loss: f32,
+) -> ControlMessage {
+    ControlMessage::ClientStats {
+        session_id,
+        rtt_us,
+        jitter_us: (sample.jitter_ms * 1000.).round() as u32,
+        decode_latency_us,
+        render_latency_us: sample.render_us,
+        packet_loss_rate: loss,
+        nack_sent_count: sample.repaired.min(u32::MAX as u64) as u32,
+    }
+}
+
+#[test]
+fn v2_feedback_reports_recovered_fragments_and_only_fresh_rtt() {
+    let start = Instant::now();
+    let mut hb = Heartbeat::new(start);
+    let (seq, stamp) = hb.ping(start);
+    let now = start + Duration::from_millis(5);
+    hb.pong(seq, stamp, now).unwrap();
+    let sample = crate::launcher::NetworkSample {
+        repaired: 3,
+        nacks: 17,
+        ..Default::default()
+    };
+    let wire = client_stats(7, &sample, hb.take_feedback(now), 0, 0.)
+        .to_packet()
+        .unwrap();
+    assert_eq!(wire.len(), 37);
+    assert_eq!(&wire[..5], &[1, 5, 0, 0, 0]);
+    assert!(matches!(
+        ControlMessage::from_packet(&wire).unwrap(),
+        ControlMessage::ClientStats {
+            nack_sent_count: 3,
+            rtt_us: 5000,
+            ..
+        }
+    ));
+    assert_eq!(hb.take_feedback(now), 0);
+    let (seq, stamp) = hb.ping(now);
+    hb.pong(seq, stamp, now + Duration::from_millis(1)).unwrap();
+    assert_eq!(hb.take_feedback(now + Duration::from_secs(2)), 0);
+}
+
+#[derive(Default)]
 struct MediaReads {
     video_bytes: u64,
     audio_bytes: u64,
@@ -697,8 +752,7 @@ pub(super) async fn spawn_streaming_pipeline(
     });
     let clipboard = clip.as_ref().map(|exchange| exchange.progress.clone());
     let current_rtt_rx = Arc::clone(&current_rtt_us);
-    let feedback_rtt = Arc::new(AtomicU32::new(0));
-    let feedback_pong = feedback_rtt.clone();
+    let feedback_heartbeat = heartbeat.clone();
     tasks.push(tokio::spawn(async move {
         let mut buf = [0u8; 2048];
         loop {
@@ -938,7 +992,6 @@ pub(super) async fn spawn_streaming_pipeline(
                                     Instant::now(),
                                 ) {
                                     current_rtt_rx.store(rtt, Ordering::Relaxed);
-                                    feedback_pong.store(rtt, Ordering::Relaxed);
                                 }
                             }
                             ControlMessage::Disconnect { reason, .. } => {
@@ -1090,6 +1143,8 @@ pub(super) async fn spawn_streaming_pipeline(
 
     // 10. Задача отправки команд управления (NACK/IDR/ClientStats)
     let ctrl_socket_cmds = Arc::clone(&control_socket);
+    let sent_nacks = Arc::new(parking_lot::Mutex::new(SentNacks::default()));
+    let sent_commands = sent_nacks.clone();
     let is_running_commands = Arc::clone(&is_running);
     tasks.push(tokio::spawn(async move {
         while let Some(msg) = control_cmd_rx.recv().await {
@@ -1099,7 +1154,23 @@ pub(super) async fn spawn_streaming_pipeline(
                 continue;
             }
             if let Ok(bytes) = msg.to_packet() {
-                let _ = ctrl_socket_cmds.send_to(&bytes, host_ctrl_addr).await;
+                if ctrl_socket_cmds
+                    .send_to(&bytes, host_ctrl_addr)
+                    .await
+                    .is_ok()
+                {
+                    if let ControlMessage::Nack {
+                        missing_packet_indices,
+                        ..
+                    } = msg
+                    {
+                        let mut sent = sent_commands.lock();
+                        sent.requests = sent.requests.saturating_add(1);
+                        sent.indices = sent
+                            .indices
+                            .saturating_add(missing_packet_indices.len() as u32);
+                    }
+                }
             }
         }
     }));
@@ -1220,7 +1291,9 @@ pub(super) async fn spawn_streaming_pipeline(
                     let presented = rx_metrics.presented.swap(0, Ordering::Relaxed);
                     rx_metrics.kbps.store(kbps, Ordering::Relaxed);
                     let render_latency_us = rx_metrics.render_us.swap(0, Ordering::Relaxed);
-                    {
+                    let fresh_rtt = feedback_heartbeat.lock().take_feedback(Instant::now());
+                    let sent = std::mem::take(&mut *sent_nacks.lock());
+                    let network = {
                         let mut sample = rx_metrics.network.lock();
                         sample.video_kbps = video_kbps;
                         sample.received_at = Some(Instant::now());
@@ -1239,7 +1312,8 @@ pub(super) async fn spawn_streaming_pipeline(
                         sample.missing = packets_lost_window;
                         sample.repaired = repaired_pkts;
                         sample.jitter_ms = window.jitter_us / 1000.;
-                    }
+                        *sample
+                    };
                     let repair_stats = reassembler.take_repair_stats();
                     let inputs = raw_frame_queue_rx.inputs.swap(0, Ordering::Relaxed);
                     *rx_metrics.progress.lock() = health::Progress {
@@ -1270,6 +1344,9 @@ pub(super) async fn spawn_streaming_pipeline(
                             &decoded_queue,
                         );
                         sample.audio_p99_us = audio_intervals.take(99);
+                        sample.feedback_rtt_us = fresh_rtt;
+                        sample.nack_sent = sent.requests;
+                        sample.nack_indices_sent = sent.indices;
                         sample.repair_skipped = repair_stats.skipped;
                         sample.repair_late = repair_stats.late;
                         sample.repair_requests = repair_stats.requests;
@@ -1307,7 +1384,8 @@ pub(super) async fn spawn_streaming_pipeline(
                         ?repair_stats,
                         repaired_inputs,
                         repaired = repaired_pkts,
-                        nack_reqs = nack_sent_window,
+                        nack_sent = sent.requests,
+                        nack_indices_sent = sent.indices,
                         expected = total_pkts,
                         jitter_us = window.jitter_us,
                         "video receive"
@@ -1317,16 +1395,13 @@ pub(super) async fn spawn_streaming_pipeline(
                     } else {
                         0.0
                     };
-                    let nack_repaired = repaired_pkts.min(u32::MAX as u64) as u32;
-                    let _ = control_cmd_tx_rx.send(ControlMessage::ClientStats {
+                    let _ = control_cmd_tx_rx.send(client_stats(
                         session_id,
-                        rtt_us: feedback_rtt.swap(0, Ordering::Relaxed),
-                        jitter_us: window.jitter_us.round() as u32,
-                        decode_latency_us: rx_metrics.decode_us.swap(0, Ordering::Relaxed),
-                        render_latency_us,
-                        packet_loss_rate: loss_rate,
-                        nack_sent_count: nack_repaired,
-                    });
+                        &network,
+                        fresh_rtt,
+                        rx_metrics.decode_us.swap(0, Ordering::Relaxed),
+                        loss_rate,
+                    ));
                     probe_sequence += 1;
                     let limit = adaptive.as_mut().map(|ctl| {
                         ctl.observe(total_pkts, loss_rate, window.jitter_us.round() as u32)

@@ -114,6 +114,16 @@ class BenchTests(unittest.TestCase):
             path.write_text("\n".join(map(json.dumps, rows)))
             self.assertEqual(client_metrics(path, 2100, 6500)["repaired_inputs"], 6)
             self.assertEqual(client_metrics(path, 2100, 6500)["max_window_input_p95_us"], 60)
+            for sample in rows:
+                sample.update(nack_sent=1, nack_indices_sent=4)
+            path.write_text("\n".join(map(json.dumps, rows)))
+            data = client_metrics(path, 2100, 6500)
+            self.assertEqual((data["nack_sent"], data["nack_indices_sent"], data["repaired"]), (3, 12, 6))
+            del rows[4]["nack_sent"]
+            path.write_text("\n".join(map(json.dumps, rows)))
+            with self.assertRaises(ValueError):
+                client_metrics(path, 2100, 6500)
+            rows[4]["nack_sent"] = 1
             del rows[4]["repair_requests"]
             path.write_text("\n".join(map(json.dumps, rows)))
             with self.assertRaises(ValueError):

@@ -257,7 +257,7 @@ pub enum ControlMessage {
         decode_latency_us: u32,
         render_latency_us: u32,
         packet_loss_rate: f32,
-        /// Количество NACK-запросов с момента последнего отчёта
+        /// v2: число восстановленных фрагментов за окно, несмотря на старое имя поля.
         nack_sent_count: u32,
     },
 

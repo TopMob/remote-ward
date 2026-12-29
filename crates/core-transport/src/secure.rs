@@ -95,7 +95,7 @@ impl Peer {
             .map_err(io::Error::other)?;
         Ok(&buf[..8 + n])
     }
-    fn open(&self, lane: usize, data: &[u8], buf: &mut [u8]) -> Option<usize> {
+    fn open(&self, lane: usize, data: &[u8], buf: &mut [u8]) -> Option<(usize, u64)> {
         if data.len() <= 24 || data.len() - 24 > buf.len() {
             return None;
         }
@@ -104,7 +104,11 @@ impl Peer {
             return None;
         }
         let n = self.state.read_message(nonce, &data[8..], buf).ok()?;
-        self.rx[lane].lock().accept(nonce / 2).then_some(n)
+        let sequence = nonce / 2;
+        self.rx[lane]
+            .lock()
+            .accept(sequence)
+            .then_some((n, sequence))
     }
 }
 type Active = Arc<RwLock<Option<Arc<Peer>>>>;
@@ -170,6 +174,18 @@ impl Control {
         data: &[u8],
         plain: &mut [u8],
     ) -> Option<usize> {
+        self.incoming_with_sequence(src, token, data, plain)
+            .await
+            .map(|(len, _)| len)
+    }
+
+    pub async fn incoming_with_sequence(
+        &self,
+        src: SocketAddr,
+        token: u64,
+        data: &[u8],
+        plain: &mut [u8],
+    ) -> Option<(usize, u64)> {
         if data.len() == 52 && data.starts_with(HELLO) {
             let mut h = handshake(token, false).ok()?;
             let mut buf = [0; 128];
@@ -183,17 +199,17 @@ impl Control {
             return None;
         }
         if let Some(peer) = self.confirmed.lock().as_ref().filter(|p| p.addr == src) {
-            if let Some(n) = peer.open(0, data, plain) {
-                return Some(n);
+            if let Some(packet) = peer.open(0, data, plain) {
+                return Some(packet);
             }
         }
         if let Some(peer) = self.active.read().as_ref().filter(|p| p.addr == src) {
-            if let Some(n) = peer.open(0, data, plain) {
-                return Some(n);
+            if let Some(packet) = peer.open(0, data, plain) {
+                return Some(packet);
             }
         }
         let mut pending = self.pending.lock();
-        let n = pending
+        let (n, sequence) = pending
             .as_ref()
             .filter(|p| p.addr == src)?
             .open(0, data, plain)?;
@@ -205,7 +221,7 @@ impl Control {
         ) = core_protocol::ControlMessage::from_packet(&plain[..n])
         {
             *self.confirmed.lock() = pending.take();
-            return Some(n);
+            return Some((n, sequence));
         }
         None
     }
@@ -311,7 +327,7 @@ impl Control {
         let mut wire = [0; MAX + 24];
         loop {
             let (n, src) = self.raw.recv_from(&mut wire).await?;
-            if let Some(len) = self
+            if let Some((len, _)) = self
                 .active
                 .read()
                 .as_ref()
@@ -373,7 +389,7 @@ impl Media {
     ) -> io::Result<(usize, SocketAddr, usize)> {
         let mut wire = [0; 2072];
         let (n, src) = self.raw.recv_from(&mut wire)?;
-        let len = self
+        let (len, _) = self
             .active
             .read()
             .as_ref()
@@ -484,7 +500,7 @@ mod tests {
             corrupt[9] ^= 1;
             assert_eq!(h.open(lane, &corrupt, &mut plain), None);
             assert_eq!(h.open(1 - lane, data, &mut plain), None);
-            assert_eq!(h.open(lane, data, &mut plain), Some(5));
+            assert_eq!(h.open(lane, data, &mut plain), Some((5, 0)));
             assert_eq!(&plain[..5], b"hello");
             assert_eq!(h.open(lane, data, &mut plain), None);
         }

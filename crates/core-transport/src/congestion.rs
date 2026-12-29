@@ -1,4 +1,6 @@
 use std::time::{Duration, Instant};
+mod trend;
+pub use trend::{DelaySignal, DeliveryReport};
 
 /// Период оконного обновления базового `min_rtt_us` при смене маршрута сети
 pub const DEFAULT_MIN_RTT_WINDOW: Duration = Duration::from_secs(15);
@@ -25,7 +27,9 @@ impl Default for CongestionConfig {
 }
 
 /// Адаптивный контроллер битрейта (ABR / Congestion Controller) на базе задержки и потерь (Delay & Loss sensitive)
+#[derive(Clone)]
 pub struct CongestionController {
+    trend: trend::Trend,
     config: CongestionConfig,
     current_bitrate_kbps: u32,
     smoothed_rtt_us: f32,
@@ -51,6 +55,7 @@ impl CongestionController {
             .clamp(config.min_bitrate_kbps, config.max_bitrate_kbps);
         let now = Instant::now();
         Self {
+            trend: trend::Trend::default(),
             config,
             current_bitrate_kbps: initial,
             smoothed_rtt_us: 0.0,
@@ -97,6 +102,8 @@ impl CongestionController {
 
     /// Ограничить верхний потолок битрейта (например, выбранным пользователем значением на клиенте)
     pub fn set_bitrate_ceiling(&mut self, max_kbps: u32) {
+        self.trend = trend::Trend::default();
+        self.clean_reports = 0;
         self.config.max_bitrate_kbps = max_kbps.max(self.config.min_bitrate_kbps);
         self.current_bitrate_kbps = self
             .current_bitrate_kbps
@@ -173,7 +180,59 @@ impl CongestionController {
         sent_packets: u32,
         now: Instant,
     ) -> u32 {
+        self.apply_report(
+            DeliveryReport {
+                rtt_us,
+                jitter_us: 0,
+                loss: packet_loss_rate,
+                repaired: nack_repaired_packets,
+                sent: sent_packets,
+            },
+            now,
+            DelaySignal::Normal,
+        )
+    }
+
+    pub fn update_report_at(
+        &mut self,
+        report: DeliveryReport,
+        now: Instant,
+        use_trend: bool,
+    ) -> DelaySignal {
+        let signal = self.trend.observe(
+            report,
+            now,
+            self.min_rtt_us,
+            self.config.bufferbloat_threshold_us,
+            self.current_bitrate_kbps,
+            use_trend,
+        );
+        if signal == DelaySignal::RouteShift {
+            self.min_rtt_us = u32::MAX;
+            self.smoothed_rtt_us = 0.;
+        }
+        self.apply_report(report, now, signal);
+        signal
+    }
+
+    pub fn can_raise_resolution(&self, now: Instant) -> bool {
+        self.trend.can_raise_resolution(now)
+    }
+
+    fn apply_report(&mut self, report: DeliveryReport, now: Instant, signal: DelaySignal) -> u32 {
+        let DeliveryReport {
+            mut rtt_us,
+            loss: packet_loss_rate,
+            repaired: nack_repaired_packets,
+            sent: sent_packets,
+            ..
+        } = report;
+        if matches!(signal, DelaySignal::Stale | DelaySignal::Spike) {
+            rtt_us = 0;
+        }
         if !packet_loss_rate.is_finite() {
+            self.clean_reports = 0;
+            self.trend.stable_windows = 0;
             tracing::warn!(
                 "[ABR] Игнорируем sample с нечисловым packet_loss_rate: {}",
                 packet_loss_rate
@@ -241,7 +300,9 @@ impl CongestionController {
             .min_rtt_us
             .saturating_add(self.config.bufferbloat_threshold_us);
         let is_bufferbloat = smoothed_rtt > threshold;
-        let delay_pressure = active && is_bufferbloat && rtt_us > threshold;
+        let delay_pressure = active
+            && ((is_bufferbloat && rtt_us > threshold)
+                || matches!(signal, DelaySignal::Rising | DelaySignal::Elevated));
         let mut reduction = if loss_pressure {
             (raw_loss_rate * 2.0).min(0.35)
         } else {
@@ -255,24 +316,35 @@ impl CongestionController {
         }
         let mut target = (old_bitrate as f32 * (1.0 - reduction)) as u32;
         if delay_pressure && !near_floor {
-            target = target.min(old_bitrate.saturating_sub((old_bitrate / 10).clamp(1, 2_000)));
+            let backoff = if signal == DelaySignal::Rising && rtt_us <= threshold {
+                (old_bitrate / 40).max(1)
+            } else {
+                (old_bitrate / 10).clamp(1, 2_000)
+            };
+            target = target.min(old_bitrate.saturating_sub(backoff));
         }
 
         if raw_loss_rate >= 0.05 {
             self.needs_keyframe |= !self.severe_loss;
             self.severe_loss = true;
-        } else if active && !loss_pressure {
+        } else if active && !loss_pressure && signal != DelaySignal::Stale {
             self.severe_loss = false;
         }
         self.previous_backoff = loss_pressure || repair_pressure || delay_pressure;
         let estimated_packets = old_bitrate / 10;
-        let can_grow = active
-            && sent_packets >= estimated_packets / 4
+        let healthy = signal == DelaySignal::Normal
+            && active
             && rtt_us != 0
             && !is_bufferbloat
             && rtt_us <= threshold.saturating_add(self.config.bufferbloat_threshold_us)
             && raw_loss_rate < 0.005
             && repaired_rate < 0.01;
+        self.trend.stable_windows = if healthy && rtt_us <= threshold {
+            self.trend.stable_windows.saturating_add(1)
+        } else {
+            0
+        };
+        let can_grow = healthy && sent_packets >= estimated_packets / 4;
         if can_grow && rtt_us <= threshold {
             self.clean_reports = self.clean_reports.saturating_add(1);
         } else {

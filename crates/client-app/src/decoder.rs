@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod hevc_roundtrip;
 mod probe;
 use core_protocol::VideoCodec;
 use probe::Delivery;

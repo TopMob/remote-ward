@@ -324,6 +324,57 @@ fn scaled_pipeline_reuses_output_and_discards_probe() {
 }
 
 #[test]
+#[ignore = "requires hardware HEVC MFT and D3D11 video processing"]
+fn hevc_scaled_refresh_survives_source_release_and_rejects_stale_device() {
+    use core_protocol::StreamSize;
+    use host_encode::MftFactory;
+    let mut pipeline = Pipeline::new(Box::new(MftFactory::Hardware), true);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let output: Output = Arc::new(move |u| tx.try_send((u.keyframe, u.generation.clone())).is_ok());
+    let info = FrameInfo {
+        session_id: 1,
+        refresh: true,
+        timestamp_us: 0,
+        settings: Settings {
+            codec: VideoCodec::HEVC,
+            fps: 60,
+            bitrate_kbps: 8000,
+        },
+    };
+    let timeout = Duration::from_secs(3);
+    for (limit, reusable) in [(StreamSize::P720, true), (StreamSize::P540, false)] {
+        pipeline.set_limit(limit);
+        let (device, texture) = sized_source(128, 1920, 1080);
+        let frame = CaptureFrame {
+            texture: &texture,
+            device: &device,
+            size: (1920, 1080),
+            reusable,
+        };
+        pipeline.submit(&frame, info, &output).unwrap();
+        drop(texture);
+        let (key, generation) = rx.recv_timeout(timeout).unwrap();
+        assert!(key && generation.is_active());
+        pipeline.resubmit_last(info, &output).unwrap();
+        assert!(rx.recv_timeout(timeout).unwrap().0);
+        let (_other, foreign) = sized_source(128, 1920, 1080);
+        let stale = CaptureFrame {
+            texture: &foreign,
+            device: &device,
+            size: (1920, 1080),
+            reusable,
+        };
+        assert!(matches!(
+            pipeline.submit(&stale, info, &output),
+            Err(EncodeError::DeviceLost)
+        ));
+        assert!(!generation.is_active());
+        assert!(!pipeline.has_last_frame());
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
 #[ignore = "requires NVIDIA hardware with NVENC and D3D11 video processing"]
 fn nvenc_scaled_h264_refresh() {
     let (device, texture) = sized_source(255, 1920, 1080);

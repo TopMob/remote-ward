@@ -262,14 +262,6 @@ impl Pipeline {
     }
 
     pub fn ensure_source(&mut self, frame: &CaptureFrame<'_>) -> Result<bool, EncodeError> {
-        if self.source.as_ref().is_some_and(|(d, size, reusable)| {
-            d.as_raw() == frame.device.as_raw()
-                && *size == frame.size
-                && *reusable == frame.reusable
-        }) {
-            return Ok(false);
-        }
-        self.reset();
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: Capture holds both interfaces for this callback.
         unsafe {
@@ -282,13 +274,23 @@ impl Pipeline {
             || desc.ArraySize != 1
             || desc.MipLevels != 1
         {
+            self.reset();
             return Err(EncodeError::Unsupported(
                 "expected a single BGRA8 desktop surface",
             ));
         }
         if unsafe { frame.texture.GetDevice()? }.as_raw() != frame.device.as_raw() {
+            self.reset();
             return Err(EncodeError::DeviceLost);
         }
+        if self.source.as_ref().is_some_and(|(d, size, reusable)| {
+            d.as_raw() == frame.device.as_raw()
+                && *size == frame.size
+                && *reusable == frame.reusable
+        }) {
+            return Ok(false);
+        }
+        self.reset();
         if let Ok(device) = frame.device.cast::<IDXGIDevice>() {
             if let Ok(desc) = unsafe { device.GetAdapter().and_then(|adapter| adapter.GetDesc()) } {
                 let name = String::from_utf16_lossy(&desc.Description);
@@ -391,14 +393,22 @@ impl Pipeline {
                         }
                     };
                     let mut probe = Vec::new();
-                    let (keyframe, _) =
-                        encoder.encode(surface, true, processor.is_some(), &mut probe)?;
-                    if !keyframe
-                        || probe.is_empty()
-                        || (*kind != Backend::Custom
-                            && !crate::nvenc::has_refresh_headers(settings.codec, &probe))
-                    {
-                        return Err(EncodeError::Unsupported("incomplete encoder refresh"));
+                    let force_idr = settings.codec == VideoCodec::HEVC
+                        && matches!(kind, Backend::Hardware | Backend::Dxgi);
+                    for _ in 0..=usize::from(force_idr) {
+                        if !current() {
+                            return Err(EncodeError::Busy);
+                        }
+                        probe.clear();
+                        let (keyframe, _) =
+                            encoder.encode(surface, true, processor.is_some(), &mut probe)?;
+                        if !keyframe
+                            || probe.is_empty()
+                            || (*kind != Backend::Custom
+                                && !crate::nvenc::has_refresh_headers(settings.codec, &probe))
+                        {
+                            return Err(EncodeError::Unsupported("incomplete encoder refresh"));
+                        }
                     }
                     Ok(encoder)
                 });

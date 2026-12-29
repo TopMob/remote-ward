@@ -62,7 +62,7 @@ pub(super) fn compare(
     let mut trials = Vec::new();
     for (backend, factory) in &base.factories {
         check(probe, start)?;
-        if settings.codec == VideoCodec::HEVC && *backend != Backend::Nvenc {
+        if settings.codec == VideoCodec::HEVC && *backend == Backend::Software {
             tracing::info!(?backend, "skipping H.264-only encoder");
             continue;
         }

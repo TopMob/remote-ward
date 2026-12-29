@@ -220,6 +220,7 @@ fn test_device(hardware: bool) -> ID3D11Device {
 
 #[derive(Clone, Copy)]
 enum Refresh {
+    HevcStartupOnly,
     Valid,
     Invalid,
     Timeout,
@@ -242,6 +243,13 @@ impl Encoder<ID3D11Texture2D> for Fake {
         bytes: &mut Vec<u8>,
     ) -> Result<(bool, u64), EncodeError> {
         let nal = match self.1 {
+            Refresh::HevcStartupOnly => {
+                self.1 = Refresh::Timeout;
+                bytes.extend_from_slice(&[
+                    0, 0, 1, 64, 1, 4, 0, 0, 1, 66, 1, 4, 0, 0, 1, 68, 1, 4, 0, 0, 1, 40, 1, 128,
+                ]);
+                return Ok((true, 1));
+            }
             Refresh::Valid => 5,
             Refresh::Invalid => 1,
             Refresh::Timeout => return Err(EncodeError::Timeout("MFT event")),
@@ -260,6 +268,39 @@ impl EncoderFactory for Fake {
     ) -> Result<Box<dyn Encoder<ID3D11Texture2D>>, EncodeError> {
         Ok(Box::new(Self(self.0.clone(), self.1)))
     }
+}
+
+#[test]
+fn hevc_mft_requires_forced_idr_before_commit() {
+    let device = test_device(false);
+    let size = (64, 64);
+    let texture = crate::processor::probe_frame(&device, size).unwrap();
+    let mut slot = Pipeline::new(
+        Box::new(Fake(Arc::default(), Refresh::HevcStartupOnly)),
+        false,
+    );
+    slot.factories[0].0 = Backend::Hardware;
+    slot.ensure_source(&CaptureFrame {
+        texture: &texture,
+        device: &device,
+        size,
+        reusable: false,
+    })
+    .unwrap();
+    let settings = Settings {
+        codec: VideoCodec::HEVC,
+        fps: 60,
+        bitrate_kbps: 4000,
+    };
+    assert!(matches!(
+        slot.prepare(settings),
+        Err(EncodeError::Timeout(_))
+    ));
+    assert_eq!(slot.codec(), None);
+    assert!(matches!(
+        crate::MftFactory::Software.open(&device, size, InputFormat::Nv12, settings),
+        Err(EncodeError::EncoderNotFound(VideoCodec::HEVC))
+    ));
 }
 
 #[test]
@@ -344,6 +385,45 @@ fn rejected_cached_idr_falls_back_and_cancelled_encoder_drops_before_install() {
     assert_eq!(slot.selected.unwrap().0, Backend::Software);
     slot.idle();
     assert!(accepted.load(Ordering::Acquire));
+}
+
+#[test]
+#[ignore = "requires a hardware HEVC MFT and D3D11 video processing"]
+fn synthetic_hevc_mft_comparison() {
+    let device = test_device(true);
+    let size = (1920, 1080);
+    let texture = crate::processor::probe_frame(&device, size).unwrap();
+    let mut base = Pipeline::new(Box::new(crate::MftFactory::Hardware), true);
+    base.factories[0].0 = Backend::Hardware;
+    base.factories.push((
+        Backend::Software,
+        Arc::new(Fake(Arc::default(), Refresh::Timeout)),
+    ));
+    base.ensure_source(&CaptureFrame {
+        texture: &texture,
+        device: &device,
+        size,
+        reusable: true,
+    })
+    .unwrap();
+    let settings = Settings {
+        codec: VideoCodec::HEVC,
+        fps: 60,
+        bitrate_kbps: 10_000,
+    };
+    let choice = benchmark::compare(
+        &base.candidate(StreamSize::P720),
+        settings,
+        &Probe::default(),
+        |trial| {
+            assert_eq!(trial.backend, Backend::Hardware);
+            let capture = Adapter::capture(&device).unwrap();
+            assert_eq!(trial.target, Target::Gpu(Adapter::read(&capture).unwrap()));
+            eprintln!("{trial:?}");
+        },
+    )
+    .unwrap();
+    assert_eq!(choice.best.backend, Backend::Hardware);
 }
 
 #[test]

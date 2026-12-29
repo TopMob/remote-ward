@@ -1,4 +1,4 @@
-//! Windows H.264 fallback. Keep all Media Foundation objects in one MTA.
+//! Windows H.264 and HEVC encoding. Keep all Media Foundation objects in one MTA.
 //! A staging texture provides packed NV12 even on devices without a DXGI manager.
 use crate::{EncodeError, Encoder, EncoderFactory, InputFormat, Settings};
 use core_protocol::VideoCodec;
@@ -9,9 +9,12 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    core::{Interface, VARIANT},
+    core::{Interface, GUID, VARIANT},
     Win32::{
-        Graphics::{Direct3D11::*, Dxgi::Common::*},
+        Graphics::{
+            Direct3D11::*,
+            Dxgi::{Common::*, IDXGIDevice},
+        },
         Media::MediaFoundation::*,
         System::Com::*,
     },
@@ -25,6 +28,10 @@ pub enum Factory {
 }
 type Result<T> = std::result::Result<T, EncodeError>;
 type Answer = Result<(Vec<u8>, bool)>;
+
+mod bitstream;
+use bitstream::{finish_unit, MAX_UNIT};
+
 struct Request {
     scratch: Vec<u8>,
     input: ID3D11Texture2D,
@@ -65,12 +72,16 @@ impl Drop for Handle {
         }
     }
 }
+fn output_format(codec: VideoCodec) -> (GUID, u32) {
+    match codec {
+        VideoCodec::H264 => (MFVideoFormat_H264, eAVEncH264VProfile_Base.0 as u32),
+        VideoCodec::HEVC => (MFVideoFormat_HEVC, eAVEncH265VProfile_Main_420_8.0 as u32),
+    }
+}
+
 fn validate_settings(settings: Settings) -> Result<()> {
-    if settings.codec != VideoCodec::H264
-        || settings.fps == 0
-        || !(1..=u32::MAX / 1000).contains(&settings.bitrate_kbps)
-    {
-        return Err(EncodeError::Unsupported("invalid H.264 rate or codec"));
+    if settings.fps == 0 || !(1..=u32::MAX / 1000).contains(&settings.bitrate_kbps) {
+        return Err(EncodeError::Unsupported("invalid MFT rate"));
     }
     Ok(())
 }
@@ -91,7 +102,9 @@ impl EncoderFactory for Factory {
         format: InputFormat,
         settings: Settings,
     ) -> Result<Box<dyn Encoder<ID3D11Texture2D>>> {
-        if settings.codec != VideoCodec::H264 || format != InputFormat::Nv12 {
+        if (*self == Factory::Software && settings.codec != VideoCodec::H264)
+            || format != InputFormat::Nv12
+        {
             return Err(EncodeError::EncoderNotFound(settings.codec));
         }
         if !core_protocol::valid_stream_size(size.0, size.1) {
@@ -107,13 +120,26 @@ impl EncoderFactory for Factory {
         let adapter = Arc::new(OnceLock::new());
         let selected = adapter.clone();
         let worker = thread::Builder::new()
-            .name("mft-h264".into())
+            .name(format!("mft-{:?}", settings.codec))
             .spawn(move || {
                 let _permit = permit;
                 let run = || -> Result<()> {
                     let _mf = Runtime::new()?;
                     let dxgi = (mode == Factory::Dxgi).then_some(&device);
-                    let mut codec = Transform::open(hardware, size, settings, dxgi)?;
+                    let adapter = if settings.codec == VideoCodec::HEVC {
+                        // SAFETY: The worker holds the capture device throughout enumeration.
+                        let id = unsafe {
+                            device
+                                .cast::<IDXGIDevice>()?
+                                .GetAdapter()?
+                                .GetDesc()?
+                                .AdapterLuid
+                        };
+                        Some((i64::from(id.HighPart) << 32) | i64::from(id.LowPart))
+                    } else {
+                        None
+                    };
+                    let mut codec = Transform::open(hardware, size, settings, dxgi, adapter)?;
                     if let Some(luid) = codec.adapter {
                         let _ = selected.set(luid);
                     }
@@ -149,7 +175,7 @@ impl EncoderFactory for Factory {
                             || (job.settings.bitrate_kbps != current.bitrate_kbps
                                 && codec.rate(job.settings).is_err())
                         {
-                            codec = Transform::open(hardware, size, job.settings, dxgi)?;
+                            codec = Transform::open(hardware, size, job.settings, dxgi, adapter)?;
                             refresh = true;
                         }
                         current = job.settings;
@@ -212,6 +238,7 @@ impl EncoderFactory for Factory {
                                 }
                                 tracing::info!(
                                     ?mode,
+                                    codec = ?current.codec,
                                     map_us = p95[0],
                                     copy_us = p95[1],
                                     processing_us = p95[2],
@@ -258,6 +285,9 @@ impl Encoder<ID3D11Texture2D> for Handle {
     }
 
     fn reconfigure(&mut self, s: Settings) -> Result<()> {
+        if s.codec != self.settings.codec {
+            return Err(EncodeError::Unsupported("codec change requires reopen"));
+        }
         validate_settings(s)?;
         self.settings = s;
         Ok(())
@@ -310,7 +340,7 @@ impl Drop for Runtime {
     }
 }
 
-fn hardware_transforms() -> Result<Vec<IMFActivate>> {
+fn hardware_transforms(codec: VideoCodec, adapter: Option<i64>) -> Result<Vec<IMFActivate>> {
     let mut list = std::ptr::null_mut();
     let mut n = 0;
     let input = MFT_REGISTER_TYPE_INFO {
@@ -319,17 +349,36 @@ fn hardware_transforms() -> Result<Vec<IMFActivate>> {
     };
     let output = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_H264,
+        guidSubtype: output_format(codec).0,
     };
+    // SAFETY: Both filters and the optional LUID blob remain valid during enumeration.
+    // Move the activation references out before freeing the COM-allocated array.
     unsafe {
-        MFTEnumEx(
-            MFT_CATEGORY_VIDEO_ENCODER,
-            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-            Some(&input),
-            Some(&output),
-            &mut list,
-            &mut n,
-        )?;
+        let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+        if let Some(id) = adapter {
+            let mut attrs = None;
+            MFCreateAttributes(&mut attrs, 1)?;
+            let attrs = attrs.ok_or(EncodeError::DeviceLost)?;
+            attrs.SetBlob(&MFT_ENUM_ADAPTER_LUID, &id.to_le_bytes())?;
+            MFTEnum2(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                flags,
+                Some(&input),
+                Some(&output),
+                &attrs,
+                &mut list,
+                &mut n,
+            )?;
+        } else {
+            MFTEnumEx(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                flags,
+                Some(&input),
+                Some(&output),
+                &mut list,
+                &mut n,
+            )?;
+        }
         if list.is_null() {
             return Ok(vec![]);
         }
@@ -342,6 +391,7 @@ fn hardware_transforms() -> Result<Vec<IMFActivate>> {
     }
 }
 struct Transform {
+    codec: VideoCodec,
     adapter: Option<i64>,
     transform: IMFTransform,
     _manager: Option<IMFDXGIDeviceManager>,
@@ -364,18 +414,21 @@ impl Transform {
         size: (u32, u32),
         settings: Settings,
         device: Option<&ID3D11Device>,
+        adapter: Option<i64>,
     ) -> Result<Self> {
         if hardware {
-            for activation in hardware_transforms()? {
+            for activation in hardware_transforms(settings.codec, adapter)? {
                 unsafe {
                     if let Ok(transform) = activation.ActivateObject::<IMFTransform>() {
                         let _ = activation.DetachObject();
                         if let Ok(mut codec) = Self::configure(transform, size, settings, device) {
+                            codec.adapter = adapter;
                             let mut bytes = [0; 8];
                             let mut written = 0;
-                            if activation
-                                .GetBlob(&MFT_ENUM_ADAPTER_LUID, &mut bytes, Some(&mut written))
-                                .is_ok()
+                            if adapter.is_none()
+                                && activation
+                                    .GetBlob(&MFT_ENUM_ADAPTER_LUID, &mut bytes, Some(&mut written))
+                                    .is_ok()
                                 && written == 8
                             {
                                 codec.adapter = Some(i64::from_le_bytes(bytes));
@@ -385,7 +438,10 @@ impl Transform {
                     }
                 }
             }
-            return Err(EncodeError::EncoderNotFound(VideoCodec::H264));
+            return Err(EncodeError::EncoderNotFound(settings.codec));
+        }
+        if settings.codec != VideoCodec::H264 {
+            return Err(EncodeError::EncoderNotFound(settings.codec));
         }
         let transform =
             unsafe { CoCreateInstance(&CLSID_MSH264EncoderMFT, None, CLSCTX_INPROC_SERVER)? };
@@ -427,7 +483,8 @@ impl Transform {
             let mut input = [0];
             let mut output = [0];
             let _ = t.GetStreamIDs(&mut input, &mut output);
-            for (subtype, compressed) in [(MFVideoFormat_H264, true), (MFVideoFormat_NV12, false)] {
+            let (subtype, profile) = output_format(s.codec);
+            for (subtype, compressed) in [(subtype, true), (MFVideoFormat_NV12, false)] {
                 let ty = MFCreateMediaType()?;
                 ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
                 ty.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
@@ -439,7 +496,7 @@ impl Transform {
                 ty.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
                 if compressed {
                     ty.SetUINT32(&MF_MT_AVG_BITRATE, s.bitrate_kbps * 1000)?;
-                    ty.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)?;
+                    ty.SetUINT32(&MF_MT_VIDEO_PROFILE, profile)?;
                     t.SetOutputType(output[0], &ty, 0)?;
                 } else {
                     ty.SetUINT32(&MF_MT_DEFAULT_STRIDE, size.0)?;
@@ -448,12 +505,14 @@ impl Transform {
             }
             t.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             t.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            let headers = Self::read_headers(&t, output[0])?;
+            let frame_size = ((size.0 as u64) << 32) | size.1 as u64;
+            let headers = Self::read_headers(&t, output[0], s.codec, frame_size)?;
             let mut input_info = MFT_INPUT_STREAM_INFO::default();
             t.GetInputStreamInfo(input[0], &mut input_info)?;
             Ok(Self {
+                codec: s.codec,
                 adapter: None,
-                size: ((size.0 as u64) << 32) | size.1 as u64,
+                size: frame_size,
                 input_size: size.0 * size.1 * 3 / 2,
                 input_info,
                 reusable: None,
@@ -470,16 +529,36 @@ impl Transform {
             })
         }
     }
-    fn read_headers(t: &IMFTransform, output: u32) -> Result<Vec<u8>> {
+    fn matches_output(ty: &IMFMediaType, codec: VideoCodec, size: u64) -> bool {
+        let (subtype, profile) = output_format(codec);
+        // SAFETY: Only read attributes from a live media type in the worker MTA.
+        unsafe {
+            ty.GetGUID(&MF_MT_SUBTYPE).ok() == Some(subtype)
+                && ty.GetUINT64(&MF_MT_FRAME_SIZE).ok() == Some(size)
+                && (codec != VideoCodec::HEVC
+                    || ty.GetUINT32(&MF_MT_VIDEO_PROFILE).unwrap_or(profile) == profile)
+        }
+    }
+
+    fn read_headers(
+        t: &IMFTransform,
+        output: u32,
+        codec: VideoCodec,
+        size: u64,
+    ) -> Result<Vec<u8>> {
         // SAFETY: The negotiated output type owns the blob for the duration of the copy.
         unsafe {
             let output_type = t.GetOutputCurrentType(output)?;
-            let mut headers = vec![
-                0;
-                output_type
-                    .GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER)
-                    .unwrap_or(0) as usize
-            ];
+            if !Self::matches_output(&output_type, codec, size) {
+                return Err(EncodeError::Unsupported("unexpected encoder output type"));
+            }
+            let size = output_type
+                .GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER)
+                .unwrap_or(0) as usize;
+            if size > MAX_UNIT {
+                return Err(EncodeError::Unsupported("oversized MFT sequence header"));
+            }
+            let mut headers = vec![0; size];
             if !headers.is_empty() {
                 output_type.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut headers, None)?;
             }
@@ -625,14 +704,13 @@ impl Transform {
                     .is_err_and(|e| e.code() == MF_E_TRANSFORM_STREAM_CHANGE)
                     && !changed
                 {
-                    let ty = self.transform.GetOutputAvailableType(self.output, 0)?;
-                    if ty.GetGUID(&MF_MT_SUBTYPE)? != MFVideoFormat_H264
-                        || ty.GetUINT64(&MF_MT_FRAME_SIZE)? != self.size
-                    {
-                        return Err(EncodeError::Unsupported("unexpected encoder output type"));
-                    }
+                    let ty = (0..32)
+                        .map_while(|i| self.transform.GetOutputAvailableType(self.output, i).ok())
+                        .find(|ty| Self::matches_output(ty, self.codec, self.size))
+                        .ok_or(EncodeError::Unsupported("unexpected encoder output type"))?;
                     self.transform.SetOutputType(self.output, &ty, 0)?;
-                    self.headers = Self::read_headers(&self.transform, self.output)?;
+                    self.headers =
+                        Self::read_headers(&self.transform, self.output, self.codec, self.size)?;
                     changed = true;
                     continue;
                 }
@@ -643,20 +721,11 @@ impl Transform {
             let mut len = 0;
             b.Lock(&mut ptr, None, Some(&mut len))?;
             bytes.clear();
-            if len > 0 {
+            if len > 0 && len as usize <= MAX_UNIT {
                 bytes.extend_from_slice(std::slice::from_raw_parts(ptr, len as usize));
             }
             b.Unlock()?;
-            if refresh && !crate::nvenc::has_refresh_headers(VideoCodec::H264, &bytes) {
-                let mut unit = self.headers.clone();
-                unit.append(&mut bytes);
-                bytes = unit;
-            }
-            let key = crate::nvenc::has_refresh_headers(VideoCodec::H264, &bytes);
-            if refresh && !key {
-                return Err(EncodeError::Unsupported("MFT missing Annex B IDR"));
-            }
-            Ok((bytes, key))
+            finish_unit(self.codec, bytes, &self.headers, refresh || changed)
         }
     }
 }
@@ -674,6 +743,29 @@ impl Drop for Transform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_change_must_preserve_hevc_main_and_dimensions() {
+        let _mf = Runtime::new().unwrap();
+        let size = (1920u64 << 32) | 1080;
+        // SAFETY: The empty test media type and its attributes live inside the MF runtime.
+        unsafe {
+            let ty = MFCreateMediaType().unwrap();
+            ty.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_HEVC).unwrap();
+            ty.SetUINT64(&MF_MT_FRAME_SIZE, size).unwrap();
+            ty.SetUINT32(&MF_MT_VIDEO_PROFILE, eAVEncH265VProfile_Main_420_8.0 as u32)
+                .unwrap();
+            assert!(Transform::matches_output(&ty, VideoCodec::HEVC, size));
+            assert!(!Transform::matches_output(&ty, VideoCodec::HEVC, size + 2));
+            assert!(!Transform::matches_output(&ty, VideoCodec::H264, size));
+            ty.SetUINT32(
+                &MF_MT_VIDEO_PROFILE,
+                eAVEncH265VProfile_Main_420_10.0 as u32,
+            )
+            .unwrap();
+            assert!(!Transform::matches_output(&ty, VideoCodec::HEVC, size));
+        }
+    }
 
     #[test]
     fn worker_timeout_closes_requests_and_preserves_failure_kind() {
@@ -767,7 +859,7 @@ mod tests {
                 fps: 30,
                 bitrate_kbps: 1500,
             };
-            let mut codec = Transform::open(hardware, (1280, 720), s, None).unwrap();
+            let mut codec = Transform::open(hardware, (1280, 720), s, None, None).unwrap();
             for refresh in [true, false, true] {
                 let (data, key) = codec
                     .frame(refresh, Vec::new(), None, |ptr, len| {

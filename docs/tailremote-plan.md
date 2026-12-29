@@ -114,6 +114,8 @@
 
 ## 5. Добавить HEVC Main через Media Foundation
 
+**Реализовано на GPU захвата, аппаратная приёмка частичная.** [Синтетические проверки на RTX 2060 SUPER](implementation-report.md#hevc-mft) охватывают оба способа подачи NV12, смену параметров и отдельное декодирование ключевых кадров. Открыты Intel, AMD и сеанс на двух ПК. Протокол v2 и приоритет NVENC сохранены.
+
 **Образец.** [Настройка формата TailRemote](https://github.com/LewisOrton/tailremote/blob/aeb64bb/windows/host/media/Encoder.cpp) и [описание HEVC в Media Foundation](https://learn.microsoft.com/en-us/windows/win32/medfound/h-265---hevc-video-encoder). Начать с 8-битного SDR на том же GPU. Наличие драйвера или записи в списке MFT не гарантирует работающий путь.
 
 1. В [mft.rs](../crates/host-encode/src/mft.rs) отделить параметры H.264 от общих операций. Сначала провести прежние H.264 тесты. Затем выбирать аппаратный трансформ по нужному выходному типу, согласовать NV12 → HEVC Main. Оставить программный резерв H.264.

@@ -12,6 +12,7 @@ mod diagnostics;
 mod files;
 mod host;
 mod hud;
+mod updates;
 mod wake;
 
 #[derive(Default, Clone, Copy)]
@@ -181,6 +182,7 @@ pub struct LauncherUI {
     speed: connect::SpeedTest,
     pub(crate) wake: wake::HostCheck,
     pub(crate) devices: devices::Devices,
+    updates: updates::Updates,
     profile_dirty: bool,
     pub recording: Option<ShortcutAction>,
     pub binding_error: Option<&'static str>,
@@ -224,6 +226,7 @@ impl LauncherUI {
             host_transfer: None,
             profile_dirty: false,
             devices: Default::default(),
+            updates: Default::default(),
             wake: Default::default(),
             recording: None,
             binding_error: None,

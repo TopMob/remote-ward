@@ -165,7 +165,7 @@ async fn check(
             .await
             .ok()
             .and_then(Result::ok)
-            .and_then(|mut addresses| addresses.next())
+            .and_then(|addresses| addresses.min_by_key(SocketAddr::is_ipv6))
             .ok_or("Не удалось определить адрес хоста")?;
         let bind = if peer.is_ipv4() {
             SocketAddr::from(([0; 4], 0))
@@ -177,6 +177,7 @@ async fn check(
     let sock = UdpSocket::bind(bind)
         .await
         .map_err(|_| "Не удалось открыть UDP-сокет")?;
+    core_transport::optimize_udp_socket(&sock);
     Ok(wait_for_host(Arc::new(sock), peer, token, mac.is_some(), LIMIT).await)
 }
 
@@ -342,7 +343,14 @@ impl HostCheck {
             });
         }
         if let Some(text) = self.note {
-            ui.label(text);
+            if text == MATCHED {
+                ui.label(format!(
+                    "{text} Версия v{}.",
+                    core_protocol::PROTOCOL_VERSION
+                ));
+            } else {
+                ui.label(text);
+            }
         }
     }
 }

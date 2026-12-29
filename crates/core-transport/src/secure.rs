@@ -152,11 +152,17 @@ impl Control {
             while let Ok(Ok((n, src))) =
                 tokio::time::timeout_at(deadline, raw.recv_from(&mut buf)).await
             {
-                if src == host
-                    && n == 52
-                    && buf.starts_with(HELLO)
-                    && matches!(h.read_message(&buf[4..n], &mut [0; 64]), Ok(0))
-                {
+                if src == host && (52..=53).contains(&n) && buf.starts_with(HELLO) {
+                    let mut version = [0; 64];
+                    let Ok(len) = h.read_message(&buf[4..n], &mut version) else {
+                        continue;
+                    };
+                    if version[..len] != [core_protocol::PROTOCOL_VERSION] {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "Несовместимая версия хоста. Обновите оба ПК до v3.",
+                        ));
+                    }
                     let socket = Self::server(raw);
                     *socket.active.write() = Some(Peer::new(host, h)?);
                     return Ok(socket);
@@ -193,7 +199,9 @@ impl Control {
                 return None;
             }
             buf[..4].copy_from_slice(HELLO);
-            let n = h.write_message(&[], &mut buf[4..]).ok()?;
+            let n = h
+                .write_message(&[core_protocol::PROTOCOL_VERSION], &mut buf[4..])
+                .ok()?;
             *self.pending.lock() = Some(Peer::new(src, h).ok()?);
             let _ = self.raw.send_to(&buf[..n + 4], src).await;
             return None;
@@ -416,6 +424,23 @@ mod pacing_probe;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn legacy_noise_response_is_not_a_downgrade() {
+        let host = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = host.local_addr().unwrap();
+        let raw = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let server = async {
+            let mut buf = [0; 128];
+            let (n, src) = host.recv_from(&mut buf).await.unwrap();
+            let mut h = handshake(55, false).unwrap();
+            h.read_message(&buf[4..n], &mut [0; 64]).unwrap();
+            let n = h.write_message(&[], &mut buf[4..]).unwrap();
+            host.send_to(&buf[..4 + n], src).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(Control::connect(raw, addr, 55), server);
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Unsupported);
+    }
+
     #[tokio::test]
     async fn encrypted_udp_exchange() {
         let host = Control::server(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));

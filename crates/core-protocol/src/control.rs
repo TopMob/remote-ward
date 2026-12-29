@@ -391,6 +391,16 @@ pub enum ControlMessage {
         fps: u32,
         cable: Option<String>,
     },
+    Capabilities {
+        session_id: u64,
+        bits: u32,
+        reply: bool,
+    },
+    Transfer {
+        session_id: u64,
+        id: u64,
+        packet: crate::transfer::Packet,
+    },
 }
 
 impl ControlMessage {
@@ -418,6 +428,7 @@ impl ControlMessage {
     }
 
     fn write_body(&self, bytes: &mut Vec<u8>) -> Result<(), bincode::Error> {
+        self.validate_extension(&[])?;
         bincode::serialize_into(&mut *bytes, self)?;
         if let Self::ServerHello(h) = self {
             if h.video_port != default_video_port() {
@@ -426,6 +437,23 @@ impl ControlMessage {
             }
         }
         Ok(())
+    }
+
+    fn validate_extension(&self, tail: &[u8]) -> Result<(), bincode::Error> {
+        let valid = match self {
+            Self::Transfer {
+                session_id,
+                id,
+                packet,
+            } => *session_id != 0 && *id != 0 && packet.valid(),
+            Self::Capabilities { session_id, .. } => *session_id != 0,
+            _ => return Ok(()),
+        };
+        if valid && tail.is_empty() {
+            Ok(())
+        } else {
+            Err(bincode::ErrorKind::Custom("invalid v3 extension".into()).into())
+        }
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, bincode::Error> {
@@ -443,6 +471,7 @@ impl ControlMessage {
                 hello.video_port = u16::from_be_bytes([*hi, *lo]);
             }
         }
+        message.validate_extension(tail)?;
         Ok(message)
     }
 
@@ -490,6 +519,8 @@ impl ControlMessage {
             Self::HostAudioAck { session_id, .. }
             | Self::SetHostAudioEnabled { session_id, .. } => Some(*session_id),
             Self::HudProbe { session_id, .. }
+            | Self::Capabilities { session_id, .. }
+            | Self::Transfer { session_id, .. }
             | Self::HudReport { session_id, .. }
             | Self::ClipboardSync { session_id, .. }
             | Self::Clipboard { session_id, .. }
@@ -595,7 +626,7 @@ mod tests {
 
     #[test]
     fn hello_version_matches_media_version() {
-        assert_eq!(ClientHello::default().protocol_version, 2);
+        assert_eq!(ClientHello::default().protocol_version, 3);
         assert_eq!(
             ServerHello::default().protocol_version,
             u32::from(crate::PROTOCOL_VERSION)
@@ -644,6 +675,14 @@ mod tests {
                 .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
                 .collect();
             assert_eq!(msg.to_packet().unwrap(), bytes);
+            let mut v2 = bytes.clone();
+            v2[23] = 2;
+            let decoded = ControlMessage::from_packet(&v2).unwrap();
+            assert!(
+                matches!(&decoded, ControlMessage::ClientHello(h) if h.protocol_version == 2)
+                    || matches!(&decoded, ControlMessage::ServerHello(h) if h.protocol_version == 2)
+            );
+            assert_eq!(decoded.to_packet().unwrap(), v2);
             assert_eq!(
                 ControlMessage::from_packet(&bytes)
                     .unwrap()

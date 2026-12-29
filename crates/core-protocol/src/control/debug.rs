@@ -56,6 +56,7 @@ impl fmt::Debug for ControlMessage {
         debug_variants!(self, f, [
             Self::ClientHello(hello) => f.debug_tuple("ClientHello").field(hello).finish(),
             Self::ServerHello(hello) => f.debug_tuple("ServerHello").field(hello).finish(),
+            Self::Transfer { .. } => f.write_str("Transfer([redacted])"),
             Self::Clipboard { session_id, serial, ack, text } => f.debug_struct("Clipboard")
                 .field("session_id", session_id)
                 .field("serial", serial)
@@ -86,6 +87,7 @@ impl fmt::Debug for ControlMessage {
             HostAudioAck { session_id, enabled },
             ClipboardSync { session_id, packet },
             HudProbe { session_id, screens },
+            Capabilities { session_id, bits, reply },
             HudReport { session_id, monitors, selected, privacy, restore_failed, video_kbps, fps, cable },
         )
     }

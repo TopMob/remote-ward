@@ -93,6 +93,12 @@ impl<S: Channel> Handshake<'_, S> {
                     Ok(ControlMessage::Disconnect {
                         session_id: 0,
                         reason,
+                    }) if reason == "incompatible_protocol" => {
+                        return Err("Несовместимая версия протокола. Обновите оба ПК до v3.".into())
+                    }
+                    Ok(ControlMessage::Disconnect {
+                        session_id: 0,
+                        reason,
                     }) if reason == "no_common_codec" => {
                         return Err(if self.size != StreamSize::Native {
                             "Хост не смог подготовить видеопоток в выбранном разрешении. Сверьте диагностику хоста; можно сравнить с исходным разрешением."

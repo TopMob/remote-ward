@@ -435,6 +435,16 @@ impl RemoteWardHost {
                                         {
                                             continue;
                                         }
+                                        if hello.protocol_version != u32::from(PROTOCOL_VERSION) {
+                                            let rejection = ControlMessage::Disconnect {
+                                                session_id: 0,
+                                                reason: "incompatible_protocol".into(),
+                                            };
+                                            if let Ok(bytes) = rejection.to_packet() {
+                                                let _ = socket.send_to(&bytes, src).await;
+                                            }
+                                            continue;
+                                        }
                                         if !setup.is_empty()
                                             || (active_sid != 0
                                                 && !is_known_client

@@ -5,7 +5,7 @@ use thiserror::Error;
 pub const PROTOCOL_MAGIC: u16 = 0x5257;
 
 /// Текущая версия бинарного протокола Remote-Ward
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
 
 /// MTU-1280 safe default video payload size (leaves room for IPv4/IPv6 + UDP + DatagramHeader + AEAD overhead)
 pub const DEFAULT_MAX_PAYLOAD_SIZE: usize = 1160;
@@ -236,6 +236,18 @@ impl DatagramHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v2_header_fixture_is_rejected_without_layout_drift() {
+        let legacy = [
+            0x52, 0x57, 2, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert!(DatagramHeader::parse(&legacy).is_err());
+        let mut header = DatagramHeader::new_hole_punch(7);
+        header.version = 2;
+        assert_eq!(header.as_bytes(), legacy);
+    }
 
     #[test]
     fn test_datagram_header_serialization() {

@@ -1,3 +1,5 @@
+mod service_worker;
+
 use host_server::{HostConfig, RemoteWardHost};
 use std::io::IsTerminal;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -5,6 +7,16 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     host_server::init_dpi();
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == remote_ward_service::WORKER_FLAG)
+    {
+        let code = service_worker::run().await;
+        if code != 0 {
+            std::process::exit(code as i32);
+        }
+        return Ok(());
+    }
 
     tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new(
@@ -13,6 +25,10 @@ async fn main() -> anyhow::Result<()> {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
+    anyhow::ensure!(
+        !remote_ward_service::service_status().owns_host(),
+        "Хостом управляет служба RemoteWard. Сначала остановите её в службах Windows."
+    );
     let mut config = HostConfig::standalone()?;
     config.file_transfer = std::env::var("REMOTE_WARD_FILES").as_deref() == Ok("1")
         && std::io::stdin().is_terminal()

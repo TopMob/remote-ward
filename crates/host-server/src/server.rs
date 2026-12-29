@@ -152,12 +152,19 @@ impl HostConfig {
     }
 }
 
-impl Default for HostConfig {
-    fn default() -> Self {
+impl HostConfig {
+    pub fn service() -> anyhow::Result<Self> {
+        let token = crate::credentials::service_access(
+            &remote_ward_service::installation()?.join("access.bin"),
+        )?;
+        Ok(Self::isolated(token))
+    }
+
+    fn isolated(auth_token: u64) -> Self {
         Self {
             bind_ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
             stun: false,
-            lan_discovery: true,
+            lan_discovery: false,
             minimize_on_privacy_loss: false,
             video_port: core_protocol::default_video_port(),
             control_port: 48001,
@@ -165,12 +172,44 @@ impl Default for HostConfig {
             fps: 60,
             preferred_codec: VideoCodec::H264, // H.264 по умолчанию для гарантированной аппаратной совместимости
             monitor_index: 0,
-            clipboard_files: std::env::var("REMOTE_WARD_CLIPBOARD_FILES").as_deref() == Ok("1"),
+            clipboard_files: false,
             file_transfer: false,
-            clipboard: std::env::var("REMOTE_WARD_CLIPBOARD").as_deref() == Ok("1"),
-            auth_token: Self::resolve_auth_token(),
+            clipboard: false,
+            auth_token,
         }
     }
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self {
+            lan_discovery: true,
+            clipboard_files: std::env::var("REMOTE_WARD_CLIPBOARD_FILES").as_deref() == Ok("1"),
+            clipboard: std::env::var("REMOTE_WARD_CLIPBOARD").as_deref() == Ok("1"),
+            ..Self::isolated(Self::resolve_auth_token())
+        }
+    }
+}
+
+fn bind_exclusive(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Socket, Type};
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::*;
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, None)?;
+    // SAFETY: socket owns a valid Winsock handle and the option value is a BOOL.
+    unsafe {
+        if setsockopt(
+            SOCKET(socket.as_raw_socket() as usize),
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            Some(&1i32.to_ne_bytes()),
+        ) == SOCKET_ERROR
+        {
+            return Err(std::io::Error::from_raw_os_error(WSAGetLastError().0));
+        }
+    }
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -344,10 +383,11 @@ impl RemoteWardHost {
             return Err("Для видео и управления нужны разные UDP-порты".into());
         }
         // 1. Создаем сокет для управления и ввода с оптимизацией буферов и QoS DSCP
-        let control_socket =
-            Arc::new(UdpSocket::bind((self.config.bind_ip, self.config.control_port)).await?);
+        let control = bind_exclusive((self.config.bind_ip, self.config.control_port).into())?;
+        control.set_nonblocking(true)?;
+        let control_socket = Arc::new(UdpSocket::from_std(control)?);
         let video_socket_raw =
-            std::net::UdpSocket::bind((self.config.bind_ip, self.config.video_port))?;
+            bind_exclusive((self.config.bind_ip, self.config.video_port).into())?;
         let video_port = video_socket_raw.local_addr()?.port();
         let _console = crate::virtual_display::ConsoleGuard::install()
             .map_err(|e| tracing::debug!(%e,"console handler unavailable"))
@@ -530,6 +570,24 @@ impl RemoteWardHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_settings_are_isolated() {
+        let cfg = HostConfig::isolated(42);
+        assert_eq!(cfg.auth_token, 42);
+        assert_eq!((cfg.video_port, cfg.control_port), (48000, 48001));
+        assert!(!cfg.clipboard && !cfg.clipboard_files && !cfg.file_transfer);
+        assert!(!cfg.stun && !cfg.lan_discovery && !cfg.minimize_on_privacy_loss);
+    }
+
+    #[test]
+    fn service_ports_are_exclusive_and_released() {
+        let first = bind_exclusive("0.0.0.0:0".parse().unwrap()).unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], first.local_addr().unwrap().port()));
+        assert!(bind_exclusive(addr).is_err());
+        drop(first);
+        bind_exclusive(addr).unwrap();
+    }
 
     #[test]
     #[ignore = "requires an active desktop and NVIDIA NVENC"]

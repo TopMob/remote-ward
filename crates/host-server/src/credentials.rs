@@ -21,7 +21,7 @@ fn transform(bytes: &mut [u8], protect: bool) -> Result<Vec<u8>> {
     };
     let mut out = CRYPT_INTEGER_BLOB::default();
     // SAFETY: input is live for this call. DPAPI allocates a separate output
-    // with LocalAlloc, copied and freed here. Never use LOCAL_MACHINE scope.
+    // with LocalAlloc, copied and freed here. User settings always use user scope.
     unsafe {
         if protect {
             CryptProtectData(
@@ -53,6 +53,17 @@ fn transform(bytes: &mut [u8], protect: bool) -> Result<Vec<u8>> {
         let _ = LocalFree(HLOCAL(out.pbData.cast()));
         Ok(copy)
     }
+}
+
+pub(crate) fn service_access(path: &Path) -> Result<u64> {
+    let mut blob = fs::read(path)?;
+    ensure!(blob.len() <= 4096);
+    let mut plain = transform(&mut blob, false)?;
+    let token = <[u8; 8]>::try_from(plain.as_slice()).map(u64::from_le_bytes);
+    plain.fill(0);
+    let token = token?;
+    ensure!(token != 0);
+    Ok(token)
 }
 
 fn protected<T: Serialize>(value: &T) -> Result<Value> {

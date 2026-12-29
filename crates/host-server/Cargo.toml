@@ -10,6 +10,7 @@ rust-version.workspace = true
 description = "Host streaming server combining zero-copy screen capture, NVENC, WASAPI audio, and transport"
 
 [dependencies]
+remote-ward-service = { path = "../remote-ward-service" }
 bytemuck.workspace = true
 serde_json.workspace = true
 serde.workspace = true
@@ -49,6 +50,7 @@ features = [
     "Win32_Graphics_Dwm",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Media_Audio",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",

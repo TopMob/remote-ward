@@ -13,6 +13,7 @@ description = "Ultra-low-latency Remote-Ward client with MFT decoding, D3D11 Fas
 core-protocol = { path = "../core-protocol" }
 core-transport = { path = "../core-transport" }
 host-server = { path = "../host-server" }
+remote-ward-service = { path = "../remote-ward-service" }
 
 tokio = { workspace = true }
 tracing = { workspace = true }

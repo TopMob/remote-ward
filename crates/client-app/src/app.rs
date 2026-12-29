@@ -1077,6 +1077,7 @@ impl RemoteWardClientApp {
             tracing::info!("Остановка встроенного хост-сервера Remote-Ward...");
             h.host.stop();
         } else if self.session.is_none()
+            && !self.launcher_ui.service.owns_host()
             && self.connecting_target.is_none()
             && self.auto_reconnect.is_none()
         {
@@ -1110,9 +1111,15 @@ impl RemoteWardClientApp {
             let task_error = Arc::clone(&error);
             let proxy = self.tray_proxy.clone();
             let task = tokio::spawn(async move {
-                if let Err(e) = host_clone.run().await {
-                    tracing::error!(error = %e, "Ошибка работы хост-сервера");
-                    *task_error.lock() = Some(format!("Хост не запустился: {e}"));
+                let service =
+                    tokio::task::spawn_blocking(remote_ward_service::service_status).await;
+                if !service.is_ok_and(|s| s.owns_host())
+                    && host_clone.state().is_running.load(Ordering::Acquire)
+                {
+                    if let Err(e) = host_clone.run().await {
+                        tracing::error!(error = %e, "Ошибка работы хост-сервера");
+                        *task_error.lock() = Some(format!("Хост не запустился: {e}"));
+                    }
                 }
                 if let Some(proxy) = proxy {
                     let _ = proxy.send_event(tray::Event::HostChanged);
@@ -1139,6 +1146,7 @@ impl RemoteWardClientApp {
             }
         }
         let status = match self.host_handle.as_ref() {
+            None if self.launcher_ui.service.owns_host() => HostStatus::Service,
             None if self.launcher_ui.host_error.is_some() => HostStatus::Error,
             None => HostStatus::Off,
             Some(h) => {
@@ -1397,7 +1405,27 @@ fn run_client_inner(
     app.tray_proxy = Some(event_loop.create_proxy());
     app.windows_launch = windows_launch;
     app.launcher_ui.startup_error = startup_error;
-    event_loop.run_app(&mut app)?;
+    app.launcher_ui.service = remote_ward_service::service_status();
+    let proxy = event_loop.create_proxy();
+    let mut previous = app.launcher_ui.service;
+    let watcher = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let Ok(status) = tokio::task::spawn_blocking(remote_ward_service::service_status).await
+            else {
+                break;
+            };
+            if status != previous {
+                if proxy.send_event(tray::Event::Service(status)).is_err() {
+                    break;
+                }
+                previous = status;
+            }
+        }
+    });
+    let result = event_loop.run_app(&mut app);
+    watcher.abort();
+    result?;
 
     Ok(())
 }

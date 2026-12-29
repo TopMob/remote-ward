@@ -15,6 +15,28 @@ impl LauncherUI {
                 // Карточка управления хост-сервером
                 theme::card(28.0).show(ui, |ui| {
                     ui.set_width(card_width);
+                    use remote_ward_service::ServiceStatus;
+                    match self.service {
+                        ServiceStatus::Running(reason) if self.host_server_info.is_none() => {
+                            ui.heading("Хост под управлением службы Windows");
+                            ui.label(RichText::new(reason).color(theme::ACCENT_TEXT));
+                            ui.add_space(12.);
+                            ui.label("У службы свой токен. Для просмотра откройте service.ps1 с параметром ShowToken.");
+                            ui.label("Остановить или перезапустить RemoteWard может администратор в services.msc. После остановки станет доступен встроенный хост.");
+                            ui.label("При выходе из лаунчера служба продолжит работу.");
+                            return;
+                        }
+                        ServiceStatus::Running(_) => {
+                            ui.label("Встроенный хост запущен. Остановите его, чтобы передать управление службе RemoteWard.");
+                        }
+                        ServiceStatus::Stopped => {
+                            ui.label("Служба RemoteWard остановлена. Доступен встроенный хост.");
+                        }
+                        ServiceStatus::Unknown => {
+                            ui.label("Не удалось проверить состояние службы Windows.");
+                        }
+                        ServiceStatus::Absent => {}
+                    }
 
                     // 1. Статус службы
                     let is_running = self.host_server_info.as_ref().is_some_and(|i| i.is_running);
@@ -30,7 +52,7 @@ impl LauncherUI {
                         .map_or(0, |i| i.frames_streamed);
 
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Хост").size(14.0).color(theme::TEXT_DIM));
+                        ui.label(RichText::new("Встроенный хост").size(14.0).color(theme::TEXT_DIM));
                         if is_stopping {
                             draw_status_dot(ui, theme::INFO, 4.5);
                             ui.label(RichText::new("Остановка…").size(14.0).color(theme::INFO));

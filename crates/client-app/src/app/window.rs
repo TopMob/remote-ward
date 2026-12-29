@@ -419,6 +419,10 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                 }
             }
             tray::Event::HostChanged => self.update_host_status(),
+            tray::Event::Service(status) => {
+                self.launcher_ui.service = status;
+                self.update_host_status();
+            }
             tray::Event::Menu => {
                 self.update_host_status();
                 let action = self.tray.as_ref().and_then(|tray| {

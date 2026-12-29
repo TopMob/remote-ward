@@ -101,6 +101,7 @@ pub enum Event {
     Menu,
     ExplorerRestarted,
     HostChanged,
+    Service(remote_ward_service::ServiceStatus),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -112,6 +113,7 @@ pub enum MenuAction {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HostStatus {
+    Service,
     Off,
     Starting,
     Ready,
@@ -121,8 +123,13 @@ pub enum HostStatus {
 }
 
 impl HostStatus {
+    fn can_toggle(self) -> bool {
+        !matches!(self, Self::Stopping | Self::Service)
+    }
+
     fn tooltip(self) -> &'static str {
         match self {
+            Self::Service => "Remote-Ward · хостом управляет служба Windows",
             Self::Off => "Remote-Ward · хост выключен",
             Self::Starting => "Remote-Ward · запуск хоста",
             Self::Ready => "Remote-Ward · хост ждёт подключения",
@@ -134,6 +141,7 @@ impl HostStatus {
 
     fn menu_label(self) -> &'static str {
         match self {
+            Self::Service => "Хостом управляет служба",
             Self::Off | Self::Error => "Запустить хост",
             Self::Starting | Self::Ready | Self::Connected => "Остановить хост",
             Self::Stopping => "Остановка хоста…",
@@ -274,11 +282,7 @@ impl Tray {
     pub fn menu(&self) -> windows::core::Result<Option<MenuAction>> {
         let menu = Popup::new()?;
         menu.append(1, "Открыть Remote-Ward", true)?;
-        menu.append(
-            2,
-            self.state.menu_label(),
-            self.state != HostStatus::Stopping,
-        )?;
+        menu.append(2, self.state.menu_label(), self.state.can_toggle())?;
         unsafe {
             AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
         }
@@ -310,7 +314,7 @@ impl Tray {
             let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
             Ok(match result.0 {
                 1 => Some(MenuAction::Open),
-                2 if self.state != HostStatus::Stopping => Some(MenuAction::ToggleHost),
+                2 if self.state.can_toggle() => Some(MenuAction::ToggleHost),
                 3 => Some(MenuAction::Exit),
                 _ => None,
             })
@@ -362,6 +366,14 @@ mod tests {
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows::Win32::Security::PSECURITY_DESCRIPTOR;
+
+    #[test]
+    fn service_ownership_disables_host_toggle_only_while_needed() {
+        assert!(!HostStatus::Service.can_toggle());
+        assert!(!HostStatus::Stopping.can_toggle());
+        assert!(HostStatus::Off.can_toggle());
+        assert!(HostStatus::Connected.can_toggle());
+    }
 
     #[test]
     fn instance_mutex_sddl_is_valid_for_current_user() {

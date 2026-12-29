@@ -186,6 +186,7 @@ pub struct LauncherUI {
     pub discovery: LanDiscovery,
     pub error_message: Option<String>,
     pub host_server_info: Option<HostLiveInfo>,
+    pub(crate) service: remote_ward_service::ServiceStatus,
     pub show_overlay: bool,
     pub relative_mouse: bool,
     pub connecting_addr: Option<String>,
@@ -230,6 +231,7 @@ impl LauncherUI {
             discovery: LanDiscovery::configured(config.lan_discovery),
             error_message: None,
             host_server_info: None,
+            service: remote_ward_service::ServiceStatus::Absent,
             show_overlay: false,
             relative_mouse: true,
             connecting_addr: None,
@@ -321,6 +323,7 @@ impl LauncherUI {
         }
 
         let quick_start = self.host_server_info.is_none()
+            && !self.service.owns_host()
             && self.connecting_addr.is_none()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5));
         if quick_start {

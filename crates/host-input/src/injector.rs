@@ -51,6 +51,19 @@ fn would_form_ctrl_alt_del(
 }
 
 fn validate_snapshot(desired: &HeldInput) -> Result<(), InputError> {
+    if !desired.is_valid() {
+        let count = desired.held_key_count();
+        let message = if count > core_protocol::MAX_SNAPSHOT_HELD_KEYS {
+            format!(
+                "Превышен лимит одновременно зажатых клавиш в снимке ({count} > {})",
+                core_protocol::MAX_SNAPSHOT_HELD_KEYS
+            )
+        } else {
+            "Некорректная маска кнопок мыши в снимке ввода".into()
+        };
+        return Err(InputError::InvalidParameters(message));
+    }
+
     let empty = HeldInput::default();
     let mut error = None;
     let mut key_count = 0usize;
@@ -1543,6 +1556,10 @@ mod tests {
         bad_scan.apply(&InputEvent::keyboard(0xE0, true, false));
         let mut bad_break = HeldInput::default();
         bad_break.apply(&InputEvent::keyboard(0x81, true, false));
+        let mut over_snapshot_cap = HeldInput::default();
+        for sc in 1u16..=(core_protocol::MAX_SNAPSHOT_HELD_KEYS as u16 + 1) {
+            over_snapshot_cap.apply(&InputEvent::keyboard(sc, true, false));
+        }
         let mut too_many = HeldInput::default();
         for sc in 1u16..=(MAX_PRESSED_KEYS as u16 + 1) {
             too_many.apply(&InputEvent::keyboard(sc, true, false));
@@ -1552,7 +1569,7 @@ mod tests {
         cad.apply(&InputEvent::keyboard(0x38, true, true));
         cad.apply(&InputEvent::keyboard(0x53, true, true));
 
-        for invalid in [bad_scan, bad_break, too_many, cad] {
+        for invalid in [bad_scan, bad_break, over_snapshot_cap, too_many, cad] {
             let mut sent = false;
             let err = injector
                 .inject_with_sender(&InputEvent::Snapshot(invalid), |_| {

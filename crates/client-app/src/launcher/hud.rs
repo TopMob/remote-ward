@@ -106,11 +106,10 @@ impl Hud {
         let receiver_stale = net
             .received_at
             .is_some_and(|at| at.elapsed() >= Duration::from_secs(2));
-        self.video_stale = self.recovery.is_some()
-            || (fps == 0
-                && net.video_kbps == 0
-                && (receiver_stale || (net.assembled == 0 && net.received_at.is_some())));
-        let decode_missing = self.video_stale || (fps == 0 && net.decoded == 0);
+        self.video_stale =
+            self.recovery.is_some() || (fps == 0 && net.video_kbps == 0 && receiver_stale);
+        let decode_missing = self.video_stale
+            || (fps == 0 && net.decoded == 0 && !(decode.is_finite() && decode > 0.0));
         let (w, h) = net.dimensions;
         self.metrics = [
             format!("{fps} FPS"),
@@ -1096,5 +1095,176 @@ mod tests {
         );
         frame(&ctx, &mut hud, 910., 1., false, vec![click(outside, false)]);
         assert_eq!(hud.panel, None);
+    }
+
+    #[test]
+    fn static_desktop_is_not_stale_and_preserves_last_metrics() {
+        let mut hud = Hud {
+            panel: Some(Panel::Stats),
+            ..Default::default()
+        };
+        let static_net = NetworkSample {
+            received_at: Some(Instant::now()),
+            render_us: 9000,
+            dimensions: (1920, 1080),
+            codec: Some(core_protocol::VideoCodec::HEVC),
+            ..Default::default()
+        };
+        hud.sample(11.0, 0, 4.25, 0.0, static_net);
+        assert!(!hud.video_stale);
+        assert!(hud.stats[2].contains("Отрисовка 9.00 мс"));
+        assert!(hud.stats[4].contains("Декодирование 4.25 мс"));
+        assert!(hud.stats[3].contains("нет видеоданных"));
+
+        hud.last_sample = None;
+        hud.sample(
+            11.0,
+            0,
+            0.0,
+            0.0,
+            NetworkSample {
+                render_us: 0,
+                ..static_net
+            },
+        );
+        assert!(!hud.video_stale);
+        assert!(hud.stats[2].contains("Отрисовка —"));
+        assert!(hud.stats[4].contains("Декодирование —"));
+
+        hud.last_sample = None;
+        hud.sample(
+            11.0,
+            0,
+            4.25,
+            0.0,
+            NetworkSample {
+                received_at: Some(Instant::now() - Duration::from_secs(3)),
+                ..static_net
+            },
+        );
+        assert!(hud.video_stale);
+        assert!(hud.stats[2].contains("Отрисовка —"));
+        assert!(hud.stats[4].contains("Декодирование —"));
+
+        hud.last_sample = None;
+        hud.recovery = Some((
+            "Потеря видеопотока при активном соединении",
+            "Перезапуск декодера и запрос нового ключевого кадра",
+        ));
+        hud.sample(
+            11.0,
+            30,
+            4.25,
+            5.0,
+            NetworkSample {
+                video_kbps: 5000,
+                assembled: 30,
+                decoded: 30,
+                presented: 30,
+                ..static_net
+            },
+        );
+        assert!(hud.video_stale);
+        assert!(hud.stats[2].contains("Отрисовка —"));
+        assert!(hud.stats[4].contains("Декодирование —"));
+    }
+
+    #[test]
+    fn static_and_stalled_states_fit_narrow_widths_with_russian_labels() {
+        let ctx = Context::default();
+        LauncherUI::setup_theme(&ctx);
+        for (width, dpi) in [(320., 2.), (360., 1.5), (480., 1.25)] {
+            let bounds = Rect::from_min_size(Pos2::ZERO, vec2(width, 420.));
+            let mut hud = Hud {
+                panel: Some(Panel::Stats),
+                last_devices: Some(Instant::now()),
+                ..Default::default()
+            };
+            let run = |hud: &mut Hud,
+                       recovery: Option<(&'static str, &'static str)>,
+                       net: NetworkSample,
+                       mic: &MicState,
+                       privacy: &PrivacyDisplayState| {
+                hud.last_sample = None;
+                hud.recovery = recovery;
+                hud.sample(24.5, 0, 4.25, 0.0, net);
+                let mut input = RawInput {
+                    screen_rect: Some(bounds),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(dpi);
+                let output = ctx.run(input, |ctx| {
+                    let action = hud.draw(ctx, privacy, mic, &mut false);
+                    assert!(matches!(action, LauncherAction::None));
+                });
+                assert!((output.pixels_per_point - dpi).abs() < 0.01);
+                assert_eq!(hud.buttons.len(), 7);
+                for (i, rect) in hud.buttons.iter().enumerate() {
+                    assert!(bounds.contains_rect(*rect), "{width} {dpi} {rect:?}");
+                    assert!(hud.buttons[..i]
+                        .iter()
+                        .all(|other| !rect.intersects(*other)));
+                }
+                let rect = ctx
+                    .memory(|m| m.area_rect(egui::Id::new("in_stream_hud")))
+                    .unwrap();
+                assert!(
+                    rect.right() <= width && rect.bottom() <= 420.,
+                    "{width} {dpi} {rect:?}"
+                );
+            };
+            let base_net = NetworkSample {
+                received_at: Some(Instant::now()),
+                render_us: 9000,
+                dimensions: (2560, 1440),
+                codec: Some(core_protocol::VideoCodec::HEVC),
+                ..Default::default()
+            };
+            run(
+                &mut hud,
+                None,
+                base_net,
+                &MicState::Off,
+                &PrivacyDisplayState::Off,
+            );
+            run(
+                &mut hud,
+                None,
+                base_net,
+                &MicState::Off,
+                &PrivacyDisplayState::Off,
+            );
+            let baseline = hud.buttons.clone();
+            assert!(!hud.video_stale);
+            assert!(hud.stats[2].contains("Отрисовка 9.00 мс"));
+            assert!(hud.stats[4].contains("Декодирование 4.25 мс"));
+
+            let long_mic = MicState::Waiting(
+                "Ожидаем восстановления виртуального аудиовхода хоста. ".repeat(4),
+            );
+            let long_privacy =
+                PrivacyDisplayState::Error("Ошибка переключения мониторов. ".repeat(4), Some(true));
+            run(
+                &mut hud,
+                Some((
+                    "Декодирование остановилось на статическом или потерянном потоке",
+                    "Перезапуск рендера и запрос нового ключевого кадра",
+                )),
+                NetworkSample {
+                    received_at: Some(Instant::now() - Duration::from_secs(3)),
+                    ..base_net
+                },
+                &long_mic,
+                &long_privacy,
+            );
+            assert_eq!(baseline, hud.buttons, "{width} {dpi}");
+            assert!(hud.video_stale);
+            assert!(hud.stats[2].contains("Отрисовка —"));
+            assert!(hud.stats[4].contains("Декодирование —"));
+        }
     }
 }

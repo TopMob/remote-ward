@@ -229,6 +229,22 @@ fn client_stats(
     }
 }
 
+fn smooth_rtt_us(prev: u32, rtt: u32) -> u32 {
+    if prev == 0 {
+        rtt
+    } else {
+        ((u64::from(prev) * 3 + u64::from(rtt)) / 4) as u32
+    }
+}
+
+#[test]
+fn smooth_rtt_us_divides_before_casting_to_u32() {
+    assert_eq!(smooth_rtt_us(0, 5_000), 5_000);
+    assert_eq!(smooth_rtt_us(12_000, 20_000), 14_000);
+    assert_eq!(smooth_rtt_us(2_000_000_000, 1_000_000_000), 1_750_000_000);
+    assert_eq!(smooth_rtt_us(u32::MAX, u32::MAX), u32::MAX);
+}
+
 #[test]
 fn v2_feedback_reports_recovered_fragments_and_only_fresh_rtt() {
     let start = Instant::now();
@@ -1301,11 +1317,7 @@ pub(super) async fn spawn_streaming_pipeline(
                                     Instant::now(),
                                 ) {
                                     let prev = current_rtt_rx.load(Ordering::Relaxed);
-                                    let smoothed = if prev == 0 {
-                                        rtt
-                                    } else {
-                                        (u64::from(prev) * 3 + u64::from(rtt)) as u32 / 4
-                                    };
+                                    let smoothed = smooth_rtt_us(prev, rtt);
                                     current_rtt_rx.store(smoothed, Ordering::Relaxed);
                                 }
                             }

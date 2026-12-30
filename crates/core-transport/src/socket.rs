@@ -95,9 +95,12 @@ pub fn get_vpn_ip() -> Option<std::net::IpAddr> {
 
 #[cfg(windows)]
 mod win_sock {
-    use std::os::windows::io::AsRawSocket;
+    use std::os::windows::io::{AsRawSocket, AsSocket};
 
     const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+    const SIO_UDP_NETRESET: u32 = 0x9800_000F;
+    const IPPROTO_IPV6: i32 = 41;
+    const IPV6_TCLASS: i32 = 39;
     const SOCKET_ERROR: i32 = -1;
 
     #[link(name = "ws2_32")]
@@ -113,20 +116,22 @@ mod win_sock {
             lp_overlapped: *mut core::ffi::c_void,
             lp_completion_routine: *const core::ffi::c_void,
         ) -> i32;
+
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
     }
 
-    pub fn disable_udp_connreset<S: AsRawSocket>(socket: &S) -> std::io::Result<()> {
-        let new_behavior: i32 = 0; // FALSE: отключаем WSAECONNRESET при ICMP Port Unreachable
+    fn disable_udp_ioctl<S: AsSocket>(socket: &S, ioctl_code: u32) -> std::io::Result<()> {
+        let new_behavior: i32 = 0; // FALSE: отключаем сброс UDP-сокета по ICMP ошибкам
         let mut bytes_returned: u32 = 0;
-        let raw_socket = socket.as_raw_socket() as usize;
+        let raw_socket = socket.as_socket().as_raw_socket() as usize;
 
-        // SAFETY: `raw_socket` получен из валидного заимствованного сокета `S: AsRawSocket`;
+        // SAFETY: `raw_socket` получен из валидного `BorrowedSocket<'_>` через `AsSocket`;
         // `new_behavior` (`i32` / Win32 `BOOL`) и `bytes_returned` (`u32` / Win32 `DWORD`) —
-        // корректные стековые буферы, удовлетворяющие контракту `WSAIoctl(SIO_UDP_CONNRESET)`.
+        // корректные стековые буферы, удовлетворяющие контракту `WSAIoctl`.
         let rc = unsafe {
             WSAIoctl(
                 raw_socket,
-                SIO_UDP_CONNRESET,
+                ioctl_code,
                 (&raw const new_behavior).cast::<core::ffi::c_void>(),
                 core::mem::size_of::<i32>() as u32,
                 core::ptr::null_mut(),
@@ -142,50 +147,103 @@ mod win_sock {
             Ok(())
         }
     }
+
+    pub fn disable_udp_connreset<S: AsSocket>(socket: &S) -> std::io::Result<()> {
+        disable_udp_ioctl(socket, SIO_UDP_CONNRESET)
+    }
+
+    pub fn disable_udp_netreset<S: AsSocket>(socket: &S) -> std::io::Result<()> {
+        disable_udp_ioctl(socket, SIO_UDP_NETRESET)
+    }
+
+    pub fn set_ipv6_tclass<S: AsSocket>(socket: &S, tclass: u32) -> std::io::Result<()> {
+        let value = tclass as i32;
+        let raw_socket = socket.as_socket().as_raw_socket() as usize;
+
+        // SAFETY: `raw_socket` получен из валидного `BorrowedSocket<'_>`;
+        // `value` — стековый `i32` длиной `size_of::<i32>()`, удовлетворяющий `setsockopt(IPV6_TCLASS)`.
+        let rc = unsafe {
+            setsockopt(
+                raw_socket,
+                IPPROTO_IPV6,
+                IPV6_TCLASS,
+                (&raw const value).cast::<u8>(),
+                core::mem::size_of::<i32>() as i32,
+            )
+        };
+        if rc == SOCKET_ERROR {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// DSCP 34 (AF41 = 0x22 << 2 = 0x88), mapping bulk video to Wi-Fi WMM AC_VI instead of AC_VO.
 pub const VIDEO_DSCP_TOS: u32 = 0x88;
 
-/// Низкоуровневая оптимизация любого Windows UDP-сокета (`SIO_UDP_CONNRESET`, буферы 4 МБ, QoS DSCP 34 AF41)
+/// Низкоуровневая оптимизация любого Windows UDP-сокета (`SIO_UDP_CONNRESET`, `SIO_UDP_NETRESET`, буферы до 4 МБ, DSCP/TCLASS)
 #[cfg(windows)]
-pub fn optimize_udp_socket_raw<S: std::os::windows::io::AsRawSocket>(socket: &S) {
+pub fn optimize_udp_socket_raw<S: std::os::windows::io::AsSocket>(socket: &S) {
     if let Err(e) = win_sock::disable_udp_connreset(socket) {
         tracing::debug!("Не удалось отключить SIO_UDP_CONNRESET: {:?}", e);
     } else {
         tracing::trace!("Отключен SIO_UDP_CONNRESET на UDP-сокете");
     }
 
-    let raw_sock = socket.as_raw_socket();
-    // SAFETY: `raw_sock` заимствован из живого `&S` и не передаёт владение;
-    // `borrowed` используется строго в пределах данной функции.
-    let borrowed = unsafe { std::os::windows::io::BorrowedSocket::borrow_raw(raw_sock) };
-    let sock_ref = socket2::SockRef::from(&borrowed);
+    if let Err(e) = win_sock::disable_udp_netreset(socket) {
+        tracing::debug!("Не удалось отключить SIO_UDP_NETRESET: {:?}", e);
+    } else {
+        tracing::trace!("Отключен SIO_UDP_NETRESET на UDP-сокете");
+    }
 
-    // 1. Увеличиваем системный буфер приема ядра Windows до 4 МБ
-    // Это предотвращает переполнение буфера и потерю видеопакетов при микро-всплесках I-кадров
+    let sock_ref = socket2::SockRef::from(socket);
+
+    // 1. Запрашиваем системный буфер приема ядра Windows до 4 МБ и логируем фактически выданный размер
     const BUFFER_SIZE: usize = 4 * 1024 * 1024;
     if let Err(e) = sock_ref.set_recv_buffer_size(BUFFER_SIZE) {
         tracing::debug!("Не удалось установить SO_RCVBUF 4MB: {:?}", e);
     } else {
-        tracing::trace!("Установлен SO_RCVBUF: 4 МБ");
+        let actual = sock_ref.recv_buffer_size().ok();
+        tracing::trace!(
+            requested = BUFFER_SIZE,
+            actual = ?actual,
+            "Запрошен SO_RCVBUF"
+        );
     }
 
-    // 2. Увеличиваем буфер отправки ядра Windows до 4 МБ
+    // 2. Запрашиваем буфер отправки ядра Windows до 4 МБ и логируем фактически выданный размер
     if let Err(e) = sock_ref.set_send_buffer_size(BUFFER_SIZE) {
         tracing::debug!("Не удалось установить SO_SNDBUF 4MB: {:?}", e);
     } else {
-        tracing::trace!("Установлен SO_SNDBUF: 4 МБ");
+        let actual = sock_ref.send_buffer_size().ok();
+        tracing::trace!(
+            requested = BUFFER_SIZE,
+            actual = ?actual,
+            "Запрошен SO_SNDBUF"
+        );
     }
 
-    // 3. Устанавливаем QoS / DSCP 34 (AF41, 0x22 << 2 = 0x88) для очереди WMM Video (AC_VI)
-    if let Err(e) = sock_ref.set_tos(VIDEO_DSCP_TOS) {
+    // 3. Пробуем выставить DSCP 34 (AF41, 0x88) через IP_TOS (IPv4) или IPV6_TCLASS (IPv6).
+    // Windows 10/11 по умолчанию может игнорировать пользовательский DSCP без политики или qWAVE.
+    let is_ipv6 = sock_ref.local_addr().is_ok_and(|addr| addr.is_ipv6());
+    let tos_result = if is_ipv6 {
+        win_sock::set_ipv6_tclass(socket, VIDEO_DSCP_TOS)
+    } else {
+        sock_ref.set_tos(VIDEO_DSCP_TOS)
+    };
+    if let Err(e) = tos_result {
         tracing::debug!(
+            is_ipv6,
             "QoS/TOS не поддерживается или ограничен групповой политикой Windows: {:?}",
             e
         );
     } else {
-        tracing::trace!("Установлен QoS DSCP 34 (AF41) для WMM Video");
+        tracing::trace!(
+            is_ipv6,
+            dscp_tos = VIDEO_DSCP_TOS,
+            "Вызов установки DSCP/TCLASS принят сокетом (приоритет WMM зависит от политики Windows/сети)"
+        );
     }
 }
 
@@ -323,5 +381,16 @@ mod tests {
             std::io::ErrorKind::ConnectionReset,
             "SIO_UDP_CONNRESET must be disabled on Windows UDP sockets"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_optimize_udp_socket_raw_supports_ipv6_and_netreset() {
+        let sock = std::net::UdpSocket::bind("[::1]:0").unwrap();
+        win_sock::disable_udp_netreset(&sock).expect("SIO_UDP_NETRESET should succeed");
+        optimize_udp_socket_raw(&sock);
+        let sock_ref = socket2::SockRef::from(&sock);
+        assert!(sock_ref.recv_buffer_size().unwrap() >= 64 * 1024);
+        assert!(sock_ref.send_buffer_size().unwrap() >= 64 * 1024);
     }
 }

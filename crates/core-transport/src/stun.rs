@@ -6,7 +6,7 @@
 //!
 //! Использует публичные STUN-серверы Google и Cloudflare по умолчанию.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Магическая кука STUN (RFC 5389)
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
@@ -78,14 +78,18 @@ fn fill_fallback_tx_id(tx_id: &mut [u8; 12]) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64;
-    let mut seed =
-        nanos ^ ((std::process::id() as u64) << 32) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let stack_addr = (tx_id as *const [u8; 12] as usize) as u64;
+    let mut state = nanos
+        ^ ((std::process::id() as u64) << 32)
+        ^ stack_addr.rotate_left(17)
+        ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     for chunk in tx_id.chunks_mut(4) {
-        seed = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let bytes = ((seed >> 32) as u32).to_be_bytes();
-        chunk.copy_from_slice(&bytes);
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&((z >> 32) as u32).to_be_bytes());
     }
 }
 
@@ -125,6 +129,82 @@ pub fn build_binding_request() -> ([u8; 20], [u8; 12]) {
     (request, tx_id)
 }
 
+fn is_usable_mapped_addr(addr: SocketAddr) -> bool {
+    if addr.port() == 0 {
+        return false;
+    }
+    match addr.ip().to_canonical() {
+        IpAddr::V4(v4) => {
+            !v4.is_unspecified()
+                && !v4.is_loopback()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && !v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            !v6.is_unspecified() && !v6.is_loopback() && !v6.is_multicast() && !is_link_local
+        }
+    }
+}
+
+fn decode_mapped_address(
+    attr_type: u16,
+    attr: &[u8],
+    tx_id: &[u8; 12],
+) -> Result<Option<SocketAddr>, StunError> {
+    if attr.len() < 2 {
+        return Err(StunError::InvalidResponse);
+    }
+    let family = attr[1];
+    let is_xor = attr_type == ATTR_XOR_MAPPED_ADDRESS;
+    let addr = match family {
+        0x01 => {
+            if attr.len() != 8 {
+                return Err(StunError::InvalidResponse);
+            }
+            let raw_port = u16::from_be_bytes([attr[2], attr[3]]);
+            let raw_ip = u32::from_be_bytes([attr[4], attr[5], attr[6], attr[7]]);
+            let port = if is_xor {
+                raw_port ^ (STUN_MAGIC_COOKIE >> 16) as u16
+            } else {
+                raw_port
+            };
+            let ip = if is_xor {
+                raw_ip ^ STUN_MAGIC_COOKIE
+            } else {
+                raw_ip
+            };
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), port)
+        }
+        0x02 => {
+            if attr.len() != 20 {
+                return Err(StunError::InvalidResponse);
+            }
+            let raw_port = u16::from_be_bytes([attr[2], attr[3]]);
+            let port = if is_xor {
+                raw_port ^ (STUN_MAGIC_COOKIE >> 16) as u16
+            } else {
+                raw_port
+            };
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&attr[4..20]);
+            if is_xor {
+                let cookie = STUN_MAGIC_COOKIE.to_be_bytes();
+                for i in 0..4 {
+                    octets[i] ^= cookie[i];
+                }
+                for i in 0..12 {
+                    octets[4 + i] ^= tx_id[i];
+                }
+            }
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port)
+        }
+        _ => return Ok(None),
+    };
+    Ok(is_usable_mapped_addr(addr).then_some(addr))
+}
+
 /// Разбирает STUN Binding Success Response и проверяет Transaction ID
 pub fn parse_binding_response(
     buf: &[u8],
@@ -146,10 +226,12 @@ pub fn parse_binding_response(
     }
 
     // RFC 5389: Message Length обязан быть кратен 4 байтам и не выходить за пределы буфера
-    if !msg_len.is_multiple_of(4) || 20 + msg_len > buf.len() {
+    let Some(msg_end) = 20usize.checked_add(msg_len) else {
+        return Err(StunError::InvalidResponse);
+    };
+    if !msg_len.is_multiple_of(4) || msg_end > buf.len() {
         return Err(StunError::InvalidResponse);
     }
-    let msg_end = 20 + msg_len;
 
     let mut xor_mapped: Option<SocketAddr> = None;
     let mut mapped: Option<SocketAddr> = None;
@@ -164,34 +246,21 @@ pub fn parse_binding_response(
             return Err(StunError::InvalidResponse);
         }
 
-        if attr_type == ATTR_XOR_MAPPED_ADDRESS && attr_len >= 8 {
-            let family = buf[offset + 1];
-            if family == 0x01 && xor_mapped.is_none() {
-                let xor_port = u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]);
-                let port = xor_port ^ (STUN_MAGIC_COOKIE >> 16) as u16;
-
-                let xor_ip = u32::from_be_bytes([
-                    buf[offset + 4],
-                    buf[offset + 5],
-                    buf[offset + 6],
-                    buf[offset + 7],
-                ]);
-                let ip_u32 = xor_ip ^ STUN_MAGIC_COOKIE;
-                let ip = IpAddr::V4(Ipv4Addr::from(ip_u32));
-
-                xor_mapped = Some(SocketAddr::new(ip, port));
+        if attr_type == ATTR_XOR_MAPPED_ADDRESS {
+            if let Some(addr) =
+                decode_mapped_address(attr_type, &buf[offset..offset + attr_len], expected_tx_id)?
+            {
+                if xor_mapped.is_none() {
+                    xor_mapped = Some(addr);
+                }
             }
-        } else if attr_type == ATTR_MAPPED_ADDRESS && attr_len >= 8 {
-            let family = buf[offset + 1];
-            if family == 0x01 && mapped.is_none() {
-                let port = u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]);
-                let ip = IpAddr::V4(Ipv4Addr::new(
-                    buf[offset + 4],
-                    buf[offset + 5],
-                    buf[offset + 6],
-                    buf[offset + 7],
-                ));
-                mapped = Some(SocketAddr::new(ip, port));
+        } else if attr_type == ATTR_MAPPED_ADDRESS {
+            if let Some(addr) =
+                decode_mapped_address(attr_type, &buf[offset..offset + attr_len], expected_tx_id)?
+            {
+                if mapped.is_none() {
+                    mapped = Some(addr);
+                }
             }
         }
 
@@ -358,5 +427,148 @@ mod tests {
             let mut rng_buf = [0u8; 12];
             os_rng::fill_random(&mut rng_buf).expect("BCryptGenRandom must succeed on Windows");
         }
+    }
+
+    fn push_ipv6_mapped_attr(buf: &mut Vec<u8>, ip: Ipv6Addr, port: u16) {
+        buf.extend_from_slice(&ATTR_MAPPED_ADDRESS.to_be_bytes());
+        buf.extend_from_slice(&20u16.to_be_bytes());
+        buf.push(0);
+        buf.push(0x02);
+        buf.extend_from_slice(&port.to_be_bytes());
+        buf.extend_from_slice(&ip.octets());
+    }
+
+    fn push_ipv6_xor_mapped_attr(buf: &mut Vec<u8>, ip: Ipv6Addr, port: u16, tx_id: &[u8; 12]) {
+        let xor_port = port ^ (STUN_MAGIC_COOKIE >> 16) as u16;
+        let mut octets = ip.octets();
+        let cookie = STUN_MAGIC_COOKIE.to_be_bytes();
+        for i in 0..4 {
+            octets[i] ^= cookie[i];
+        }
+        for i in 0..12 {
+            octets[4 + i] ^= tx_id[i];
+        }
+        buf.extend_from_slice(&ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+        buf.extend_from_slice(&20u16.to_be_bytes());
+        buf.push(0);
+        buf.push(0x02);
+        buf.extend_from_slice(&xor_port.to_be_bytes());
+        buf.extend_from_slice(&octets);
+    }
+
+    #[test]
+    fn test_stun_parses_ipv6_mapped_and_prefers_xor() {
+        let (_, tx_id) = build_binding_request();
+        let mapped_ip: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let xor_ip: Ipv6Addr = "2001:db8:abcd::42".parse().unwrap();
+
+        let mut both = Vec::from(make_stun_header(&tx_id, 48));
+        push_ipv6_mapped_attr(&mut both, mapped_ip, 30000);
+        push_ipv6_xor_mapped_attr(&mut both, xor_ip, 48001, &tx_id);
+        assert_eq!(
+            parse_binding_response(&both, &tx_id).unwrap(),
+            SocketAddr::new(IpAddr::V6(xor_ip), 48001)
+        );
+
+        let mut mapped_only = Vec::from(make_stun_header(&tx_id, 24));
+        push_ipv6_mapped_attr(&mut mapped_only, mapped_ip, 3478);
+        assert_eq!(
+            parse_binding_response(&mapped_only, &tx_id).unwrap(),
+            SocketAddr::new(IpAddr::V6(mapped_ip), 3478)
+        );
+    }
+
+    #[test]
+    fn test_stun_rejects_error_response_and_bad_attr_lengths() {
+        let (_, tx_id) = build_binding_request();
+
+        let mut err_resp = make_stun_header(&tx_id, 0);
+        err_resp[0..2].copy_from_slice(&0x0111u16.to_be_bytes());
+        assert!(matches!(
+            parse_binding_response(&err_resp, &tx_id),
+            Err(StunError::InvalidResponse)
+        ));
+
+        // IPv4 address attribute must be exactly 8 bytes
+        let mut v4_too_long = Vec::from(make_stun_header(&tx_id, 16));
+        v4_too_long.extend_from_slice(&ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+        v4_too_long.extend_from_slice(&12u16.to_be_bytes());
+        v4_too_long.extend_from_slice(&[0, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(matches!(
+            parse_binding_response(&v4_too_long, &tx_id),
+            Err(StunError::InvalidResponse)
+        ));
+
+        // IPv6 address attribute must be exactly 20 bytes
+        let mut v6_too_short = Vec::from(make_stun_header(&tx_id, 12));
+        v6_too_short.extend_from_slice(&ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+        v6_too_short.extend_from_slice(&8u16.to_be_bytes());
+        v6_too_short.extend_from_slice(&[0, 0x02, 0, 0, 0, 0, 0, 0]);
+        assert!(matches!(
+            parse_binding_response(&v6_too_short, &tx_id),
+            Err(StunError::InvalidResponse)
+        ));
+
+        // Truncated 1-byte address attribute must not panic
+        let mut tiny_attr = Vec::from(make_stun_header(&tx_id, 8));
+        tiny_attr.extend_from_slice(&ATTR_MAPPED_ADDRESS.to_be_bytes());
+        tiny_attr.extend_from_slice(&1u16.to_be_bytes());
+        tiny_attr.extend_from_slice(&[0, 0, 0, 0]);
+        assert!(matches!(
+            parse_binding_response(&tiny_attr, &tx_id),
+            Err(StunError::InvalidResponse)
+        ));
+    }
+
+    #[test]
+    fn test_stun_rejects_unusable_mapped_addresses_and_falls_back() {
+        let (_, tx_id) = build_binding_request();
+        let bad_v4 = [
+            (Ipv4Addr::new(203, 0, 113, 1), 0),
+            (Ipv4Addr::UNSPECIFIED, 48001),
+            (Ipv4Addr::LOCALHOST, 48001),
+            (Ipv4Addr::new(224, 0, 0, 1), 48001),
+            (Ipv4Addr::BROADCAST, 48001),
+            (Ipv4Addr::new(169, 254, 1, 1), 48001),
+        ];
+        for (ip, port) in bad_v4 {
+            let mut pkt = Vec::from(make_stun_header(&tx_id, 12));
+            push_xor_mapped_attr(&mut pkt, ip, port);
+            assert!(
+                matches!(
+                    parse_binding_response(&pkt, &tx_id),
+                    Err(StunError::NoMappedAddress)
+                ),
+                "expected rejection for {ip}:{port}"
+            );
+        }
+
+        let bad_v6: [Ipv6Addr; 5] = [
+            Ipv6Addr::UNSPECIFIED,
+            Ipv6Addr::LOCALHOST,
+            "ff02::1".parse().unwrap(),
+            "fe80::1".parse().unwrap(),
+            "::ffff:127.0.0.1".parse().unwrap(),
+        ];
+        for ip in bad_v6 {
+            let mut pkt = Vec::from(make_stun_header(&tx_id, 24));
+            push_ipv6_xor_mapped_attr(&mut pkt, ip, 48001, &tx_id);
+            assert!(
+                matches!(
+                    parse_binding_response(&pkt, &tx_id),
+                    Err(StunError::NoMappedAddress)
+                ),
+                "expected rejection for {ip}:48001"
+            );
+        }
+
+        // Invalid XOR-MAPPED-ADDRESS falls back to valid MAPPED-ADDRESS
+        let mut fallback = Vec::from(make_stun_header(&tx_id, 24));
+        push_xor_mapped_attr(&mut fallback, Ipv4Addr::UNSPECIFIED, 0);
+        push_mapped_attr(&mut fallback, Ipv4Addr::new(203, 0, 113, 9), 48009);
+        assert_eq!(
+            parse_binding_response(&fallback, &tx_id).unwrap(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), 48009)
+        );
     }
 }

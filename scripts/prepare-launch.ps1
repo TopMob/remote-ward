@@ -13,8 +13,12 @@ if (Test-Path -LiteralPath $releaseExe -PathType Leaf) {
 }
 
 # Bound each profile separately. Never remove final EXEs, settings or a shared Cargo cache.
-if (!(Test-Path -LiteralPath "$target\CACHEDIR.TAG" -PathType Leaf)) { return }
-if ((Get-Content -LiteralPath "$target\CACHEDIR.TAG" -TotalCount 1) -ne
+if (![IO.Directory]::Exists($target)) { return }
+if ([IO.File]::GetAttributes($target) -band [IO.FileAttributes]::ReparsePoint) { return }
+$cacheTag = Join-Path $target 'CACHEDIR.TAG'
+if (!(Test-Path -LiteralPath $cacheTag -PathType Leaf)) { return }
+if ([IO.File]::GetAttributes($cacheTag) -band [IO.FileAttributes]::ReparsePoint) { return }
+if ((Get-Content -LiteralPath $cacheTag -TotalCount 1) -ne
     'Signature: 8a477f597d28d172789f06886806bc55') { return }
 
 function Get-CacheBytes([IO.DirectoryInfo]$directory) {

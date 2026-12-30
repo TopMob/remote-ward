@@ -14,7 +14,7 @@ rust-version = "1.87"
 
 [workspace.dependencies]
 # Асинхронность и многопоточность
-tokio = { version = "1.43", features = ["full"] }
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "parking_lot", "io-util"] }
 
 # Логирование и диагностика
 tracing = "0.1"

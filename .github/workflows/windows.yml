@@ -5,9 +5,13 @@ permissions:
 jobs:
   rust:
     runs-on: windows-2022
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - run: rustup component add rustfmt clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace --lib
+      - run: cargo test --locked --workspace --tests -- --skip test_high_framerate_burst_packetization_and_reassembly
+      - run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-driver-stage.ps1
+      - run: .\scripts\build-release.bat --workspace

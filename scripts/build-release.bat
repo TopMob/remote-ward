@@ -1,6 +1,6 @@
 @echo off
 setlocal DisableDelayedExpansion
-cd /d "%~dp0.."
+cd /d "%~dp0.." || exit /b 1
 
 :: Respect explicit Cargo/CMake settings and standalone installations first.
 if defined CMAKE goto build
@@ -19,5 +19,5 @@ if not defined CMAKE (
 )
 
 :build
-cargo build --release %*
+cargo build --locked --release %*
 exit /b %ERRORLEVEL%

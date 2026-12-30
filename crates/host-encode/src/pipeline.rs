@@ -19,6 +19,91 @@ use windows::Win32::Graphics::{
     },
 };
 
+const BASE_FACTORY_COOLDOWN: Duration = Duration::from_secs(2);
+const MAX_FACTORY_COOLDOWN: Duration = Duration::from_secs(60);
+const HEALTHY_RESET_AFTER: Duration = Duration::from_secs(10);
+
+type FactoryKey = (Backend, usize, VideoCodec);
+
+#[derive(Clone, Copy)]
+struct FailureRecord {
+    failures: u32,
+    open_until: Instant,
+    healthy_since: Option<Instant>,
+}
+
+#[derive(Clone, Default)]
+struct FactoryBreaker {
+    entries: Vec<(FactoryKey, FailureRecord)>,
+}
+
+impl FactoryBreaker {
+    fn key(kind: Backend, factory: &Arc<dyn EncoderFactory>, codec: VideoCodec) -> FactoryKey {
+        (kind, Arc::as_ptr(factory) as *const () as usize, codec)
+    }
+
+    fn ready_at(&self, key: FactoryKey, now: Instant) -> Option<Instant> {
+        self.entries
+            .iter()
+            .find(|(k, _)| *k == key)
+            .filter(|(_, record)| now < record.open_until)
+            .map(|(_, record)| record.open_until)
+    }
+
+    fn record_failure(&mut self, key: FactoryKey, now: Instant) {
+        let entry = match self.entries.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, record)) => record,
+            None => {
+                self.entries.push((
+                    key,
+                    FailureRecord {
+                        failures: 0,
+                        open_until: now,
+                        healthy_since: None,
+                    },
+                ));
+                &mut self.entries.last_mut().unwrap().1
+            }
+        };
+        entry.failures = entry.failures.saturating_add(1);
+        entry.healthy_since = None;
+        let shift = entry.failures.saturating_sub(1).min(5);
+        let cooldown = BASE_FACTORY_COOLDOWN
+            .saturating_mul(1u32 << shift)
+            .min(MAX_FACTORY_COOLDOWN);
+        entry.open_until = now + cooldown;
+    }
+
+    fn record_success(&mut self, key: FactoryKey, now: Instant) {
+        let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) else {
+            return;
+        };
+        let since = *self.entries[pos].1.healthy_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= HEALTHY_RESET_AFTER {
+            self.entries.swap_remove(pos);
+        }
+    }
+
+    fn merge_from(&mut self, other: &Self, now: Instant) {
+        for &(key, record) in &other.entries {
+            if record.open_until <= now {
+                continue;
+            }
+            if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| *k == key) {
+                if record.open_until > existing.open_until {
+                    *existing = record;
+                }
+            } else {
+                self.entries.push((key, record));
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 pub struct CaptureFrame<'a> {
     pub texture: &'a ID3D11Texture2D,
     pub device: &'a ID3D11Device,
@@ -63,6 +148,9 @@ struct Cadence {
 
 impl Cadence {
     fn admit(&mut self, session: u64, fps: u32, timestamp_us: u64) -> bool {
+        if fps == 0 {
+            return false;
+        }
         // Keep deadlines in microseconds times FPS to avoid rounding each interval.
         const PERIOD: u64 = 1_000_000;
         let now = timestamp_us.saturating_mul(u64::from(fps));
@@ -89,8 +177,10 @@ pub struct Pipeline {
     limit: StreamSize,
     source_epoch: u64,
     factories: Vec<(Backend, Arc<dyn EncoderFactory>)>,
+    breaker: FactoryBreaker,
     probe: Option<Arc<Probe>>,
     selected: Option<(Backend, Option<i64>)>,
+    selected_factory: Option<FactoryKey>,
     // Field drop order is significant: `active` drops first so NVENC unregisters
     // all cached surfaces while `last_frame` and `source` (device) remain live.
     active: Option<(VideoCodec, Execution)>,
@@ -140,8 +230,10 @@ impl Pipeline {
             limit: StreamSize::Native,
             source_epoch: 0,
             factories: vec![(Backend::Custom, factory.into())],
+            breaker: FactoryBreaker::default(),
             probe: None,
             selected: None,
+            selected_factory: None,
             active: None,
             last_frame: None,
             source: None,
@@ -172,6 +264,7 @@ impl Pipeline {
 
     pub fn idle(&mut self) {
         self.selected = None;
+        self.selected_factory = None;
         self.cadence = Cadence::default();
         self.active = None;
         self.retry = None;
@@ -181,6 +274,7 @@ impl Pipeline {
             probe.invalidate();
         }
         self.idle();
+        self.breaker.clear();
         self.source_epoch = self.source_epoch.wrapping_add(1);
         self.last_frame = None;
         self.source = None;
@@ -192,9 +286,11 @@ impl Pipeline {
         Self {
             probe: self.probe.clone(),
             selected: None,
+            selected_factory: None,
             cadence: Cadence::default(),
             source_epoch: self.source_epoch,
             factories: self.factories.clone(),
+            breaker: self.breaker.clone(),
             source: self.source.clone(),
             limit,
             active: None,
@@ -229,6 +325,8 @@ impl Pipeline {
         }
         std::mem::swap(&mut self.active, &mut candidate.active);
         std::mem::swap(&mut self.selected, &mut candidate.selected);
+        std::mem::swap(&mut self.selected_factory, &mut candidate.selected_factory);
+        self.breaker.merge_from(&candidate.breaker, Instant::now());
         self.limit = candidate.limit;
         self.retry = None;
         self.cadence = Cadence::default();
@@ -242,6 +340,7 @@ impl Pipeline {
     pub fn set_limit(&mut self, limit: StreamSize) {
         if self.limit != limit {
             self.idle();
+            self.breaker.clear();
             self.limit = limit;
         }
     }
@@ -350,15 +449,21 @@ impl Pipeline {
         }
         self.active = None;
         self.selected = None;
+        self.selected_factory = None;
         let dst = self.limit.fit(*size);
         let processor = if self.native_nv12 || dst != *size {
             match Processor::new(device, *size, dst, settings.fps) {
                 Ok(p) => Some(p),
                 Err(err) => {
-                    if let Some(probe) = &self.probe {
-                        probe.invalidate();
+                    if matches!(err, EncodeError::DeviceLost) {
+                        self.reset();
+                    } else {
+                        if let Some(probe) = &self.probe {
+                            probe.invalidate();
+                        }
+                        self.retry =
+                            Some((settings.codec, Instant::now() + Duration::from_secs(2)));
                     }
-                    self.retry = Some((settings.codec, Instant::now() + Duration::from_secs(2)));
                     return Err(err);
                 }
             }
@@ -370,12 +475,29 @@ impl Pipeline {
         } else {
             InputFormat::Bgra
         };
+        let now = Instant::now();
+        let mut eligible = 0usize;
+        let mut earliest_ready: Option<Instant> = None;
+        let mut device_lost = false;
         let mut failure = EncodeError::EncoderNotFound(settings.codec);
-        let backend = self.factories.iter().find_map(|(kind, factory)| {
+        let mut backend = None;
+        for (kind, factory) in &self.factories {
             if !current() {
                 failure = EncodeError::Busy;
-                return None;
+                break;
             }
+            let key = FactoryBreaker::key(*kind, factory, settings.codec);
+            if let Some(until) = self.breaker.ready_at(key, now) {
+                earliest_ready = Some(earliest_ready.map_or(until, |prev| prev.min(until)));
+                tracing::debug!(
+                    ?kind,
+                    ?format,
+                    remaining_ms = until.saturating_duration_since(now).as_millis() as u64,
+                    "skipping encoder candidate in cooldown"
+                );
+                continue;
+            }
+            eligible += 1;
             let candidate = factory
                 .open(device, dst, format, settings)
                 .and_then(|mut encoder| {
@@ -415,27 +537,45 @@ impl Pipeline {
             match candidate {
                 Ok(_) if !current() => {
                     failure = EncodeError::Busy;
-                    None
+                    break;
                 }
                 Ok(encoder) => {
                     let identity = (*kind, encoder.adapter_luid());
                     self.selected = Some(identity);
+                    self.selected_factory = Some(key);
                     if let Some(probe) = &self.probe {
                         probe.verify(device, *size, dst, *reusable, settings, identity);
                     }
-                    Some(encoder)
+                    backend = Some(encoder);
+                    break;
+                }
+                Err(EncodeError::DeviceLost) => {
+                    device_lost = true;
+                    break;
                 }
                 Err(error) => {
+                    if !matches!(error, EncodeError::Busy) && current() {
+                        self.breaker.record_failure(key, now);
+                    }
                     if let Some(probe) = &self.probe {
                         probe.reject(*kind, &error);
                     }
                     tracing::debug!(?kind, ?format, %error, "encoder candidate unavailable");
                     failure = error;
-                    None
                 }
             }
-        });
+        }
+        if device_lost {
+            self.reset();
+            return Err(EncodeError::DeviceLost);
+        }
         let Some(backend) = backend else {
+            if eligible == 0 {
+                if let Some(until) = earliest_ready {
+                    self.retry = Some((settings.codec, until));
+                    return Err(EncodeError::Busy);
+                }
+            }
             self.retry = Some((settings.codec, Instant::now() + Duration::from_secs(2)));
             return Err(failure);
         };
@@ -486,6 +626,31 @@ impl Pipeline {
         Ok(())
     }
 
+    fn handle_submit_result(&mut self, codec: VideoCodec, result: &Result<(), EncodeError>) {
+        match result {
+            Ok(()) => {
+                if let Some(key) = self.selected_factory {
+                    self.breaker.record_success(key, Instant::now());
+                }
+            }
+            Err(EncodeError::Busy) => {}
+            Err(EncodeError::DeviceLost) => {
+                self.reset();
+            }
+            Err(_) => {
+                if let Some(key) = self.selected_factory.take() {
+                    self.breaker.record_failure(key, Instant::now());
+                }
+                if let Some(probe) = &self.probe {
+                    probe.invalidate();
+                }
+                self.active = None;
+                self.selected = None;
+                self.retry = Some((codec, Instant::now() + Duration::from_millis(250)));
+            }
+        }
+    }
+
     pub fn submit(
         &mut self,
         frame: &CaptureFrame<'_>,
@@ -495,17 +660,29 @@ impl Pipeline {
         self.ensure_source(frame)?;
         self.retain(frame);
         self.prepare(info.settings)?;
-        let result = match &mut self.active.as_mut().unwrap().1 {
+        let Some((_, execution)) = self.active.as_mut() else {
+            return Err(EncodeError::DeviceLost);
+        };
+        let result = match execution {
             Execution::ScaledWorker(worker, processor) => {
                 worker.submit(info, output.clone(), |owned| {
-                    processor.convert_into(frame.texture, owned)?;
+                    if frame.reusable {
+                        processor.convert_into_cached(frame.texture, owned)?;
+                    } else {
+                        processor.convert_into(frame.texture, owned)?;
+                    }
                     processor.flush();
                     Ok(())
                 })
             }
-            Execution::Scaled(session, processor) => processor
-                .convert(frame.texture)
-                .and_then(|surface| session.process(surface, true, info, output)),
+            Execution::Scaled(session, processor) => {
+                let convert = if frame.reusable {
+                    processor.convert_into_cached(frame.texture, processor.output())
+                } else {
+                    processor.convert_into(frame.texture, processor.output())
+                };
+                convert.and_then(|()| session.process(processor.output(), true, info, output))
+            }
             Execution::Direct(session) => {
                 session.process(frame.texture, frame.reusable, info, output)
             }
@@ -519,18 +696,7 @@ impl Pipeline {
                 Ok(())
             }),
         };
-        if let Err(ref error) = result {
-            if !matches!(error, EncodeError::Busy) {
-                if let Some(probe) = &self.probe {
-                    probe.invalidate();
-                }
-                self.active = None;
-                self.retry = Some((
-                    info.settings.codec,
-                    Instant::now() + Duration::from_millis(250),
-                ));
-            }
-        }
+        self.handle_submit_result(info.settings.codec, &result);
         result
     }
 
@@ -547,17 +713,20 @@ impl Pipeline {
             .map(|(_, _, reusable)| *reusable)
             .ok_or(EncodeError::DeviceLost)?;
         self.prepare(info.settings)?;
-        let result = match &mut self.active.as_mut().unwrap().1 {
+        let Some((_, execution)) = self.active.as_mut() else {
+            return Err(EncodeError::DeviceLost);
+        };
+        let result = match execution {
             Execution::ScaledWorker(worker, processor) => {
                 worker.submit(info, output.clone(), |owned| {
-                    processor.convert_into(&snapshot, owned)?;
+                    processor.convert_into_cached(&snapshot, owned)?;
                     processor.flush();
                     Ok(())
                 })
             }
             Execution::Scaled(session, processor) => processor
-                .convert(&snapshot)
-                .and_then(|surface| session.process(surface, true, info, output)),
+                .convert_into_cached(&snapshot, processor.output())
+                .and_then(|()| session.process(processor.output(), true, info, output)),
             Execution::Direct(session) => session.process(&snapshot, reusable_source, info, output),
             Execution::Worker(worker, context) => worker.submit(info, output.clone(), |owned| {
                 // SAFETY: `snapshot` is an owned BGRA texture on the same protected device.
@@ -568,18 +737,7 @@ impl Pipeline {
                 Ok(())
             }),
         };
-        if let Err(ref error) = result {
-            if !matches!(error, EncodeError::Busy) {
-                if let Some(probe) = &self.probe {
-                    probe.invalidate();
-                }
-                self.active = None;
-                self.retry = Some((
-                    info.settings.codec,
-                    Instant::now() + Duration::from_millis(250),
-                ));
-            }
-        }
+        self.handle_submit_result(info.settings.codec, &result);
         result
     }
 }
@@ -856,5 +1014,310 @@ mod cadence_tests {
         pipeline.reset();
         pipeline.bind(&frame).unwrap();
         assert!(!pipeline.install(&mut stale));
+    }
+
+    #[test]
+    fn zero_fps_never_locks_cadence_out() {
+        let mut gate = Cadence::default();
+        assert!(!gate.admit(1, 0, 0));
+        assert!(!gate.admit(1, 0, 1_000_000));
+        assert!(gate.admit(1, 60, 1_000_000));
+    }
+
+    #[test]
+    fn factory_breaker_backs_off_and_resets_after_sustained_health() {
+        use super::{
+            Backend, FactoryBreaker, BASE_FACTORY_COOLDOWN, HEALTHY_RESET_AFTER,
+            MAX_FACTORY_COOLDOWN,
+        };
+        use crate::{EncodeError, Encoder, EncoderFactory, InputFormat, Settings};
+        use core_protocol::VideoCodec;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+
+        struct Dummy;
+        impl EncoderFactory for Dummy {
+            fn open(
+                &self,
+                _: &ID3D11Device,
+                _: (u32, u32),
+                _: InputFormat,
+                _: Settings,
+            ) -> Result<Box<dyn Encoder<ID3D11Texture2D>>, EncodeError> {
+                unreachable!()
+            }
+        }
+
+        let factory: Arc<dyn EncoderFactory> = Arc::new(Dummy);
+        let key = FactoryBreaker::key(Backend::Custom, &factory, VideoCodec::H264);
+        let mut breaker = FactoryBreaker::default();
+        let t0 = Instant::now();
+
+        breaker.record_failure(key, t0);
+        assert_eq!(breaker.ready_at(key, t0), Some(t0 + BASE_FACTORY_COOLDOWN));
+        assert_eq!(breaker.ready_at(key, t0 + BASE_FACTORY_COOLDOWN), None);
+
+        // Escalates exponentially up to the cap.
+        breaker.record_failure(key, t0);
+        assert_eq!(
+            breaker.ready_at(key, t0),
+            Some(t0 + BASE_FACTORY_COOLDOWN * 2)
+        );
+        for _ in 0..8 {
+            breaker.record_failure(key, t0);
+        }
+        assert_eq!(breaker.ready_at(key, t0), Some(t0 + MAX_FACTORY_COOLDOWN));
+
+        // A single success does not clear backoff until sustained health elapses.
+        let healthy = t0 + MAX_FACTORY_COOLDOWN;
+        breaker.record_success(key, healthy);
+        breaker.record_failure(key, healthy + Duration::from_secs(1));
+        assert_eq!(
+            breaker.ready_at(key, healthy + Duration::from_secs(1)),
+            Some(healthy + Duration::from_secs(1) + MAX_FACTORY_COOLDOWN)
+        );
+
+        let recovered = healthy + Duration::from_secs(2) + MAX_FACTORY_COOLDOWN;
+        breaker.record_success(key, recovered);
+        breaker.record_success(key, recovered + HEALTHY_RESET_AFTER);
+        // Recovered entry cleared in parent must not be revived from a stale clone,
+        // while an active cooldown from the candidate must still be merged.
+        let mut stale = breaker.clone();
+        let active_key = FactoryBreaker::key(Backend::Hardware, &factory, VideoCodec::HEVC);
+        stale.record_failure(key, t0);
+        let merge_time = t0 + BASE_FACTORY_COOLDOWN + Duration::from_secs(1);
+        stale.record_failure(active_key, merge_time);
+        breaker.record_failure(key, t0);
+        breaker.record_success(key, t0 + BASE_FACTORY_COOLDOWN);
+        breaker.record_success(key, t0 + BASE_FACTORY_COOLDOWN + HEALTHY_RESET_AFTER);
+        breaker.merge_from(&stale, merge_time);
+        assert!(!breaker.entries.iter().any(|(k, _)| *k == key));
+        assert_eq!(
+            breaker.ready_at(active_key, merge_time),
+            Some(merge_time + BASE_FACTORY_COOLDOWN)
+        );
+    }
+
+    #[test]
+    fn runtime_failure_blacklists_primary_and_device_loss_resets_source() {
+        use super::{CaptureFrame, Pipeline};
+        use crate::{
+            EncodeError, Encoder, EncoderFactory, FrameInfo, InputFormat, Output, Settings,
+        };
+        use core_protocol::VideoCodec;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+        use windows::core::Interface;
+        use windows::Win32::Graphics::{
+            Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0},
+            Direct3D11::*,
+            Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+        };
+
+        struct ScriptedFactory {
+            opens: Arc<AtomicUsize>,
+            fail_after_preflight: Option<fn() -> EncodeError>,
+        }
+        struct ScriptedEncoder {
+            calls: usize,
+            fail_after_preflight: Option<fn() -> EncodeError>,
+        }
+        impl EncoderFactory for ScriptedFactory {
+            fn open(
+                &self,
+                _: &ID3D11Device,
+                _: (u32, u32),
+                _: InputFormat,
+                _: Settings,
+            ) -> Result<Box<dyn Encoder<ID3D11Texture2D>>, EncodeError> {
+                self.opens.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(ScriptedEncoder {
+                    calls: 0,
+                    fail_after_preflight: self.fail_after_preflight,
+                }))
+            }
+        }
+        impl Encoder<ID3D11Texture2D> for ScriptedEncoder {
+            fn reconfigure(&mut self, _: Settings) -> Result<(), EncodeError> {
+                Ok(())
+            }
+            fn encode(
+                &mut self,
+                _: &ID3D11Texture2D,
+                refresh: bool,
+                _: bool,
+                bytes: &mut Vec<u8>,
+            ) -> Result<(bool, u64), EncodeError> {
+                self.calls += 1;
+                if self.calls > 1 {
+                    if let Some(make_err) = self.fail_after_preflight {
+                        return Err(make_err());
+                    }
+                }
+                bytes.push(1);
+                Ok((refresh, 0))
+            }
+        }
+
+        let (w, h) = (64u32, 64u32);
+        let mut dev = None;
+        let mut ctx = None;
+        let mut tex = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )
+            .unwrap();
+            let dev = dev.as_ref().unwrap();
+            let mt = ctx.as_ref().unwrap().cast::<ID3D11Multithread>().unwrap();
+            let _ = mt.SetMultithreadProtected(true);
+            dev.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    ..Default::default()
+                },
+                None,
+                Some(&mut tex),
+            )
+            .unwrap();
+        }
+        let dev = dev.unwrap();
+        let tex = tex.unwrap();
+        let frame = CaptureFrame {
+            texture: &tex,
+            device: &dev,
+            size: (w, h),
+            reusable: false,
+        };
+        let settings = Settings {
+            codec: VideoCodec::H264,
+            fps: 60,
+            bitrate_kbps: 5_000,
+        };
+        let info = FrameInfo {
+            session_id: 1,
+            timestamp_us: 0,
+            refresh: true,
+            settings,
+        };
+        let output: Output = Arc::new(|_| true);
+
+        // Runtime failure puts the primary factory in cooldown so retry falls back.
+        let primary_opens = Arc::new(AtomicUsize::new(0));
+        let fallback_opens = Arc::new(AtomicUsize::new(0));
+        let mut pipeline = Pipeline::new(
+            Box::new(ScriptedFactory {
+                opens: primary_opens.clone(),
+                fail_after_preflight: Some(|| EncodeError::ProcessOutputFailed("failed".into())),
+            }),
+            false,
+        );
+        pipeline.add_fallback(Box::new(ScriptedFactory {
+            opens: fallback_opens.clone(),
+            fail_after_preflight: None,
+        }));
+        pipeline.bind(&frame).unwrap();
+        assert!(matches!(
+            pipeline.submit(&frame, info, &output),
+            Err(EncodeError::ProcessOutputFailed(_))
+        ));
+        assert_eq!(primary_opens.load(Ordering::Relaxed), 1);
+        assert_eq!(fallback_opens.load(Ordering::Relaxed), 0);
+        // Simulate expiry of the 250ms retry timer while primary remains in 2s cooldown.
+        pipeline.retry = Some((
+            settings.codec,
+            std::time::Instant::now() - Duration::from_millis(1),
+        ));
+        pipeline.submit(&frame, info, &output).unwrap();
+        assert_eq!(primary_opens.load(Ordering::Relaxed), 1);
+        assert_eq!(fallback_opens.load(Ordering::Relaxed), 1);
+
+        // Single-factory runtime failure stays backed off instead of reopening at 250ms.
+        let solo_opens = Arc::new(AtomicUsize::new(0));
+        let mut solo = Pipeline::new(
+            Box::new(ScriptedFactory {
+                opens: solo_opens.clone(),
+                fail_after_preflight: Some(|| EncodeError::ProcessOutputFailed("failed".into())),
+            }),
+            false,
+        );
+        solo.bind(&frame).unwrap();
+        assert!(solo.submit(&frame, info, &output).is_err());
+        solo.retry = Some((
+            settings.codec,
+            std::time::Instant::now() - Duration::from_millis(1),
+        ));
+        assert!(matches!(solo.prepare(settings), Err(EncodeError::Busy)));
+        assert_eq!(solo_opens.load(Ordering::Relaxed), 1);
+
+        // Backend DeviceLost resets source and retained snapshot.
+        let mut losing = Pipeline::new(
+            Box::new(ScriptedFactory {
+                opens: Arc::new(AtomicUsize::new(0)),
+                fail_after_preflight: Some(|| EncodeError::DeviceLost),
+            }),
+            false,
+        );
+        losing.bind(&frame).unwrap();
+        assert!(losing.has_last_frame());
+        assert!(matches!(
+            losing.submit(&frame, info, &output),
+            Err(EncodeError::DeviceLost)
+        ));
+        assert!(!losing.has_last_frame());
+        assert_eq!(losing.dimensions(), None);
+        assert_eq!(losing.codec(), None);
+
+        // DeviceLost during prepare_while stops immediately without opening fallbacks.
+        struct OpenFailDeviceLost(Arc<AtomicUsize>);
+        impl EncoderFactory for OpenFailDeviceLost {
+            fn open(
+                &self,
+                _: &ID3D11Device,
+                _: (u32, u32),
+                _: InputFormat,
+                _: Settings,
+            ) -> Result<Box<dyn Encoder<ID3D11Texture2D>>, EncodeError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(EncodeError::DeviceLost)
+            }
+        }
+        let first_opens = Arc::new(AtomicUsize::new(0));
+        let second_opens = Arc::new(AtomicUsize::new(0));
+        let mut lost_on_open =
+            Pipeline::new(Box::new(OpenFailDeviceLost(first_opens.clone())), false);
+        lost_on_open.add_fallback(Box::new(ScriptedFactory {
+            opens: second_opens.clone(),
+            fail_after_preflight: None,
+        }));
+        lost_on_open.bind(&frame).unwrap();
+        assert!(matches!(
+            lost_on_open.prepare(settings),
+            Err(EncodeError::DeviceLost)
+        ));
+        assert_eq!(first_opens.load(Ordering::Relaxed), 1);
+        assert_eq!(second_opens.load(Ordering::Relaxed), 0);
+        assert!(!lost_on_open.has_last_frame());
+        assert_eq!(lost_on_open.dimensions(), None);
     }
 }

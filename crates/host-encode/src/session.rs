@@ -78,13 +78,19 @@ pub trait EncoderFactory: Send + Sync {
     ) -> Result<Box<dyn Encoder<ID3D11Texture2D>>, EncodeError>;
 }
 
+const MAX_REFRESH_MISSES: u8 = 2;
+const MAX_CONSECUTIVE_BUSY: u32 = 30;
+
 pub(crate) struct Session<T> {
     encoder: Box<dyn Encoder<T>>,
     pub generation: Generation,
     applied: Settings,
     retry_update: Option<Instant>,
+    last_failed_update: Option<Settings>,
     last_update: Option<Instant>,
     refresh: bool,
+    missed_refresh: u8,
+    consecutive_busy: u32,
     bytes: Vec<u8>,
 }
 
@@ -95,8 +101,11 @@ impl<T> Session<T> {
             generation: Generation(Arc::new(AtomicBool::new(true))),
             applied,
             retry_update: None,
+            last_failed_update: None,
             last_update: None,
             refresh: true,
+            missed_refresh: 0,
+            consecutive_busy: 0,
             bytes: Vec::with_capacity(256 * 1024),
         }
     }
@@ -119,7 +128,11 @@ impl<T> Session<T> {
                 return Ok(());
             }
         }
-        if self.retry_update.is_some_and(|t| t > now) {
+        let is_reduction = target.bitrate_kbps < old || target.fps < self.applied.fps;
+        let lower_than_failed = self.last_failed_update.is_none_or(|failed| {
+            target.bitrate_kbps < failed.bitrate_kbps || target.fps < failed.fps
+        });
+        if self.retry_update.is_some_and(|t| t > now) && !(is_reduction && lower_than_failed) {
             return Ok(());
         }
         match self.encoder.reconfigure(target) {
@@ -127,11 +140,13 @@ impl<T> Session<T> {
                 self.applied = target;
                 self.last_update = Some(now);
                 self.retry_update = None;
+                self.last_failed_update = None;
             }
             Err(e @ EncodeError::DeviceLost) => return Err(e),
             Err(error) => {
                 tracing::warn!(%error,?target,"rate update rejected");
                 self.retry_update = Some(now + Duration::from_secs(2));
+                self.last_failed_update = Some(target);
             }
         }
         Ok(())
@@ -152,15 +167,36 @@ impl<T> Session<T> {
                 .encoder
                 .encode(frame, self.refresh, reusable, &mut self.bytes)
             {
-                Err(EncodeError::Busy) => return Ok(()),
+                Err(EncodeError::Busy) => {
+                    self.consecutive_busy = self.consecutive_busy.saturating_add(1);
+                    if self.consecutive_busy >= MAX_CONSECUTIVE_BUSY {
+                        return Err(EncodeError::Timeout("encoder stalled while busy"));
+                    }
+                    return Ok(());
+                }
                 other => other?,
             };
-        if self.bytes.is_empty() || (self.refresh && !keyframe) {
+        self.consecutive_busy = 0;
+        if self.bytes.is_empty() {
             self.refresh = true;
             return Err(EncodeError::ProcessOutputFailed(
                 "missing complete refresh unit".into(),
             ));
         }
+        if self.refresh && !keyframe {
+            self.missed_refresh = self.missed_refresh.saturating_add(1);
+            if self.missed_refresh <= MAX_REFRESH_MISSES {
+                tracing::debug!(
+                    missed = self.missed_refresh,
+                    "encoder delayed requested keyframe"
+                );
+                return Ok(());
+            }
+            return Err(EncodeError::ProcessOutputFailed(
+                "missing complete refresh unit".into(),
+            ));
+        }
+        self.missed_refresh = 0;
         if !self.generation.is_active() {
             return Ok(());
         }
@@ -320,5 +356,169 @@ mod tests {
             .update(initial, now + Duration::from_millis(500))
             .unwrap();
         assert_eq!(session.applied, initial);
+    }
+
+    #[test]
+    fn urgent_reductions_bypass_update_backoff_without_spamming_same_failure() {
+        struct Rejecting {
+            calls: Arc<Mutex<Vec<Settings>>>,
+            fail_all: bool,
+        }
+        impl Encoder<()> for Rejecting {
+            fn reconfigure(&mut self, s: Settings) -> Result<(), EncodeError> {
+                self.calls.lock().unwrap().push(s);
+                if self.fail_all || s.fps == 90 {
+                    Err(EncodeError::Unsupported("rejected"))
+                } else {
+                    Ok(())
+                }
+            }
+            fn encode(
+                &mut self,
+                _: &(),
+                refresh: bool,
+                _: bool,
+                bytes: &mut Vec<u8>,
+            ) -> Result<(bool, u64), EncodeError> {
+                bytes.push(1);
+                Ok((refresh, 1))
+            }
+        }
+
+        let initial = Settings {
+            codec: VideoCodec::H264,
+            bitrate_kbps: 20_000,
+            fps: 60,
+        };
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut session = Session::new(
+            Box::new(Rejecting {
+                calls: calls.clone(),
+                fail_all: false,
+            }),
+            initial,
+        );
+        let now = Instant::now();
+        let bad_fps = Settings { fps: 90, ..initial };
+        let cut = Settings {
+            bitrate_kbps: 10_000,
+            ..initial
+        };
+        session.update(bad_fps, now).unwrap();
+        session
+            .update(cut, now + Duration::from_millis(50))
+            .unwrap();
+        assert_eq!(session.applied, cut);
+        assert_eq!(*calls.lock().unwrap(), [bad_fps, cut]);
+
+        let calls_failing = Arc::new(Mutex::new(Vec::new()));
+        let mut failing = Session::new(
+            Box::new(Rejecting {
+                calls: calls_failing.clone(),
+                fail_all: true,
+            }),
+            initial,
+        );
+        let lower_cut = Settings {
+            bitrate_kbps: 5_000,
+            ..initial
+        };
+        failing.update(cut, now).unwrap();
+        failing
+            .update(cut, now + Duration::from_millis(10))
+            .unwrap();
+        failing
+            .update(lower_cut, now + Duration::from_millis(20))
+            .unwrap();
+        assert_eq!(*calls_failing.lock().unwrap(), [cut, lower_cut]);
+    }
+
+    #[test]
+    fn delayed_refresh_grace_and_repeated_busy_limit() {
+        struct Scripted {
+            keyframes: Vec<bool>,
+            busy_remaining: u32,
+        }
+        impl Encoder<()> for Scripted {
+            fn reconfigure(&mut self, _: Settings) -> Result<(), EncodeError> {
+                Ok(())
+            }
+            fn encode(
+                &mut self,
+                _: &(),
+                _: bool,
+                _: bool,
+                bytes: &mut Vec<u8>,
+            ) -> Result<(bool, u64), EncodeError> {
+                if self.busy_remaining > 0 {
+                    self.busy_remaining -= 1;
+                    return Err(EncodeError::Busy);
+                }
+                bytes.push(1);
+                Ok((self.keyframes.remove(0), 1))
+            }
+        }
+
+        let settings = Settings {
+            codec: VideoCodec::H264,
+            bitrate_kbps: 10_000,
+            fps: 60,
+        };
+        let info = FrameInfo {
+            session_id: 1,
+            timestamp_us: 0,
+            refresh: false,
+            settings,
+        };
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let sink_log = delivered.clone();
+        let sink: Output = Arc::new(move |u| {
+            sink_log.lock().unwrap().push(u.keyframe);
+            true
+        });
+
+        // Two missed keyframes during refresh are tolerated; the third recovers.
+        let mut recover = Session::new(
+            Box::new(Scripted {
+                keyframes: vec![false, false, true, false],
+                busy_remaining: 0,
+            }),
+            settings,
+        );
+        for _ in 0..4 {
+            recover.process(&(), false, info, &sink).unwrap();
+        }
+        assert_eq!(*delivered.lock().unwrap(), [true, false]);
+
+        // Exceeding the grace window fails the session.
+        let mut stuck = Session::new(
+            Box::new(Scripted {
+                keyframes: vec![false, false, false],
+                busy_remaining: 0,
+            }),
+            settings,
+        );
+        assert!(stuck.process(&(), false, info, &sink).is_ok());
+        assert!(stuck.process(&(), false, info, &sink).is_ok());
+        assert!(matches!(
+            stuck.process(&(), false, info, &sink),
+            Err(EncodeError::ProcessOutputFailed(_))
+        ));
+
+        // Sustained Busy responses eventually time out instead of stalling forever.
+        let mut wedged = Session::new(
+            Box::new(Scripted {
+                keyframes: vec![],
+                busy_remaining: MAX_CONSECUTIVE_BUSY,
+            }),
+            settings,
+        );
+        for _ in 0..MAX_CONSECUTIVE_BUSY - 1 {
+            assert!(wedged.process(&(), false, info, &sink).is_ok());
+        }
+        assert!(matches!(
+            wedged.process(&(), false, info, &sink),
+            Err(EncodeError::Timeout(_))
+        ));
     }
 }

@@ -5,17 +5,19 @@
 //! благодаря чему приложения на хосте (Discord, игры, браузер) видят его как микрофон (`CABLE Output`).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::audio_capture::{device_id, ComInitGuard};
-use parking_lot::Mutex;
+use crate::audio_capture::{
+    device_id, read_default_output_id, ComInitGuard, EventHandleGuard, MmcssGuard, WaitOutcome,
+};
+use parking_lot::{Condvar, Mutex};
 use windows::core::GUID;
 use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER};
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_E_UNSUPPORTED_FORMAT, DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_E_UNSUPPORTED_FORMAT,
+    DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL, STGM_READ};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
@@ -38,6 +40,10 @@ const CANONICAL_SAMPLE_RATE: u32 = 48_000;
 const CANONICAL_CHANNELS: usize = 2;
 const CANONICAL_BLOCK_ALIGN: usize = 4;
 const MAX_QUEUE_BYTES: usize = 48_000 * CANONICAL_BLOCK_ALIGN / 10; // ~100 мс
+const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(3);
+const STABLE_SESSION_DURATION: Duration = Duration::from_secs(5);
+const PREVIOUS_WORKER_WAIT: Duration = Duration::from_secs(2);
 
 const VIRTUAL_CABLE_PATTERNS: &[&str] = &[
     "cable input",
@@ -105,7 +111,7 @@ pub(crate) fn read_device_friendly_name(device: &IMMDevice) -> Option<String> {
 
 fn find_virtual_cable_render_device(
     enumerator: &IMMDeviceEnumerator,
-) -> Result<(IMMDevice, String), String> {
+) -> Result<(IMMDevice, String, String), String> {
     // SAFETY: EnumAudioEndpoints возвращает коллекцию активных render-устройств.
     unsafe {
         let collection = enumerator
@@ -115,10 +121,7 @@ fn find_virtual_cable_render_device(
             .GetCount()
             .map_err(|e| format!("IMMDeviceCollection::GetCount failed: {e}"))?;
 
-        let desktop = enumerator
-            .GetDefaultAudioEndpoint(eRender, eConsole)
-            .map_err(|e| e.to_string())?;
-        let output = device_id(&desktop).map_err(|e| e.to_string())?;
+        let output = read_default_output_id(enumerator).map_err(|e| e.to_string())?;
         let preferred = std::env::var("REMOTE_WARD_MIC_CABLE").ok();
         let mut conflict = false;
         for idx in 0..count {
@@ -133,11 +136,12 @@ fn find_virtual_cable_render_device(
                     .as_ref()
                     .is_none_or(|value| name.eq_ignore_ascii_case(value))
             {
-                if device_id(&device).map_err(|e| e.to_string())? == output {
+                let id = device_id(&device).map_err(|e| e.to_string())?;
+                if output.as_deref() == Some(id.as_str()) {
                     conflict = true;
                     continue;
                 }
-                return Ok((device, name));
+                return Ok((device, name, id));
             }
         }
         if conflict {
@@ -148,6 +152,14 @@ fn find_virtual_cable_render_device(
              Установите его через scripts/setup_vbcable.ps1, чтобы микрофон клиента стал аудиовходом на ПК."
                 .to_string(),
         )
+    }
+}
+
+fn default_output_conflicts<E>(cable_id: &str, default_output: &Result<Option<String>, E>) -> bool {
+    match default_output {
+        Ok(Some(id)) => id == cable_id,
+        Ok(None) => false,
+        Err(_) => true,
     }
 }
 
@@ -216,14 +228,23 @@ fn push_pcm_to_queue(queue: &mut VecDeque<u8>, pcm_bytes: &[u8]) {
     if aligned_len == 0 {
         return;
     }
-    if queue.len() > MAX_QUEUE_BYTES {
-        let drop_raw = queue.len() - (MAX_QUEUE_BYTES / 2);
-        let drop_aligned = drop_raw & !(CANONICAL_BLOCK_ALIGN - 1);
+    let incoming = if aligned_len > MAX_QUEUE_BYTES {
+        &pcm_bytes[aligned_len - MAX_QUEUE_BYTES..aligned_len]
+    } else {
+        &pcm_bytes[..aligned_len]
+    };
+    let total = queue.len().saturating_add(incoming.len());
+    if total > MAX_QUEUE_BYTES {
+        let excess = total - MAX_QUEUE_BYTES;
+        let drop_aligned = excess
+            .div_ceil(CANONICAL_BLOCK_ALIGN)
+            .saturating_mul(CANONICAL_BLOCK_ALIGN)
+            .min(queue.len());
         if drop_aligned > 0 {
-            queue.drain(..drop_aligned.min(queue.len()));
+            queue.drain(..drop_aligned);
         }
     }
-    queue.extend(&pcm_bytes[..aligned_len]);
+    queue.extend(incoming);
 }
 
 #[inline]
@@ -278,35 +299,162 @@ fn write_pcm_frames(queue: &mut VecDeque<u8>, dst: &mut [u8], format: AudioOutpu
     }
 }
 
+struct MicShared {
+    queue: Mutex<VecDeque<u8>>,
+    is_running: AtomicBool,
+    ready: AtomicBool,
+    clear_epoch: AtomicU64,
+    stop: Option<EventHandleGuard>,
+    done: Mutex<bool>,
+    done_cvar: Condvar,
+}
+
+fn clear_shared_queue(queue: &Mutex<VecDeque<u8>>, clear_epoch: &AtomicU64) {
+    let mut q = queue.lock();
+    clear_epoch.fetch_add(1, Ordering::Release);
+    q.clear();
+}
+
+impl MicShared {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::with_capacity(32768)),
+            is_running: AtomicBool::new(true),
+            ready: AtomicBool::new(false),
+            clear_epoch: AtomicU64::new(0),
+            stop: EventHandleGuard::create_manual_reset(),
+            done: Mutex::new(false),
+            done_cvar: Condvar::new(),
+        }
+    }
+
+    fn request_stop(&self) {
+        self.is_running.store(false, Ordering::Release);
+        self.ready.store(false, Ordering::Release);
+        if let Some(stop) = &self.stop {
+            stop.signal();
+        }
+    }
+
+    fn clear(&self) {
+        clear_shared_queue(&self.queue, &self.clear_epoch);
+    }
+
+    fn wait_done(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut done = self.done.lock();
+        while !*done {
+            if self.done_cvar.wait_until(&mut done, deadline).timed_out() {
+                break;
+            }
+        }
+        *done
+    }
+
+    fn mark_done(&self) {
+        *self.done.lock() = true;
+        self.done_cvar.notify_all();
+    }
+
+    fn wait_retry(&self, delay: Duration) {
+        if let Some(stop) = &self.stop {
+            let _ = stop.wait_timeout(delay);
+        } else {
+            std::thread::park_timeout(delay);
+        }
+    }
+}
+
+struct DoneGuard(Arc<MicShared>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.mark_done();
+    }
+}
+
+#[derive(Clone)]
+pub struct VirtualMicWriter {
+    shared: Arc<MicShared>,
+}
+
+impl VirtualMicWriter {
+    pub fn ready(&self) -> bool {
+        self.shared.ready.load(Ordering::Acquire)
+    }
+
+    pub fn queue_pcm(&self, pcm_bytes: &[u8]) {
+        if !self.ready() {
+            return;
+        }
+        let mut q = self.shared.queue.lock();
+        if self.ready() {
+            push_pcm_to_queue(&mut q, pcm_bytes);
+        }
+    }
+
+    pub fn clear(&self) {
+        self.shared.clear();
+    }
+}
+
+fn drain_shared_queue(
+    shared_queue: &Mutex<VecDeque<u8>>,
+    clear_epoch: &AtomicU64,
+    seen_epoch: &mut u64,
+    local: &mut VecDeque<u8>,
+) {
+    let mut incoming = shared_queue.lock();
+    let epoch = clear_epoch.load(Ordering::Acquire);
+    if epoch != *seen_epoch {
+        *seen_epoch = epoch;
+        local.clear();
+    }
+    if incoming.is_empty() {
+        return;
+    }
+    let bytes = incoming.make_contiguous();
+    push_pcm_to_queue(local, bytes);
+    incoming.clear();
+}
+
+static ACTIVE_MIC_SLOT: Mutex<Option<Arc<MicShared>>> = Mutex::new(None);
+
 /// Поток воспроизведения микрофона клиента в виртуальный аудиокабель хоста.
 pub struct VirtualMicPlayer {
-    queue: Arc<Mutex<VecDeque<u8>>>,
-    is_running: Arc<AtomicBool>,
-    ready: Arc<AtomicBool>,
+    shared: Arc<MicShared>,
     thread_handle: Option<std::thread::JoinHandle<()>>,
     device_name: String,
 }
 
+struct OutputState<'a> {
+    running: &'a AtomicBool,
+    ready: &'a AtomicBool,
+    queue: &'a Mutex<VecDeque<u8>>,
+    clear_epoch: &'a AtomicU64,
+}
+
 fn supervise_output(
-    running: &AtomicBool,
-    ready: &AtomicBool,
-    queue: &Mutex<VecDeque<u8>>,
+    state: OutputState<'_>,
     init_tx: std::sync::mpsc::Sender<Result<String, String>>,
     mut open: impl FnMut(&mut dyn FnMut(String)) -> Result<(), String>,
     mut wait: impl FnMut(Duration),
+    mut now: impl FnMut() -> Instant,
 ) {
     let mut init = Some(init_tx);
-    let mut delay = Duration::from_millis(250);
-    while running.load(Ordering::Acquire) {
+    let mut delay = INITIAL_RETRY_DELAY;
+    while state.running.load(Ordering::Acquire) {
+        let mut started_at = None;
         let result = open(&mut |name| {
-            ready.store(true, Ordering::Release);
+            started_at = Some(now());
+            state.ready.store(true, Ordering::Release);
             if let Some(tx) = init.take() {
                 let _ = tx.send(Ok(name));
             }
         });
-        ready.store(false, Ordering::Release);
-        queue.lock().clear();
-        if !running.load(Ordering::Acquire) {
+        state.ready.store(false, Ordering::Release);
+        clear_shared_queue(state.queue, state.clear_epoch);
+        if !state.running.load(Ordering::Acquire) {
             break;
         }
         let error = result
@@ -316,26 +464,35 @@ fn supervise_output(
             let _ = tx.send(Err(error));
             break;
         }
+        if started_at
+            .is_some_and(|at| now().saturating_duration_since(at) >= STABLE_SESSION_DURATION)
+        {
+            delay = INITIAL_RETRY_DELAY;
+        }
         tracing::warn!(%error, ?delay, "Повторное открытие виртуального микрофона");
         wait(delay);
-        delay = (delay * 2).min(Duration::from_secs(3));
+        delay = (delay * 2).min(MAX_RETRY_DELAY);
     }
 }
 
 impl VirtualMicPlayer {
     pub fn start() -> Result<Self, String> {
-        let queue = Arc::new(Mutex::new(VecDeque::with_capacity(32768)));
-        let queue_clone = Arc::clone(&queue);
-        let is_running = Arc::new(AtomicBool::new(true));
-        let is_running_clone = Arc::clone(&is_running);
+        let mut active_slot = ACTIVE_MIC_SLOT.lock();
+        if let Some(previous) = active_slot.as_ref() {
+            previous.request_stop();
+            if !previous.wait_done(PREVIOUS_WORKER_WAIT) {
+                return Err("Предыдущий поток виртуального микрофона ещё завершается".into());
+            }
+        }
 
-        let ready = Arc::new(AtomicBool::new(false));
-        let worker_ready = ready.clone();
+        let shared = Arc::new(MicShared::new());
+        let worker_shared = Arc::clone(&shared);
         let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<String, String>>();
 
         let thread_handle = std::thread::Builder::new()
             .name("virtual-mic-output".into())
             .spawn(move || {
+                let _done = DoneGuard(Arc::clone(&worker_shared));
                 let _com = match ComInitGuard::init_mta() {
                     Ok(guard) => guard,
                     Err(e) => {
@@ -344,26 +501,31 @@ impl VirtualMicPlayer {
                     }
                 };
                 supervise_output(
-                    &is_running_clone,
-                    &worker_ready,
-                    &queue_clone,
+                    OutputState {
+                        running: &worker_shared.is_running,
+                        ready: &worker_shared.ready,
+                        queue: &worker_shared.queue,
+                        clear_epoch: &worker_shared.clear_epoch,
+                    },
                     init_tx,
-                    |started| Self::run_loop(&is_running_clone, &queue_clone, started),
-                    std::thread::park_timeout,
+                    |started| Self::run_loop(&worker_shared, started),
+                    |delay| worker_shared.wait_retry(delay),
+                    Instant::now,
                 );
             })
             .map_err(|e| format!("Не удалось запустить поток виртуального микрофона: {e}"))?;
 
+        *active_slot = Some(Arc::clone(&shared));
+        drop(active_slot);
+
         let device_name = init_rx.recv_timeout(Duration::from_secs(3)).map_err(|_| {
-            is_running.store(false, Ordering::Release);
+            shared.request_stop();
             thread_handle.thread().unpark();
             "Таймаут инициализации виртуального аудиокабеля".to_string()
         })??;
 
         Ok(Self {
-            queue,
-            is_running,
-            ready,
+            shared,
             thread_handle: Some(thread_handle),
             device_name,
         })
@@ -374,25 +536,30 @@ impl VirtualMicPlayer {
     }
 
     pub fn ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+        self.shared.ready.load(Ordering::Acquire)
+    }
+
+    pub fn writer(&self) -> VirtualMicWriter {
+        VirtualMicWriter {
+            shared: Arc::clone(&self.shared),
+        }
     }
 
     pub fn queue_pcm(&self, pcm_bytes: &[u8]) {
-        let mut q = self.queue.lock();
+        if !self.ready() {
+            return;
+        }
+        let mut q = self.shared.queue.lock();
         if self.ready() {
             push_pcm_to_queue(&mut q, pcm_bytes);
         }
     }
 
     pub fn clear(&self) {
-        self.queue.lock().clear();
+        self.shared.clear();
     }
 
-    fn run_loop(
-        is_running: &AtomicBool,
-        queue: &Mutex<VecDeque<u8>>,
-        started: impl FnOnce(String),
-    ) -> Result<(), String> {
+    fn run_loop(shared: &MicShared, started: impl FnOnce(String)) -> Result<(), String> {
         // SAFETY: COM инициализирован в MTA на этом потоке.
         unsafe {
             let enumerator: IMMDeviceEnumerator =
@@ -401,7 +568,7 @@ impl VirtualMicPlayer {
 
             let (_registration, changed) =
                 crate::audio_capture::watch_output(&enumerator).map_err(|e| e.to_string())?;
-            let (device, dev_name) = find_virtual_cable_render_device(&enumerator)?;
+            let (device, dev_name, cable_id) = find_virtual_cable_render_device(&enumerator)?;
             let (mut stream, active_fmt) = crate::audio_capture::RenderStream::open(
                 &device,
                 250_000,
@@ -409,9 +576,22 @@ impl VirtualMicPlayer {
                 |ptr| parse_wave_format(ptr),
             )
             .map_err(|e| e.to_string())?;
+
+            if !shared.is_running.load(Ordering::Acquire) {
+                return Err("Вывод звука остановлен".into());
+            }
+            changed.swap(false, Ordering::AcqRel);
+            if default_output_conflicts(&cable_id, &read_default_output_id(&enumerator)) {
+                return Err(
+                    "Виртуальный кабель занят системным звуком. Выберите другой выход Windows на хосте."
+                        .into(),
+                );
+            }
+
             let buffer_frames = stream
                 .start("virtual-mic", false)
                 .map_err(|e| format!("WASAPI start: {e}"))?;
+            let _mmcss = MmcssGuard::enter("Audio");
 
             tracing::info!(
                 "Виртуальный микрофон хоста запущен -> '{}' ({} Гц, {} кан.)",
@@ -421,19 +601,39 @@ impl VirtualMicPlayer {
             );
             started(dev_name);
             let mut playback = crate::audio::Playback::default();
-            while is_running.load(Ordering::Relaxed) {
-                stream.wait();
-                if changed.load(Ordering::Acquire) {
+            let mut local_queue = VecDeque::with_capacity(MAX_QUEUE_BYTES);
+            let mut seen_epoch = shared.clear_epoch.load(Ordering::Acquire);
+            while shared.is_running.load(Ordering::Acquire) {
+                match stream.wait_or_stop(shared.stop.as_ref()) {
+                    WaitOutcome::StopRequested => break,
+                    WaitOutcome::Failed => {
+                        let _ = stream.stop();
+                        return Err("Ошибка ожидания события виртуального микрофона".into());
+                    }
+                    WaitOutcome::AudioReady | WaitOutcome::Timeout => {}
+                }
+                if !shared.is_running.load(Ordering::Acquire) {
+                    break;
+                }
+                if changed.swap(false, Ordering::AcqRel)
+                    && default_output_conflicts(&cable_id, &read_default_output_id(&enumerator))
+                {
                     let _ = stream.stop();
-                    return Err("Изменился системный выход Windows".into());
+                    return Err("Виртуальный кабель занят системным звуком".into());
                 }
                 let padding = stream
                     .padding()
                     .map_err(|e| format!("GetCurrentPadding: {e}"))?;
                 let available = buffer_frames.saturating_sub(padding);
                 if available > 0 {
+                    drain_shared_queue(
+                        &shared.queue,
+                        &shared.clear_epoch,
+                        &mut seen_epoch,
+                        &mut local_queue,
+                    );
                     let n = playback.render(
-                        &mut queue.lock(),
+                        &mut local_queue,
                         available,
                         padding,
                         active_fmt.sample_rate,
@@ -457,7 +657,7 @@ impl VirtualMicPlayer {
 
 impl Drop for VirtualMicPlayer {
     fn drop(&mut self) {
-        self.is_running.store(false, Ordering::Relaxed);
+        self.shared.request_stop();
         if let Some(handle) = self.thread_handle.take() {
             handle.thread().unpark();
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -480,13 +680,18 @@ mod tests {
         let running = AtomicBool::new(true);
         let ready = AtomicBool::new(false);
         let queue = Mutex::new(VecDeque::new());
+        let clear_epoch = AtomicU64::new(0);
         let (tx, rx) = std::sync::mpsc::channel();
         let mut attempts = 0;
         let mut waits = Vec::new();
+        let base = Instant::now();
         supervise_output(
-            &running,
-            &ready,
-            &queue,
+            OutputState {
+                running: &running,
+                ready: &ready,
+                queue: &queue,
+                clear_epoch: &clear_epoch,
+            },
             tx,
             |started| {
                 assert!(!ready.load(Ordering::Acquire));
@@ -505,11 +710,136 @@ mod tests {
                 Ok(())
             },
             |delay| waits.push(delay.as_millis()),
+            || base,
         );
         assert_eq!(rx.into_iter().collect::<Vec<_>>(), [Ok("cable".into())]);
         assert_eq!(waits, [250, 500]);
         assert_eq!(attempts, 3);
         assert!(!ready.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn backoff_resets_after_stable_session() {
+        let running = AtomicBool::new(true);
+        let ready = AtomicBool::new(false);
+        let queue = Mutex::new(VecDeque::new());
+        let clear_epoch = AtomicU64::new(0);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut attempts = 0;
+        let mut waits = Vec::new();
+        let clock = std::cell::Cell::new(Instant::now());
+        supervise_output(
+            OutputState {
+                running: &running,
+                ready: &ready,
+                queue: &queue,
+                clear_epoch: &clear_epoch,
+            },
+            tx,
+            |started| {
+                attempts += 1;
+                match attempts {
+                    1 => {
+                        started("cable".into());
+                        Err("glitch-1".into())
+                    }
+                    2 => Err("glitch-2".into()),
+                    3 => {
+                        started("cable".into());
+                        clock.set(clock.get() + STABLE_SESSION_DURATION);
+                        Err("later-unplug".into())
+                    }
+                    _ => {
+                        running.store(false, Ordering::Release);
+                        Ok(())
+                    }
+                }
+            },
+            |delay| waits.push(delay.as_millis()),
+            || clock.get(),
+        );
+        assert_eq!(waits, [250, 500, 250]);
+    }
+
+    #[test]
+    fn push_pcm_to_queue_bounds_single_large_chunk_and_preserves_reserve() {
+        let mut queue = VecDeque::new();
+        let large = vec![0xAAu8; MAX_QUEUE_BYTES + 4096];
+        push_pcm_to_queue(&mut queue, &large);
+        assert_eq!(queue.len(), MAX_QUEUE_BYTES);
+
+        push_pcm_to_queue(&mut queue, &[0xBBu8; 4000]);
+        assert_eq!(queue.len(), MAX_QUEUE_BYTES);
+        assert_eq!(queue.back(), Some(&0xBB));
+    }
+
+    #[test]
+    fn default_output_conflict_allows_unrelated_or_missing_default() {
+        assert!(default_output_conflicts(
+            "cable-id",
+            &Ok::<_, ()>(Some("cable-id".to_string()))
+        ));
+        assert!(!default_output_conflicts(
+            "cable-id",
+            &Ok::<_, ()>(Some("speakers-id".to_string()))
+        ));
+        assert!(!default_output_conflicts("cable-id", &Ok::<_, ()>(None)));
+        assert!(default_output_conflicts("cable-id", &Err(())));
+    }
+
+    #[test]
+    fn writer_stops_accepting_pcm_when_not_ready_or_cleared() {
+        let shared = Arc::new(MicShared::new());
+        let writer = VirtualMicWriter {
+            shared: Arc::clone(&shared),
+        };
+        writer.queue_pcm(&[1, 2, 3, 4]);
+        assert!(shared.queue.lock().is_empty());
+
+        shared.ready.store(true, Ordering::Release);
+        writer.queue_pcm(&[1, 2, 3, 4]);
+        let mut local = VecDeque::new();
+        let mut seen_epoch = 0;
+        drain_shared_queue(
+            &shared.queue,
+            &shared.clear_epoch,
+            &mut seen_epoch,
+            &mut local,
+        );
+        assert_eq!(local.len(), 4);
+
+        writer.clear();
+        drain_shared_queue(
+            &shared.queue,
+            &shared.clear_epoch,
+            &mut seen_epoch,
+            &mut local,
+        );
+        assert!(local.is_empty());
+
+        shared.request_stop();
+        writer.queue_pcm(&[5, 6, 7, 8]);
+        assert!(shared.queue.lock().is_empty());
+    }
+
+    #[test]
+    fn wait_done_ignores_spurious_notify_until_marked_done() {
+        let shared = Arc::new(MicShared::new());
+        let notifier = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            notifier.done_cvar.notify_all();
+        });
+        assert!(!shared.wait_done(Duration::from_millis(40)));
+        handle.join().unwrap();
+
+        let finisher = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            finisher.mark_done();
+        });
+        assert!(shared.wait_done(Duration::from_millis(500)));
+        handle.join().unwrap();
     }
 
     #[test]

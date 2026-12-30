@@ -147,7 +147,7 @@ impl Playback {
             && will_consume >= frames as u64
             && count < u64::from(available)
         {
-            (rate / 500).max(1)
+            (rate / 500).max(1).min(count)
         } else {
             0
         };
@@ -184,12 +184,14 @@ pub struct AudioTx {
     pcm: Vec<i16>,
     last_us: u64,
     mono: bool,
+    last_encoder_error: Option<Instant>,
 }
 impl AudioTx {
     /// Discard pre-mute samples while preserving the session's packet sequence.
     pub fn restart(&mut self) {
         self.pcm.clear();
         self.encoder = None;
+        self.last_encoder_error = None;
     }
 
     pub fn send(
@@ -204,12 +206,16 @@ impl AudioTx {
             return;
         }
         let mono = channel == ChannelId::AudioClientToHost;
-        if sid != self.sid || self.mono != mono {
+        let new_session = sid != self.sid;
+        if new_session || self.mono != mono {
             self.mono = mono;
             self.restart();
             self.sid = sid;
-        } else if ts.saturating_sub(self.last_us) > 50_000 {
-            // Discard stale partial PCM after silence without tearing down the Opus encoder.
+            if new_session {
+                self.seq = 0;
+            }
+        } else if ts < self.last_us || ts.saturating_sub(self.last_us) > 50_000 {
+            // Discard stale partial PCM after silence or clock rollback without tearing down Opus.
             self.pcm.clear();
         }
         self.last_us = ts;
@@ -227,13 +233,24 @@ impl AudioTx {
                 },
             );
             match result {
-                Ok(e) => self.encoder = Some(e),
+                Ok(e) => {
+                    self.encoder = Some(e);
+                    self.last_encoder_error = None;
+                }
                 Err(e) => {
-                    tracing::error!(%e,"Opus initialization failed");
+                    let now = Instant::now();
+                    let should_log = self
+                        .last_encoder_error
+                        .is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(5));
+                    if should_log {
+                        tracing::error!(%e, "Opus initialization failed");
+                        self.last_encoder_error = Some(now);
+                    }
                     return;
                 }
             }
         }
+        let mut emitted_packets = 0u64;
         for pair in data.chunks_exact(4) {
             let l = i16::from_le_bytes([pair[0], pair[1]]);
             let r = i16::from_le_bytes([pair[2], pair[3]]);
@@ -254,7 +271,9 @@ impl AudioTx {
             self.pcm.clear();
             if let Ok(n) = encoded {
                 self.seq = self.seq.wrapping_add(1);
-                let hdr = DatagramHeader::new(sid, channel, 0, self.seq, 0, 1, ts, n as u16);
+                let pkt_ts = ts.saturating_add(emitted_packets.saturating_mul(10_000));
+                emitted_packets = emitted_packets.saturating_add(1);
+                let hdr = DatagramHeader::new(sid, channel, 0, self.seq, 0, 1, pkt_ts, n as u16);
                 buf[..DatagramHeader::SIZE].copy_from_slice(hdr.as_bytes());
                 send(&buf[..DatagramHeader::SIZE + n]);
             }
@@ -293,7 +312,7 @@ impl AudioRx {
         now: Instant,
         mut play: impl FnMut(&[u8]),
     ) {
-        if data.is_empty() || data.len() > MAX_OPUS_PACKET_BYTES {
+        if hdr.get_session_id() == 0 || data.is_empty() || data.len() > MAX_OPUS_PACKET_BYTES {
             return;
         }
         if self.sid != hdr.get_session_id() {
@@ -732,5 +751,92 @@ mod tests {
             pcm_rms(&outputs[4]) > 1_000.0,
             "PLC frame 4 must not be silence"
         );
+    }
+
+    #[test]
+    fn fade_clamps_to_available_frames_without_step_drop() {
+        let now = Instant::now();
+        let mut playback = Playback::default();
+        let mut queue = VecDeque::from(vec![0u8; 3840]);
+        playback.render(&mut queue, 3000, 0, 48_000, now);
+        let sample = 10_000i16.to_le_bytes();
+        let mut tail = VecDeque::with_capacity(16);
+        for _ in 0..8 {
+            tail.extend(sample);
+        }
+        assert_eq!(playback.render(&mut tail, 3000, 48, 48_000, now), 4);
+        let left: Vec<i16> = playback
+            .samples
+            .make_contiguous()
+            .chunks_exact(4)
+            .map(|frame| i16::from_le_bytes([frame[0], frame[1]]))
+            .collect();
+        assert_eq!(left, vec![7500, 5000, 2500, 0]);
+    }
+
+    #[test]
+    fn audio_tx_resets_sequence_on_new_session_advances_timestamps_and_clears_rollback() {
+        let mut tx = AudioTx::default();
+        let mut timestamps = Vec::new();
+        let mut seqs = Vec::new();
+        tx.send(
+            10,
+            ChannelId::AudioHostToClient,
+            50_000,
+            &sine_pcm_10ms(0, 440.0, 8_000.0)
+                .into_iter()
+                .chain(sine_pcm_10ms(480, 440.0, 8_000.0))
+                .collect::<Vec<_>>(),
+            |pkt| {
+                let (h, _) = DatagramHeader::parse(pkt).unwrap();
+                seqs.push(h.get_frame_id());
+                timestamps.push(h.get_timestamp_us());
+            },
+        );
+        assert_eq!(seqs, vec![1, 2]);
+        assert_eq!(timestamps, vec![50_000, 60_000]);
+
+        tx.send(10, ChannelId::AudioHostToClient, 70_000, &[0u8; 40], |_| {});
+        assert!(!tx.pcm.is_empty());
+        tx.send(10, ChannelId::AudioHostToClient, 65_000, &[0u8; 4], |_| {});
+        assert_eq!(tx.pcm.len(), 2);
+
+        let mut new_sid_seq = None;
+        tx.send(
+            11,
+            ChannelId::AudioHostToClient,
+            1_000,
+            &[0u8; 1920],
+            |pkt| {
+                let (h, _) = DatagramHeader::parse(pkt).unwrap();
+                new_sid_seq = Some(h.get_frame_id());
+            },
+        );
+        assert_eq!(new_sid_seq, Some(1));
+    }
+
+    #[test]
+    fn audio_rx_rejects_zero_session_id() {
+        let mut packet = Vec::new();
+        AudioTx::default().send(7, ChannelId::AudioHostToClient, 0, &[42; 1920], |data| {
+            packet = data.to_vec();
+        });
+        let (_, payload) = DatagramHeader::parse(&packet).unwrap();
+        let mut rx = AudioRx::default();
+        let hdr = DatagramHeader::new(
+            0,
+            ChannelId::AudioHostToClient,
+            0,
+            1,
+            0,
+            1,
+            0,
+            payload.len() as u16,
+        );
+        rx.receive(&hdr, payload, |_| {
+            panic!("zero session id must be rejected")
+        });
+        assert_eq!(rx.sid, 0);
+        assert_eq!(rx.last, None);
     }
 }

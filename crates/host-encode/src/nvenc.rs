@@ -1663,11 +1663,13 @@ mod tests {
 
     #[test]
     fn low_latency_rc_params_disable_multipass_temporal_aq_and_lookahead() {
-        let mut rc = NV_ENC_RC_PARAMS::default();
-        rc.multiPass = NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+        let mut rc = NV_ENC_RC_PARAMS {
+            multiPass: NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION,
+            lookaheadDepth: 16,
+            ..Default::default()
+        };
         rc.set_enableTemporalAQ(1);
         rc.set_enableLookahead(1);
-        rc.lookaheadDepth = 16;
         apply_low_latency_rc_params(&mut rc, 12_000, 60);
 
         assert_eq!(rc.multiPass, NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED);

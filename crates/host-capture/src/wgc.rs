@@ -74,31 +74,28 @@ impl FrameRateGate {
             .map(|rate| Duration::from_secs(1) / rate.load(Ordering::Acquire).max(1))
     }
 
-    fn decide(&mut self, now: Instant) -> Result<Duration, Duration> {
-        let Some(interval) = self.current_interval() else {
-            return Ok(Duration::ZERO);
+    fn remaining(&mut self, now: Instant) -> Duration {
+        let (Some(due), Some(interval)) = (self.next_due, self.current_interval()) else {
+            return Duration::ZERO;
         };
-        if let Some(due) = self.next_due {
-            let clamped_due = if due.saturating_duration_since(now) > interval {
-                now + interval
-            } else {
-                due
-            };
-            if now < clamped_due {
-                self.next_due = Some(clamped_due);
-                return Err(clamped_due.saturating_duration_since(now));
-            }
-            let next = if now.saturating_duration_since(clamped_due) >= interval {
-                now + interval
-            } else {
-                clamped_due + interval
-            };
-            self.next_due = Some(next);
-            Ok(interval)
-        } else {
-            self.next_due = Some(now + interval);
-            Ok(interval)
+        let deadline = due.min(now + interval);
+        self.next_due = Some(deadline);
+        deadline.saturating_duration_since(now)
+    }
+
+    fn decide(&mut self, now: Instant) -> Result<(), Duration> {
+        let wait = self.remaining(now);
+        if !wait.is_zero() {
+            return Err(wait);
         }
+        if let Some(interval) = self.current_interval() {
+            let base = self
+                .next_due
+                .filter(|due| now.duration_since(*due) < interval)
+                .unwrap_or(now);
+            self.next_due = Some(base + interval);
+        }
+        Ok(())
     }
 }
 
@@ -113,14 +110,23 @@ struct SavedFrame {
     cached: CachedTexture,
     device: ID3D11Device,
     timestamp: crate::FrameTime,
-    due: Instant,
 }
 
-struct PendingState {
-    generation: u64,
-    pending: Option<SavedFrame>,
+struct PendingState<T = SavedFrame> {
+    gate: FrameRateGate,
+    pending: Option<T>,
     spare: Option<CachedTexture>,
     stopped: bool,
+}
+
+impl<T> PendingState<T> {
+    fn take_due(&mut self, now: Instant) -> Option<T> {
+        if self.stopped || self.pending.is_none() {
+            return None;
+        }
+        self.gate.decide(now).ok()?;
+        self.pending.take()
+    }
 }
 
 struct SharedCallbackState {
@@ -133,7 +139,6 @@ struct SharedCallbackState {
     emit_lock: Mutex<()>,
     pending: Mutex<PendingState>,
     wake: Condvar,
-    fps: Option<Arc<AtomicU32>>,
 }
 
 fn pending_texture_desc(src_desc: &D3D11_TEXTURE2D_DESC) -> D3D11_TEXTURE2D_DESC {
@@ -171,13 +176,12 @@ impl SharedCallbackState {
             last_warn_at: Mutex::new(None),
             emit_lock: Mutex::new(()),
             pending: Mutex::new(PendingState {
-                generation: 0,
+                gate: FrameRateGate::new(fps),
                 pending: None,
                 spare: None,
                 stopped: false,
             }),
             wake: Condvar::new(),
-            fps,
         }
     }
 
@@ -248,26 +252,17 @@ impl SharedCallbackState {
     }
 
     fn store_pending_copy(
-        &self,
+        guard: &mut PendingState,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         src: &ID3D11Texture2D,
         timestamp: crate::FrameTime,
-        due: Instant,
     ) -> bool {
         let mut src_desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: `src` is a valid borrowed ID3D11Texture2D and `src_desc` is writable.
         unsafe { src.GetDesc(&mut src_desc) };
         if src_desc.Width == 0 || src_desc.Height == 0 {
             return false;
-        }
-
-        let mut guard = match self.pending.lock() {
-            Ok(g) => g,
-            Err(_) => return false,
-        };
-        if guard.stopped {
-            return true;
         }
 
         // Reuse the un-emitted pending texture first, otherwise take the spare texture so the
@@ -309,24 +304,20 @@ impl SharedCallbackState {
         // The immediate context has multithread protection enabled during handler initialization.
         unsafe { context.CopyResource(&cached.texture, src) };
 
-        guard.generation = guard.generation.wrapping_add(1);
         guard.pending = Some(SavedFrame {
             cached,
             device: device.clone(),
             timestamp,
-            due,
         });
-        drop(guard);
-        self.wake.notify_one();
         true
     }
 }
 
-fn spawn_wgc_flusher(shared: Arc<SharedCallbackState>) -> Option<JoinHandle<()>> {
+fn spawn_wgc_flusher(shared: Arc<SharedCallbackState>) -> std::io::Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("wgc-throttle-flush".into())
         .spawn(move || loop {
-            let (saved, gen) = {
+            {
                 let mut guard = match shared.pending.lock() {
                     Ok(g) => g,
                     Err(_) => return,
@@ -335,29 +326,18 @@ fn spawn_wgc_flusher(shared: Arc<SharedCallbackState>) -> Option<JoinHandle<()>>
                     if guard.stopped || shared.stop.load(Ordering::Acquire) {
                         return;
                     }
-                    let Some(ref item) = guard.pending else {
+                    if guard.pending.is_none() {
                         guard = match shared.wake.wait(guard) {
                             Ok(g) => g,
                             Err(_) => return,
                         };
                         continue;
                     };
-                    let now = Instant::now();
-                    let mut effective_due = item.due;
-                    if let Some(rate) = &shared.fps {
-                        let interval = Duration::from_secs(1) / rate.load(Ordering::Acquire).max(1);
-                        let capped = now + interval;
-                        if effective_due > capped {
-                            effective_due = capped;
-                        }
+                    let remaining = guard.gate.remaining(Instant::now());
+                    if remaining.is_zero() {
+                        break;
                     }
-                    if now >= effective_due {
-                        let item = guard.pending.take().expect("checked Some");
-                        break (item, guard.generation);
-                    }
-                    let wait = effective_due
-                        .saturating_duration_since(now)
-                        .min(Duration::from_millis(16));
+                    let wait = remaining.min(Duration::from_millis(16));
                     let (next_guard, _) = match shared.wake.wait_timeout(guard, wait) {
                         Ok(res) => res,
                         Err(_) => return,
@@ -370,12 +350,16 @@ fn spawn_wgc_flusher(shared: Arc<SharedCallbackState>) -> Option<JoinHandle<()>>
                 Ok(g) => g,
                 Err(_) => return,
             };
-            let still_current = shared
-                .pending
-                .lock()
-                .map(|g| !g.stopped && g.generation == gen)
-                .unwrap_or(false);
-            if still_current && !shared.stop.load(Ordering::Acquire) {
+            let saved = {
+                let Ok(mut guard) = shared.pending.lock() else {
+                    return;
+                };
+                let Some(saved) = guard.take_due(Instant::now()) else {
+                    continue;
+                };
+                saved
+            };
+            if !shared.stop.load(Ordering::Acquire) {
                 let tex_raw = saved.cached.texture.as_raw();
                 let dev_raw = saved.device.as_raw();
                 let _ = shared.invoke_and_track(
@@ -394,21 +378,16 @@ fn spawn_wgc_flusher(shared: Arc<SharedCallbackState>) -> Option<JoinHandle<()>>
                 }
             }
         })
-        .ok()
 }
 
 struct WgcFlags {
     shared: Arc<SharedCallbackState>,
     current_size: Arc<(AtomicU32, AtomicU32)>,
-    gate: FrameRateGate,
-    flusher_active: bool,
 }
 
 struct WgcCaptureHandler {
     shared: Arc<SharedCallbackState>,
     current_size: Arc<(AtomicU32, AtomicU32)>,
-    gate: FrameRateGate,
-    flusher_active: bool,
     d3d_device: ID3D11Device,
     d3d_context: ID3D11DeviceContext,
 }
@@ -443,8 +422,6 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
         Ok(Self {
             shared: ctx.flags.shared,
             current_size: ctx.flags.current_size,
-            gate: ctx.flags.gate,
-            flusher_active: ctx.flags.flusher_active,
             d3d_device: d3d_dev,
             d3d_context: d3d_ctx,
         })
@@ -461,36 +438,35 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
         self.current_size.1.store(height, Ordering::Release);
 
         let timestamp = crate::FrameTime::Wgc(frame.timestamp().map_or(0, |time| time.Duration));
-        let now = Instant::now();
-
-        if self.flusher_active {
-            if let Err(remaining) = self.gate.decide(now) {
+        {
+            let Ok(mut pending) = self.shared.pending.lock() else {
+                return Ok(());
+            };
+            if pending.stopped {
+                return Ok(());
+            }
+            if pending.gate.decide(Instant::now()).is_err() {
                 use capture_core::Interface;
                 let raw_tex = frame.as_raw_texture().as_raw();
                 // SAFETY: `frame` owns the underlying ID3D11Texture2D for the duration of this call.
                 let copied =
                     unsafe { ID3D11Texture2D::from_raw_borrowed(&raw_tex) }.is_some_and(|tex| {
-                        self.shared.store_pending_copy(
+                        SharedCallbackState::store_pending_copy(
+                            &mut pending,
                             &self.d3d_device,
                             &self.d3d_context,
                             tex,
                             timestamp,
-                            now + remaining,
                         )
                     });
                 if copied {
+                    drop(pending);
+                    self.shared.wake.notify_one();
                     return Ok(());
                 }
             }
-        }
-
-        // Supersede any queued trailing-edge frame before emitting this fresher live frame.
-        if let Ok(mut pending) = self.shared.pending.lock() {
-            pending.generation = pending.generation.wrapping_add(1);
             if let Some(old) = pending.pending.take() {
-                if pending.spare.is_none() {
-                    pending.spare = Some(old.cached);
-                }
+                pending.spare.get_or_insert(old.cached);
             }
         }
 
@@ -687,7 +663,9 @@ impl WgcCaptureSession {
         ));
         let flusher = fps
             .as_ref()
-            .and_then(|_| spawn_wgc_flusher(Arc::clone(&shared)));
+            .map(|_| spawn_wgc_flusher(Arc::clone(&shared)))
+            .transpose()
+            .map_err(|e| CaptureError::InitializationFailed(format!("WGC flusher: {e}")))?;
 
         let cursor_setting = if with_cursor {
             CursorCaptureSettings::WithCursor
@@ -709,8 +687,6 @@ impl WgcCaptureSession {
             WgcFlags {
                 shared: Arc::clone(&shared),
                 current_size: Arc::clone(&current_size),
-                gate: FrameRateGate::new(fps),
-                flusher_active: flusher.is_some(),
             },
         );
 
@@ -857,6 +833,58 @@ mod tests {
             calls.load(Ordering::Relaxed),
             MAX_CONSECUTIVE_CALLBACK_ERRORS as usize
         );
+    }
+
+    #[test]
+    fn deferred_and_live_frames_share_one_deadline() {
+        let start = Instant::now();
+        let period = Duration::from_secs(1) / 60;
+        let mut state = PendingState {
+            gate: FrameRateGate::new(Some(Arc::new(AtomicU32::new(60)))),
+            pending: None,
+            spare: None,
+            stopped: false,
+        };
+        assert!(state.gate.decide(start).is_ok());
+        for tick in 1..=600 {
+            let due = start + period * tick;
+            assert!(state.gate.decide(due - Duration::from_micros(300)).is_err());
+            state.pending = Some(tick);
+            assert_eq!(state.take_due(due - Duration::from_micros(1)), None);
+            if tick % 2 == 0 {
+                assert!(state.gate.decide(due).is_ok());
+                state.pending = None;
+                assert_eq!(state.take_due(due), None);
+            } else {
+                assert_eq!(state.take_due(due), Some(tick));
+                assert!(state.gate.decide(due + Duration::from_micros(100)).is_err());
+            }
+            assert_eq!(state.gate.next_due, Some(due + period));
+        }
+    }
+
+    #[test]
+    fn pending_frame_tracks_rate_changes_and_does_not_catch_up_after_stall() {
+        let start = Instant::now();
+        let fps = Arc::new(AtomicU32::new(15));
+        let mut state = PendingState {
+            gate: FrameRateGate::new(Some(fps.clone())),
+            pending: Some(1),
+            spare: None,
+            stopped: false,
+        };
+        assert!(state.gate.decide(start).is_ok());
+        fps.store(60, Ordering::Release);
+        let period = Duration::from_secs(1) / 60;
+        assert_eq!(state.gate.remaining(start), period);
+        assert_eq!(state.take_due(start + period), Some(1));
+        let resume = start + Duration::from_secs(2);
+        assert_eq!(state.take_due(resume), None);
+        assert!(state.gate.decide(resume).is_ok());
+        assert_eq!(state.gate.remaining(resume), period);
+        state.pending = Some(2);
+        state.stopped = true;
+        assert_eq!(state.take_due(resume + period), None);
     }
 
     #[test]

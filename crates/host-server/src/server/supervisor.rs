@@ -694,13 +694,6 @@ impl RemoteWardHost {
                     fps: state_capture.target_fps.load(Ordering::Relaxed),
                     bitrate_kbps: video_budget(&state_capture),
                 };
-                if frame.reusable && !slot.admit(session_id, settings.fps, timestamp_us) {
-                    slot.retain(&frame);
-                    if !capture_deferred.swap(true, Ordering::AcqRel) {
-                        state_capture.keyframe_notify.notify_one();
-                    }
-                    return Ok(());
-                }
                 capture_deferred.store(false, Ordering::Release);
                 let refresh = state_capture.force_keyframe.swap(false, Ordering::AcqRel);
                 let info = FrameInfo {

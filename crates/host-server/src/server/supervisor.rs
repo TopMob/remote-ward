@@ -43,6 +43,162 @@ fn dxgi_retry_deadline(started: Instant, now: Instant) -> Option<Instant> {
     (now < deadline).then_some(deadline)
 }
 
+#[derive(Default)]
+struct CaptureBackoff {
+    failures: u32,
+}
+
+impl CaptureBackoff {
+    const STABLE_AFTER: Duration = Duration::from_secs(10);
+    const MAX_SHIFT: u32 = 4;
+
+    fn delay(&self) -> Duration {
+        Duration::from_secs(1u64 << self.failures.min(Self::MAX_SHIFT))
+    }
+
+    fn note_failure(&mut self, alive_for: Duration) -> Duration {
+        if alive_for >= Self::STABLE_AFTER {
+            self.failures = 0;
+        }
+        let delay = self.delay();
+        self.failures = self.failures.saturating_add(1);
+        delay
+    }
+
+    fn note_open_failure(&mut self) -> Duration {
+        let delay = self.delay();
+        self.failures = self.failures.saturating_add(1);
+        delay
+    }
+
+    fn reset_if_stable(&mut self, alive_for: Duration) {
+        if alive_for >= Self::STABLE_AFTER {
+            self.failures = 0;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.failures = 0;
+    }
+}
+
+#[derive(Default)]
+struct IdrRetry {
+    last_sid: u64,
+    last_request: Option<Instant>,
+}
+
+impl IdrRetry {
+    const INTERVAL: Duration = Duration::from_millis(500);
+
+    fn try_arm(&mut self, sid: u64, now: Instant) -> bool {
+        if sid == 0 {
+            return false;
+        }
+        if self.last_sid != sid {
+            self.last_sid = sid;
+            self.last_request = None;
+        }
+        let allowed = self
+            .last_request
+            .is_none_or(|at| now.saturating_duration_since(at) >= Self::INTERVAL);
+        if allowed {
+            self.last_request = Some(now);
+        }
+        allowed
+    }
+
+    fn poll_waiting(
+        &mut self,
+        sid: u64,
+        waiting: bool,
+        force_keyframe: bool,
+        now: Instant,
+    ) -> (bool, Option<Duration>) {
+        if self.last_sid != sid {
+            self.last_sid = sid;
+            self.last_request = None;
+        }
+        if sid == 0 || !waiting {
+            self.last_request = None;
+            return (false, None);
+        }
+        if force_keyframe {
+            let at = *self.last_request.get_or_insert(now);
+            let elapsed = now.saturating_duration_since(at);
+            return (false, Some(Self::INTERVAL.saturating_sub(elapsed)));
+        }
+        match self.last_request {
+            Some(at) => {
+                let elapsed = now.saturating_duration_since(at);
+                if elapsed >= Self::INTERVAL {
+                    self.last_request = Some(now);
+                    (true, Some(Self::INTERVAL))
+                } else {
+                    (false, Some(Self::INTERVAL - elapsed))
+                }
+            }
+            None => {
+                self.last_request = Some(now);
+                (true, Some(Self::INTERVAL))
+            }
+        }
+    }
+}
+
+fn snapshot_refresh_interval(fps: u32) -> Duration {
+    let period_us = 1_000_000u64 / u64::from(fps.max(1));
+    Duration::from_micros(period_us).min(Duration::from_millis(80))
+}
+
+fn snapshot_refresh_wait(fps: u32, elapsed: Duration) -> Duration {
+    snapshot_refresh_interval(fps).saturating_sub(elapsed)
+}
+
+fn restore_snapshot_request(
+    refresh: bool,
+    error: &EncodeError,
+    keyframe: &AtomicBool,
+    deferred: &AtomicBool,
+) {
+    if refresh || !matches!(error, EncodeError::Busy) {
+        keyframe.store(true, Ordering::Release);
+    } else {
+        deferred.store(true, Ordering::Release);
+    }
+}
+
+fn rollback_capture_target(
+    state: &ServerState,
+    failed_monitor: u32,
+    failed_cursor: bool,
+    previous_monitor: u32,
+    previous_cursor: bool,
+) {
+    let _ = state.target_monitor_index.compare_exchange(
+        failed_monitor,
+        previous_monitor,
+        Ordering::SeqCst,
+        Ordering::Acquire,
+    );
+    let _ = state.local_cursor_enabled.compare_exchange(
+        failed_cursor,
+        previous_cursor,
+        Ordering::SeqCst,
+        Ordering::Acquire,
+    );
+}
+
+fn should_skip_failed_switch(
+    failed_switch: Option<(u32, bool, Instant)>,
+    target_monitor: u32,
+    target_cursor: bool,
+    now: Instant,
+) -> bool {
+    failed_switch
+        .is_some_and(|(m, c, until)| m == target_monitor && c == target_cursor && now < until)
+}
+
 #[test]
 fn rapid_dxgi_closures_cannot_spin_after_successful_open() {
     let start = Instant::now();
@@ -52,6 +208,115 @@ fn rapid_dxgi_closures_cannot_spin_after_successful_open() {
     }
     assert_eq!(at - start, Duration::from_secs(10));
     assert_eq!(dxgi_retry_deadline(start, at), None);
+}
+
+#[test]
+fn capture_backoff_grows_until_stable_run() {
+    let mut backoff = CaptureBackoff::default();
+    assert_eq!(
+        backoff.note_failure(Duration::from_secs(1)),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        backoff.note_failure(Duration::from_secs(2)),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        backoff.note_failure(Duration::from_secs(3)),
+        Duration::from_secs(4)
+    );
+    backoff.reset_if_stable(Duration::from_secs(5));
+    assert_eq!(backoff.note_open_failure(), Duration::from_secs(8));
+    assert_eq!(backoff.note_open_failure(), Duration::from_secs(16));
+    assert_eq!(backoff.note_open_failure(), Duration::from_secs(16));
+    backoff.reset_if_stable(Duration::from_secs(10));
+    assert_eq!(backoff.note_open_failure(), Duration::from_secs(1));
+}
+
+#[test]
+fn idr_retry_coalesces_bursts_and_retries_waiting_queue() {
+    let mut retry = IdrRetry::default();
+    let t0 = Instant::now();
+    assert!(!retry.try_arm(0, t0));
+    assert!(retry.try_arm(1, t0));
+    assert!(!retry.try_arm(1, t0 + Duration::from_millis(100)));
+    assert_eq!(
+        retry.poll_waiting(1, true, false, t0 + Duration::from_millis(100)),
+        (false, Some(Duration::from_millis(400)))
+    );
+    assert_eq!(
+        retry.poll_waiting(1, true, false, t0 + Duration::from_millis(500)),
+        (true, Some(Duration::from_millis(500)))
+    );
+    assert_eq!(
+        retry.poll_waiting(1, false, false, t0 + Duration::from_millis(520)),
+        (false, None)
+    );
+    assert!(retry.try_arm(2, t0 + Duration::from_millis(520)));
+    assert_eq!(
+        retry.poll_waiting(2, true, true, t0 + Duration::from_millis(530)),
+        (false, Some(Duration::from_millis(490)))
+    );
+}
+
+#[test]
+fn deferred_snapshot_wait_and_busy_restore_avoid_extra_idr() {
+    assert_eq!(
+        snapshot_refresh_wait(60, Duration::from_millis(6)),
+        Duration::from_micros(10_666)
+    );
+    assert_eq!(
+        snapshot_refresh_wait(144, Duration::from_millis(7)),
+        Duration::ZERO
+    );
+    assert_eq!(snapshot_refresh_interval(0), Duration::from_millis(80));
+    let keyframe = AtomicBool::new(false);
+    let deferred = AtomicBool::new(false);
+    restore_snapshot_request(false, &EncodeError::Busy, &keyframe, &deferred);
+    assert!(!keyframe.load(Ordering::Acquire));
+    assert!(deferred.load(Ordering::Acquire));
+    deferred.store(false, Ordering::Release);
+    restore_snapshot_request(true, &EncodeError::Busy, &keyframe, &deferred);
+    assert!(keyframe.load(Ordering::Acquire));
+    assert!(!deferred.load(Ordering::Acquire));
+    keyframe.store(false, Ordering::Release);
+    restore_snapshot_request(false, &EncodeError::DeviceLost, &keyframe, &deferred);
+    assert!(keyframe.load(Ordering::Acquire));
+    assert!(!deferred.load(Ordering::Acquire));
+}
+
+#[test]
+fn failed_capture_switch_rolls_back_monitor_and_cursor_without_clobbering_updates() {
+    let state = RemoteWardHost::new(HostConfig::default()).state();
+    state.target_monitor_index.store(1, Ordering::SeqCst);
+    state.local_cursor_enabled.store(true, Ordering::SeqCst);
+    rollback_capture_target(&state, 1, true, 0, false);
+    assert_eq!(state.target_monitor_index.load(Ordering::Acquire), 0);
+    assert!(!state.local_cursor_enabled.load(Ordering::Acquire));
+    let until = Instant::now() + Duration::from_millis(500);
+    assert!(should_skip_failed_switch(
+        Some((1, true, until)),
+        1,
+        true,
+        Instant::now()
+    ));
+    assert!(!should_skip_failed_switch(
+        Some((1, true, until)),
+        0,
+        true,
+        Instant::now()
+    ));
+    assert!(!should_skip_failed_switch(
+        Some((1, true, until)),
+        1,
+        true,
+        until
+    ));
+    state.target_monitor_index.store(2, Ordering::SeqCst);
+    state.local_cursor_enabled.store(true, Ordering::SeqCst);
+    rollback_capture_target(&state, 1, false, 0, true);
+    assert_eq!(state.target_monitor_index.load(Ordering::Acquire), 2);
+    assert!(state.local_cursor_enabled.load(Ordering::Acquire));
 }
 
 fn take_snapshot_request(keyframe: &AtomicBool, deferred: &AtomicBool) -> Option<bool> {
@@ -106,6 +371,10 @@ impl RemoteWardHost {
             OutgoingVideoFrame,
         >::new(4)));
         let outgoing_worker = outgoing.clone();
+        let outgoing_supervisor = outgoing.clone();
+        let idr_retry = Arc::new(Mutex::new(IdrRetry::default()));
+        let idr_retry_sender = Arc::clone(&idr_retry);
+        let idr_retry_output = Arc::clone(&idr_retry);
         let (packet_pool_tx, packet_pool_rx) =
             std::sync::mpsc::sync_channel::<Vec<Vec<u8>>>(PACKET_POOL_CAPACITY);
         for _ in 0..PACKET_POOL_CAPACITY {
@@ -161,11 +430,21 @@ impl RemoteWardHost {
                                 sender_state.video_packets_sent_window.fetch_add(sent as u32, Ordering::Relaxed);
                                 if let Err((_, e)) = result {
                                     tracing::warn!(sent, total = frame.packet_count, %e, "video send failed");
-                                    let mut queue = outgoing_worker.lock();
-                                    if active() && queue.invalidate_chain(
-                                        |next| next.keyframe,
-                                        |old| { let _ = packet_pool_tx.try_send(old.packets); },
-                                    ) {
+                                    let broken = {
+                                        let mut queue = outgoing_worker.lock();
+                                        active()
+                                            && queue.invalidate_chain(
+                                                |next| next.keyframe,
+                                                |old| {
+                                                    let _ = packet_pool_tx.try_send(old.packets);
+                                                },
+                                            )
+                                    };
+                                    if broken
+                                        && idr_retry_sender
+                                            .lock()
+                                            .try_arm(frame.session_id, Instant::now())
+                                    {
                                         sender_state.force_keyframe.store(true, Ordering::Release);
                                         sender_state.keyframe_notify.notify_one();
                                     }
@@ -196,18 +475,30 @@ impl RemoteWardHost {
         let state_audio_active = Arc::clone(&self.state);
         let video_socket_audio = Arc::clone(&video_socket);
         let mut audio_tx = crate::audio::AudioTx::default();
+        let audio_restart_needed = Arc::new(AtomicBool::new(false));
+        let audio_restart_active = Arc::clone(&audio_restart_needed);
+        let audio_restart_cb = Arc::clone(&audio_restart_needed);
 
         let audio_capture = match crate::audio_capture::WasapiAudioCapture::start_with_active_check(
             move || {
-                state_audio_active.session_id.load(Ordering::Relaxed) != 0
+                let active = state_audio_active.session_id.load(Ordering::Relaxed) != 0
                     && state_audio_active.client_endpoint.read().is_some()
                     && state_audio_active
                         .host_audio_enabled
-                        .load(Ordering::Relaxed)
+                        .load(Ordering::Relaxed);
+                if !active {
+                    audio_restart_active.store(true, Ordering::Release);
+                }
+                active
             },
             move |pcm_data, timestamp_us| {
                 if !state_audio.host_audio_enabled.load(Ordering::Relaxed) {
+                    audio_restart_cb.store(true, Ordering::Release);
+                    audio_tx.restart();
                     return;
+                }
+                if audio_restart_cb.swap(false, Ordering::AcqRel) {
+                    audio_tx.restart();
                 }
                 if let Some(target_addr) = *state_audio.client_endpoint.read() {
                     let active_sid = state_audio.session_id.load(Ordering::Relaxed);
@@ -270,6 +561,15 @@ impl RemoteWardHost {
                 failure => {
                     let _ = packet_pool_tx_capture.try_send(packets);
                     tracing::warn!(?failure, "discarded invalid video unit");
+                    let waiting = outgoing.lock().is_waiting();
+                    if (unit.keyframe || waiting)
+                        && idr_retry_output
+                            .lock()
+                            .try_arm(unit.session_id, Instant::now())
+                    {
+                        output_state.force_keyframe.store(true, Ordering::Release);
+                        output_state.keyframe_notify.notify_one();
+                    }
                     return false;
                 }
             };
@@ -310,8 +610,13 @@ impl RemoteWardHost {
             );
             drop(queue);
             if broken {
-                output_state.force_keyframe.store(true, Ordering::Release);
-                output_state.keyframe_notify.notify_one();
+                if idr_retry_output
+                    .lock()
+                    .try_arm(unit.session_id, Instant::now())
+                {
+                    output_state.force_keyframe.store(true, Ordering::Release);
+                    output_state.keyframe_notify.notify_one();
+                }
                 return false;
             }
             !matches!(
@@ -390,7 +695,9 @@ impl RemoteWardHost {
                 };
                 if frame.reusable && !slot.admit(session_id, settings.fps, timestamp_us) {
                     slot.retain(&frame);
-                    capture_deferred.store(true, Ordering::Release);
+                    if !capture_deferred.swap(true, Ordering::AcqRel) {
+                        state_capture.keyframe_notify.notify_one();
+                    }
                     return Ok(());
                 }
                 capture_deferred.store(false, Ordering::Release);
@@ -409,9 +716,11 @@ impl RemoteWardHost {
                         *last_capture_frame_at_cb.lock() = Instant::now();
                     }
                     Err(error) => {
-                        capture_deferred.store(true, Ordering::Release);
                         if refresh || !matches!(error, EncodeError::Busy) {
                             state_capture.force_keyframe.store(true, Ordering::Release);
+                            state_capture.keyframe_notify.notify_one();
+                        } else if !capture_deferred.swap(true, Ordering::AcqRel) {
+                            state_capture.keyframe_notify.notify_one();
                         }
                         if !matches!(error, EncodeError::Busy) {
                             tracing::warn!(%error,"video submission failed");
@@ -497,6 +806,11 @@ impl RemoteWardHost {
         let mut retry = RestoreRetry::default();
         let mut desktop = desktop::Desktop::default();
         let mut timer = None;
+        let mut capture_backoff = CaptureBackoff::default();
+        let mut failed_switch: Option<(u32, bool, Instant)> = None;
+        let mut refresh_task: Option<tokio::task::JoinHandle<Option<Duration>>> = None;
+        let mut refresh_retry_at: Option<Instant> = None;
+        let mut next_sleep = Duration::from_millis(100);
         loop {
             let should_stop = tokio::select! {
                 Ok(()) = tokio::signal::ctrl_c() => {
@@ -505,8 +819,20 @@ impl RemoteWardHost {
                 }
                 _ = supervisor_state.privacy_notify.notified() => false,
                 _ = supervisor_state.keyframe_notify.notified() => false,
-                _ = tokio::time::sleep(Duration::from_millis(100)) => false,
+                joined = async {
+                    refresh_task.as_mut().expect("checked").await
+                }, if refresh_task.is_some() => {
+                    refresh_task = None;
+                    refresh_retry_at = match joined {
+                        Ok(Some(delay)) => Some(Instant::now() + delay),
+                        Ok(None) => None,
+                        Err(_) => Some(Instant::now() + Duration::from_millis(4)),
+                    };
+                    false
+                }
+                _ = tokio::time::sleep(next_sleep) => false,
             };
+            next_sleep = Duration::from_millis(100);
             if should_stop
                 || crate::virtual_display::ConsoleGuard::closing()
                 || !supervisor_state.is_running.load(Ordering::Relaxed)
@@ -528,6 +854,27 @@ impl RemoteWardHost {
                 .is_some_and(ScreenCaptureSession::is_closed);
             if closed {
                 pause_capture();
+            } else if capture_session.is_some() {
+                capture_backoff.reset_if_stable(last_capture_started_at.elapsed());
+            }
+            let now = Instant::now();
+            let waiting_for_idr = active_sid_now != 0
+                && !closed
+                && !capture_paused.load(Ordering::Acquire)
+                && outgoing_supervisor.lock().is_waiting();
+            let (retry_idr, idr_wait) = idr_retry.lock().poll_waiting(
+                active_sid_now,
+                waiting_for_idr,
+                supervisor_state.force_keyframe.load(Ordering::Acquire),
+                now,
+            );
+            if retry_idr {
+                supervisor_state
+                    .force_keyframe
+                    .store(true, Ordering::Release);
+            }
+            if let Some(wait) = idr_wait {
+                next_sleep = next_sleep.min(wait.max(Duration::from_millis(1)));
             }
             if active_sid_now != 0
                 && !closed
@@ -535,63 +882,78 @@ impl RemoteWardHost {
                 && !capture_paused.load(Ordering::Acquire)
                 && (supervisor_state.force_keyframe.load(Ordering::Acquire)
                     || deferred.load(Ordering::Acquire))
-                && last_capture_frame_at.lock().elapsed() >= Duration::from_millis(80)
             {
-                let settings = Settings {
-                    codec: *supervisor_state.selected_codec.read(),
-                    fps: supervisor_state.target_fps.load(Ordering::Relaxed),
-                    bitrate_kbps: video_budget(&supervisor_state),
-                };
-                let info = FrameInfo {
-                    session_id: active_sid_now,
-                    timestamp_us: stream_start_instant.elapsed().as_micros() as u64,
-                    refresh: true,
-                    settings,
-                };
-                let video_for_refresh = Arc::clone(&video);
-                let output_for_refresh = Arc::clone(&output_supervisor);
-                let state_for_refresh = Arc::clone(&supervisor_state);
-                let pending = deferred.clone();
-                let last_frame_at_for_refresh = Arc::clone(&last_capture_frame_at);
-                let _ = tokio::task::spawn_blocking(move || {
-                    let Some(mut slot) = video_for_refresh.try_lock() else {
-                        return;
-                    };
-                    if !slot.has_last_frame()
-                        || state_for_refresh.session_id.load(Ordering::Acquire) != info.session_id
-                    {
-                        return;
-                    }
-                    // Recheck under the capture lock. A newer admitted frame
-                    // supersedes the deferred one and must not be sent twice.
-                    if last_frame_at_for_refresh.lock().elapsed() < Duration::from_millis(80) {
-                        return;
-                    }
-                    let Some(refresh) =
-                        take_snapshot_request(&state_for_refresh.force_keyframe, &pending)
-                    else {
-                        return;
+                let fps = supervisor_state.target_fps.load(Ordering::Relaxed);
+                let wait = snapshot_refresh_wait(fps, last_capture_frame_at.lock().elapsed());
+                let retry_wait = refresh_retry_at
+                    .map(|deadline| deadline.saturating_duration_since(now))
+                    .unwrap_or(Duration::ZERO);
+                let required_wait = wait.max(retry_wait);
+                if refresh_task.is_some() {
+                    // Wait for the in-flight snapshot task without stalling supervisor events.
+                } else if !required_wait.is_zero() {
+                    next_sleep = next_sleep.min(required_wait.max(Duration::from_millis(1)));
+                } else {
+                    let settings = Settings {
+                        codec: *supervisor_state.selected_codec.read(),
+                        fps,
+                        bitrate_kbps: video_budget(&supervisor_state),
                     };
                     let info = FrameInfo {
-                        refresh,
+                        session_id: active_sid_now,
                         timestamp_us: stream_start_instant.elapsed().as_micros() as u64,
-                        ..info
+                        refresh: true,
+                        settings,
                     };
-                    match slot.resubmit_last(info, &output_for_refresh) {
-                        Ok(()) => {
-                            *last_frame_at_for_refresh.lock() = Instant::now();
+                    let min_interval = snapshot_refresh_interval(fps);
+                    let video_for_refresh = Arc::clone(&video);
+                    let output_for_refresh = Arc::clone(&output_supervisor);
+                    let state_for_refresh = Arc::clone(&supervisor_state);
+                    let pending = deferred.clone();
+                    let last_frame_at_for_refresh = Arc::clone(&last_capture_frame_at);
+                    refresh_task = Some(tokio::task::spawn_blocking(move || {
+                        let Some(mut slot) = video_for_refresh.try_lock() else {
+                            return Some(Duration::from_millis(2));
+                        };
+                        if !slot.has_last_frame()
+                            || state_for_refresh.session_id.load(Ordering::Acquire)
+                                != info.session_id
+                        {
+                            return None;
                         }
-                        Err(error) => {
-                            state_for_refresh
-                                .force_keyframe
-                                .store(true, Ordering::Release);
-                            if !matches!(error, EncodeError::Busy) {
-                                tracing::warn!(%error, "static desktop refresh encode failed");
+                        // Recheck under the capture lock. A newer admitted frame
+                        // supersedes the deferred one and must not be sent twice.
+                        let elapsed = last_frame_at_for_refresh.lock().elapsed();
+                        if elapsed < min_interval {
+                            return Some(min_interval.saturating_sub(elapsed));
+                        }
+                        let refresh =
+                            take_snapshot_request(&state_for_refresh.force_keyframe, &pending)?;
+                        let info = FrameInfo {
+                            refresh,
+                            timestamp_us: stream_start_instant.elapsed().as_micros() as u64,
+                            ..info
+                        };
+                        match slot.resubmit_last(info, &output_for_refresh) {
+                            Ok(()) => {
+                                *last_frame_at_for_refresh.lock() = Instant::now();
+                                None
+                            }
+                            Err(error) => {
+                                restore_snapshot_request(
+                                    refresh,
+                                    &error,
+                                    &state_for_refresh.force_keyframe,
+                                    &pending,
+                                );
+                                if !matches!(error, EncodeError::Busy) {
+                                    tracing::warn!(%error, "static desktop refresh encode failed");
+                                }
+                                Some(Duration::from_millis(4))
                             }
                         }
-                    }
-                })
-                .await;
+                    }));
+                }
             }
             if active_sid_now != 0 && last_wake_pulse.elapsed() >= Duration::from_secs(25) {
                 // Сбрасываем таймеры сна и отключения экрана Windows на период активного стрима
@@ -611,10 +973,12 @@ impl RemoteWardHost {
                 timer.take();
             }
             if active_sid_now == 0 {
-                if let Some(mut slot) = video.try_lock() {
-                    if supervisor_state.session_id.load(Ordering::Acquire) == 0 {
-                        slot.idle();
-                    }
+                let has_active_encoder = video.try_lock().is_some_and(|slot| {
+                    supervisor_state.session_id.load(Ordering::Acquire) == 0
+                        && slot.codec().is_some()
+                });
+                if has_active_encoder {
+                    idle_video(&video, &supervisor_state).await;
                 }
             }
 
@@ -648,10 +1012,29 @@ impl RemoteWardHost {
             let need_auto_restore = retry.due(Instant::now(), active_sid_now, virtual_active);
 
             if need_auto_restore {
+                let still_idle = {
+                    let _guard = supervisor_state.session_lifecycle_lock.lock();
+                    if supervisor_state.session_id.load(Ordering::Acquire) == 0 {
+                        capture_paused.store(true, Ordering::Release);
+                        if supervisor_state
+                            .capture_primed
+                            .swap(false, Ordering::AcqRel)
+                        {
+                            supervisor_injector.release_all();
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !still_idle {
+                    continue;
+                }
                 tracing::info!(
                     "Сессия клиента завершена при активном виртуальном дисплее — восстанавливаем физические мониторы..."
                 );
-                pause_capture();
+                await_refresh(&mut refresh_task).await;
+                refresh_retry_at = None;
                 reset_video(&video).await;
                 stop_capture_blocking(capture_session.take()).await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -661,25 +1044,27 @@ impl RemoteWardHost {
                 }
                 let vd_clone = Arc::clone(&virtual_display);
                 let peer = supervisor_state.clone();
-                let result = tokio::task::spawn_blocking(move || {
+                let (skipped, result) = tokio::task::spawn_blocking(move || {
                     if peer.session_id.load(Ordering::Acquire) != 0 {
-                        return Ok(());
+                        return (true, Ok(()));
                     }
-                    vd_clone.lock().disable_privacy_display()
+                    (false, vd_clone.lock().disable_privacy_display())
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("spawn_blocking: {e}")));
+                .unwrap_or_else(|e| (false, Err(format!("spawn_blocking: {e}"))));
                 let active = virtual_display.lock().is_virtual_active();
-                if let Err(err) = &result {
-                    tracing::error!(%err,"physical display restore failed");
+                if !skipped {
+                    if let Err(err) = &result {
+                        tracing::error!(%err, "physical display restore failed");
+                    }
+                    retry.publish(
+                        &supervisor_state,
+                        Instant::now(),
+                        active,
+                        result.is_err()
+                            || (active && supervisor_state.restore_failed.load(Ordering::Acquire)),
+                    );
                 }
-                retry.publish(
-                    &supervisor_state,
-                    Instant::now(),
-                    active,
-                    result.is_err()
-                        || (active && supervisor_state.restore_failed.load(Ordering::Acquire)),
-                );
                 let restored_mon = if active {
                     0
                 } else {
@@ -689,6 +1074,8 @@ impl RemoteWardHost {
                     .target_monitor_index
                     .store(restored_mon, Ordering::SeqCst);
                 current_monitor = restored_mon;
+                capture_backoff.reset();
+                failed_switch = None;
                 capture_paused.store(false, Ordering::SeqCst);
 
                 let private_target = virtual_display.lock().active_target();
@@ -733,11 +1120,30 @@ impl RemoteWardHost {
                 }
             } else if let Some(req) = pending_privacy {
                 if req.session_id == active_sid_now && active_sid_now != 0 {
+                    let still_current = {
+                        let _guard = supervisor_state.session_lifecycle_lock.lock();
+                        if supervisor_state.session_id.load(Ordering::Acquire) == req.session_id {
+                            capture_paused.store(true, Ordering::Release);
+                            if supervisor_state
+                                .capture_primed
+                                .swap(false, Ordering::AcqRel)
+                            {
+                                supervisor_injector.release_all();
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !still_current {
+                        continue;
+                    }
                     if req.enabled && !virtual_display.lock().is_virtual_active() {
                         saved_physical_monitor = current_monitor;
                     }
 
-                    pause_capture();
+                    await_refresh(&mut refresh_task).await;
+                    refresh_retry_at = None;
                     reset_video(&video).await;
                     stop_capture_blocking(capture_session.take()).await;
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -757,11 +1163,9 @@ impl RemoteWardHost {
 
                     if switch_res.is_ok() {
                         desktop.switched(req);
-                        if req.enabled {
-                            desktop
-                                .restore(supervisor_state.clone(), req.session_id)
-                                .await;
-                        }
+                        desktop
+                            .restore(supervisor_state.clone(), req.session_id)
+                            .await;
                         supervisor_state
                             .restore_failed
                             .store(false, Ordering::Release);
@@ -786,6 +1190,15 @@ impl RemoteWardHost {
                             supervisor_state
                                 .privacy_display_enabled
                                 .store(still_virtual, Ordering::SeqCst);
+                            if !still_virtual {
+                                desktop.switched(PrivacyDisplayRequest {
+                                    enabled: false,
+                                    ..req
+                                });
+                                desktop
+                                    .restore(supervisor_state.clone(), req.session_id)
+                                    .await;
+                            }
                             let mon = if still_virtual {
                                 0
                             } else {
@@ -800,6 +1213,8 @@ impl RemoteWardHost {
                         .target_monitor_index
                         .store(target_mon, Ordering::SeqCst);
                     current_monitor = target_mon;
+                    capture_backoff.reset();
+                    failed_switch = None;
                     capture_paused.store(false, Ordering::SeqCst);
 
                     let private_target = virtual_display.lock().active_target();
@@ -879,11 +1294,11 @@ impl RemoteWardHost {
                     .as_ref()
                     .is_some_and(ScreenCaptureSession::is_closed)
             {
+                let alive_for = last_capture_started_at.elapsed();
                 let was_wgc = capture_session
                     .as_ref()
                     .is_some_and(|s| s.backend == CaptureBackend::Wgc);
-                let force_dxgi =
-                    was_wgc && last_capture_started_at.elapsed() < Duration::from_secs(3);
+                let force_dxgi = was_wgc && alive_for < Duration::from_secs(3);
                 tracing::warn!(
                     "Сессия захвата экрана закрыта (on_closed). Перезапуск на мониторе #{} (force_dxgi={})...",
                     current_monitor,
@@ -891,19 +1306,27 @@ impl RemoteWardHost {
                 );
 
                 pause_capture();
+                await_refresh(&mut refresh_task).await;
+                refresh_retry_at = None;
                 reset_video(&video).await;
                 stop_capture_blocking(capture_session.take()).await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 capture_paused.store(false, Ordering::SeqCst);
 
-                if !was_wgc {
-                    if let Some(deadline) =
-                        dxgi_retry_deadline(last_capture_started_at, Instant::now())
-                    {
-                        capture_dead = true;
-                        next_capture_retry = deadline;
-                        continue;
-                    }
+                let allow_immediate_dxgi = was_wgc && force_dxgi && capture_backoff.failures == 0;
+                if !allow_immediate_dxgi {
+                    let now = Instant::now();
+                    let backoff_delay = capture_backoff.note_failure(alive_for);
+                    let deadline = if !was_wgc {
+                        dxgi_retry_deadline(last_capture_started_at, now)
+                            .unwrap_or(now)
+                            .max(now + backoff_delay)
+                    } else {
+                        now + backoff_delay
+                    };
+                    capture_dead = true;
+                    next_capture_retry = deadline;
+                    continue;
                 }
                 current_monitor = resolve_physical_monitor_index(current_monitor).await;
                 supervisor_state
@@ -953,7 +1376,7 @@ impl RemoteWardHost {
                             e
                         );
                         capture_dead = true;
-                        next_capture_retry = Instant::now() + Duration::from_secs(1);
+                        next_capture_retry = Instant::now() + capture_backoff.note_open_failure();
                     }
                 }
             }
@@ -970,6 +1393,14 @@ impl RemoteWardHost {
                 continue;
             }
             if target_monitor != current_monitor || target_cursor != current_cursor {
+                if should_skip_failed_switch(
+                    failed_switch,
+                    target_monitor,
+                    target_cursor,
+                    Instant::now(),
+                ) {
+                    continue;
+                }
                 tracing::info!(
                     "Динамическое переключение источника захвата: монитор #{} -> #{}, аппаратный курсор клиента: {} -> {}",
                     current_monitor, target_monitor, current_cursor, target_cursor
@@ -977,6 +1408,8 @@ impl RemoteWardHost {
                 // Сначала приостанавливаем обработку кадров и сбрасываем кодировщик, пока D3D11 устройство и
                 // текстуры активной сессии захвата ещё живы (иначе nvEncUnregisterResource попадёт на освобождённые ресурсы)
                 pause_capture();
+                await_refresh(&mut refresh_task).await;
+                refresh_retry_at = None;
                 reset_video(&video).await;
                 stop_capture_blocking(capture_session.take()).await;
 
@@ -1018,6 +1451,7 @@ impl RemoteWardHost {
                         .await;
                         current_monitor = target_monitor;
                         current_cursor = target_cursor;
+                        failed_switch = None;
                         capture_dead = false;
                         last_capture_started_at = Instant::now();
                         supervisor_state
@@ -1046,7 +1480,9 @@ impl RemoteWardHost {
                                 height,
                             };
                             if let Ok(ack_pkt) = ack.to_packet() {
-                                let _ = control_socket_ack.send_to(&ack_pkt, target_addr).await;
+                                let _ = control_socket_ack
+                                    .send_session(active_sid, &ack_pkt, target_addr)
+                                    .await;
                             }
                         }
 
@@ -1054,14 +1490,25 @@ impl RemoteWardHost {
                     }
                     Err(e) => {
                         tracing::warn!(
-                            "Не удалось переключить монитор на #{}: {:?}. Возврат к монитору #{}",
+                            "Не удалось переключить захват (монитор #{}, аппаратный курсор: {}): {:?}. Возврат к монитору #{} (аппаратный курсор: {})",
                             target_monitor,
+                            target_cursor,
                             e,
-                            current_monitor
+                            current_monitor,
+                            current_cursor
                         );
-                        supervisor_state
-                            .target_monitor_index
-                            .store(current_monitor, Ordering::Relaxed);
+                        rollback_capture_target(
+                            &supervisor_state,
+                            target_monitor,
+                            target_cursor,
+                            current_monitor,
+                            current_cursor,
+                        );
+                        failed_switch = Some((
+                            target_monitor,
+                            target_cursor,
+                            Instant::now() + Duration::from_millis(500),
+                        ));
                         match start_capture_blocking(
                             current_monitor,
                             private_target,
@@ -1086,6 +1533,9 @@ impl RemoteWardHost {
                                     fallback_session.height,
                                 )
                                 .await;
+                                supervisor_state
+                                    .force_keyframe
+                                    .store(true, Ordering::SeqCst);
                                 capture_dead = false;
                                 last_capture_started_at = Instant::now();
                                 capture_session = Some(fallback_session);
@@ -1097,7 +1547,8 @@ impl RemoteWardHost {
                                     fallback_err
                                 );
                                 capture_dead = true;
-                                next_capture_retry = Instant::now() + Duration::from_secs(1);
+                                next_capture_retry =
+                                    Instant::now() + capture_backoff.note_open_failure();
                                 capture_session = None;
                             }
                         }
@@ -1152,7 +1603,7 @@ impl RemoteWardHost {
                             current_monitor,
                             e
                         );
-                        next_capture_retry = Instant::now() + Duration::from_secs(2);
+                        next_capture_retry = Instant::now() + capture_backoff.note_open_failure();
                     }
                 }
             }
@@ -1167,15 +1618,18 @@ impl RemoteWardHost {
             if let Ok(packet) = notice.to_packet() {
                 let _ = tokio::time::timeout(
                     Duration::from_millis(100),
-                    control_socket_ack.send_to(&packet, addr),
+                    control_socket_ack.send_session(sid, &packet, addr),
                 )
                 .await;
             }
         }
+        control_socket_ack.clear_active();
+        control_socket_ack.clear_confirmed();
         self.input_injector.release_all();
         // Явный порядок остановки: сначала запрещаем создание новых сессий кодирования и уничтожаем
         // текущий кодировщик ДО остановки capture_session (чтобы не зависеть от обратного порядка Drop).
         capture_paused.store(true, Ordering::SeqCst);
+        await_refresh(&mut refresh_task).await;
         reset_video(&video).await;
         stop_capture_blocking(capture_session.take()).await;
         if virtual_display.lock().is_virtual_active() {
@@ -1209,6 +1663,29 @@ impl RemoteWardHost {
         tracing::info!("Сервер Remote-Ward успешно остановлен.");
 
         Ok(())
+    }
+}
+
+async fn await_refresh(task: &mut Option<tokio::task::JoinHandle<Option<Duration>>>) {
+    if let Some(handle) = task.take() {
+        let _ = handle.await;
+    }
+}
+
+async fn idle_video(video: &Arc<Mutex<Pipeline>>, state: &Arc<ServerState>) {
+    let video = Arc::clone(video);
+    let state = Arc::clone(state);
+    if let Err(e) = tokio::task::spawn_blocking(move || {
+        let Some(mut slot) = video.try_lock() else {
+            return;
+        };
+        if state.session_id.load(Ordering::Acquire) == 0 && slot.codec().is_some() {
+            slot.idle();
+        }
+    })
+    .await
+    {
+        tracing::error!(%e, "encoder idle");
     }
 }
 
@@ -1301,7 +1778,7 @@ async fn send_privacy_ack(
         error,
     };
     if let Ok(pkt) = ack.to_packet() {
-        let _ = socket.send_to(&pkt, target_addr).await;
+        let _ = socket.send_session(session_id, &pkt, target_addr).await;
     }
 }
 

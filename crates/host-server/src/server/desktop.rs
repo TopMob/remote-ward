@@ -13,17 +13,21 @@ struct Window {
 }
 
 impl Window {
-    fn minimized(&self) -> Option<HWND> {
+    fn alive_visible(&self) -> bool {
         let hwnd = HWND(self.handle as _);
         let mut pid = 0;
         // SAFETY: Revalidate the borrowed handle before using it after a disconnect.
         unsafe {
-            (GetWindowThreadProcessId(hwnd, Some(&mut pid)) == self.thread
+            GetWindowThreadProcessId(hwnd, Some(&mut pid)) == self.thread
                 && pid == self.pid
                 && IsWindowVisible(hwnd).as_bool()
-                && IsIconic(hwnd).as_bool())
-            .then_some(hwnd)
         }
+    }
+
+    fn minimized(&self) -> Option<HWND> {
+        let hwnd = HWND(self.handle as _);
+        // SAFETY: Revalidate the borrowed handle and confirm it is still iconic.
+        (self.alive_visible() && unsafe { IsIconic(hwnd).as_bool() }).then_some(hwnd)
     }
 }
 
@@ -69,7 +73,7 @@ fn minimize() -> Vec<Window> {
     while Instant::now() < deadline && windows.iter().any(|w| w.minimized().is_none()) {
         std::thread::sleep(Duration::from_millis(10));
     }
-    windows.retain(|w| w.minimized().is_some());
+    windows.retain(Window::alive_visible);
     windows
 }
 
@@ -83,9 +87,6 @@ pub(super) struct Desktop {
 impl Desktop {
     pub(super) fn switched(&mut self, req: PrivacyDisplayRequest) {
         self.display = req.enabled.then_some(req);
-        if !req.enabled {
-            self.hidden = None;
-        }
     }
 
     pub(super) async fn hide(&mut self, state: Arc<ServerState>) {
@@ -115,12 +116,13 @@ impl Desktop {
     }
 
     pub(super) async fn restore(&mut self, state: Arc<ServerState>, sid: u64) {
+        let require_session = self.display.is_some();
         let Some(windows) = self.hidden.take() else {
             return;
         };
         match tokio::task::spawn_blocking(move || {
             let _guard = state.session_lifecycle_lock.lock();
-            if state.session_id.load(Ordering::Acquire) != sid {
+            if require_session && state.session_id.load(Ordering::Acquire) != sid {
                 return Some(windows);
             }
             for w in windows.iter().rev() {
@@ -183,4 +185,27 @@ async fn reconnect_requires_hidden_windows_and_resumes_once_per_session() {
         ..req
     });
     assert!(desktop.reconnect(5).is_none());
+}
+
+#[tokio::test]
+async fn disabling_privacy_display_retains_hidden_windows_until_restored() {
+    let state = RemoteWardHost::new(HostConfig::default()).state();
+    let mut desktop = Desktop::default();
+    let req = PrivacyDisplayRequest {
+        session_id: 7,
+        enabled: true,
+        width: 1920,
+        height: 1080,
+        refresh_rate: 60,
+    };
+    desktop.switched(req);
+    desktop.hidden = Some(Vec::new());
+    desktop.switched(PrivacyDisplayRequest {
+        enabled: false,
+        ..req
+    });
+    assert!(desktop.hidden.is_some());
+    assert!(desktop.reconnect(8).is_none());
+    desktop.restore(state, 999).await;
+    assert!(desktop.hidden.is_none());
 }

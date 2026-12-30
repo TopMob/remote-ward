@@ -15,8 +15,13 @@ use std::{
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
-    UI::WindowsAndMessaging::*,
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        Threading::{
+            GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        },
+    },
+    UI::{Input::KeyboardAndMouse::VK_LCONTROL, WindowsAndMessaging::*},
 };
 use winit::keyboard::KeyCode;
 
@@ -36,15 +41,57 @@ pub(crate) struct Report {
     pub failed_send: u64,
 }
 
+const ALTGR_SYNTHETIC_LCTRL_SCAN: u32 = 0x21d;
+const ACTIVE_TIMER_MS: u32 = 100;
+const IDLE_TIMER_MS: u32 = 500;
+
+#[derive(Clone, Copy)]
+struct ForwardOutcome {
+    #[cfg(test)]
+    handled: bool,
+    suppress: bool,
+    wake: bool,
+}
+
+impl ForwardOutcome {
+    const NONE: Self = Self {
+        #[cfg(test)]
+        handled: false,
+        suppress: false,
+        wake: false,
+    };
+
+    const SUPPRESSED: Self = Self {
+        #[cfg(test)]
+        handled: true,
+        suppress: true,
+        wake: false,
+    };
+
+    const fn handled(suppress: bool, wake: bool) -> Self {
+        Self {
+            #[cfg(test)]
+            handled: true,
+            suppress,
+            wake,
+        }
+    }
+}
+
 struct Route {
     menu: Binding,
     monitor: Binding,
 
     monitor_held: bool,
+    monitor_from_hook: bool,
+    menu_held: bool,
+    menu_from_hook: bool,
+    fake_lctrl_down: bool,
     #[cfg(test)]
     report: Report,
     tx: Option<InputSender>,
     down: [[bool; 256]; 2],
+    hook_down: [[bool; 256]; 2],
 }
 
 impl Default for Route {
@@ -56,8 +103,13 @@ impl Default for Route {
             monitor: crate::config::AppConfig::default().monitor(),
 
             monitor_held: false,
+            monitor_from_hook: false,
+            menu_held: false,
+            menu_from_hook: false,
+            fake_lctrl_down: false,
             tx: None,
             down: [[false; 256]; 2],
+            hook_down: [[false; 256]; 2],
         }
     }
 }
@@ -68,8 +120,9 @@ impl Route {
         focused: bool,
         key: &KBDLLHOOKSTRUCT,
         is_down: bool,
+        pending_hud: bool,
         capture: &Capture,
-    ) -> bool {
+    ) -> ForwardOutcome {
         #[cfg(test)]
         {
             self.report.received += 1;
@@ -79,7 +132,7 @@ impl Route {
             {
                 self.report.focus_rejected += 1;
             }
-            return false;
+            return ForwardOutcome::NONE;
         }
         if key.flags.contains(LLKHF_INJECTED)
             || key.flags.contains(LLKHF_LOWER_IL_INJECTED)
@@ -89,7 +142,28 @@ impl Route {
             {
                 self.report.filtered += 1;
             }
-            return false;
+            return ForwardOutcome::NONE;
+        }
+        if key.scanCode == ALTGR_SYNTHETIC_LCTRL_SCAN && key.vkCode == u32::from(VK_LCONTROL.0) {
+            if is_down {
+                if pending_hud {
+                    return ForwardOutcome::NONE;
+                }
+                self.fake_lctrl_down = true;
+                #[cfg(test)]
+                {
+                    self.report.suppressed += 1;
+                }
+                return ForwardOutcome::SUPPRESSED;
+            }
+            if std::mem::take(&mut self.fake_lctrl_down) {
+                #[cfg(test)]
+                {
+                    self.report.suppressed += 1;
+                }
+                return ForwardOutcome::SUPPRESSED;
+            }
+            return ForwardOutcome::NONE;
         }
         let scan = match key.scanCode {
             0 | 0xe0 | 0xe1 | 256.. => {
@@ -97,58 +171,131 @@ impl Route {
                 {
                     self.report.invalid += 1;
                 }
-                return false;
+                return ForwardOutcome::NONE;
             }
             code => code as u16,
         };
         let extended = key.flags.contains(LLKHF_EXTENDED);
-        let handled = self.forward(scan, extended, is_down, capture);
+        let outcome = if pending_hud {
+            self.pending_hud_event(scan, extended, is_down, true)
+        } else {
+            self.forward(scan, extended, is_down, true, capture)
+        };
         #[cfg(test)]
-        if handled {
+        if outcome.suppress {
             self.report.suppressed += 1;
         }
-        handled
+        outcome
     }
 
-    // Both paths share a single pressed set, so a release arriving through the
-    // other path still balances a press. Only the hook can suppress Windows.
-    fn forward(&mut self, scan: u16, extended: bool, is_down: bool, capture: &Capture) -> bool {
+    fn pending_hud_event(
+        &mut self,
+        scan: u16,
+        extended: bool,
+        is_down: bool,
+        from_hook: bool,
+    ) -> ForwardOutcome {
+        if keycode_to_scancode(self.menu.key) == Some((scan, extended)) && self.menu_held {
+            let suppress = if is_down {
+                from_hook && self.menu_from_hook
+            } else {
+                self.menu_held = false;
+                from_hook && std::mem::take(&mut self.menu_from_hook)
+            };
+            return ForwardOutcome::handled(suppress, false);
+        }
+        if keycode_to_scancode(self.monitor.key) == Some((scan, extended)) && self.monitor_held {
+            let suppress = if is_down {
+                from_hook && self.monitor_from_hook
+            } else {
+                self.monitor_held = false;
+                from_hook && std::mem::take(&mut self.monitor_from_hook)
+            };
+            return ForwardOutcome::handled(suppress, false);
+        }
+        if is_down {
+            return ForwardOutcome::NONE;
+        }
         let Some(&held) = self.down[extended as usize].get(scan as usize) else {
-            return false;
+            return ForwardOutcome::NONE;
+        };
+        if !held {
+            return ForwardOutcome::NONE;
+        }
+        let Some(tx) = &self.tx else {
+            return ForwardOutcome::NONE;
+        };
+        if tx
+            .send(InputEvent::keyboard(scan, false, extended))
+            .is_err()
+        {
+            #[cfg(test)]
+            {
+                self.report.failed_send += 1;
+            }
+            return ForwardOutcome::NONE;
+        }
+        self.down[extended as usize][scan as usize] = false;
+        let was_from_hook = std::mem::take(&mut self.hook_down[extended as usize][scan as usize]);
+        ForwardOutcome::handled(from_hook && was_from_hook, false)
+    }
+
+    // Both paths share a single pressed set so a release arriving through the
+    // other path still balances a press. Only suppress a key-up in the hook
+    // when the matching key-down was suppressed by the hook.
+    fn forward(
+        &mut self,
+        scan: u16,
+        extended: bool,
+        is_down: bool,
+        from_hook: bool,
+        capture: &Capture,
+    ) -> ForwardOutcome {
+        let Some(&held) = self.down[extended as usize].get(scan as usize) else {
+            return ForwardOutcome::NONE;
         };
         let monitor_key = keycode_to_scancode(self.monitor.key) == Some((scan, extended));
         if monitor_key && self.monitor_held {
-            self.monitor_held = is_down;
-            return true;
+            let suppress = if is_down {
+                from_hook && self.monitor_from_hook
+            } else {
+                self.monitor_held = false;
+                from_hook && std::mem::take(&mut self.monitor_from_hook)
+            };
+            return ForwardOutcome::handled(suppress, false);
         }
         if !is_down && !held {
-            return false;
+            return ForwardOutcome::NONE;
         }
         let ctrl = self.down[0][0x1d] || self.down[1][0x1d];
         let shift = self.down[0][0x2a] || self.down[0][0x36];
         let alt = self.down[0][0x38] || self.down[1][0x38];
         let win = self.down[1][0x5b] || self.down[1][0x5c];
-        if (scan, extended) == (0x53, true) && ctrl && alt && !held {
-            return false;
+        if scan == 0x53 && ctrl && alt && !held {
+            return ForwardOutcome::NONE;
         }
         let matches_mods = |b: Binding| !win && (ctrl, shift, alt) == (b.ctrl, b.shift, b.alt);
         if is_down && !held {
             if monitor_key && matches_mods(self.monitor) {
                 capture.monitor_pending.store(true, Ordering::Release);
-                capture.wake();
                 self.monitor_held = true;
-                return true;
+                self.monitor_from_hook = from_hook;
+                return ForwardOutcome::handled(from_hook, true);
             }
             if keycode_to_scancode(self.menu.key) == Some((scan, extended))
                 && matches_mods(self.menu)
             {
                 capture.open_hud.store(true, Ordering::Release);
-                capture.wake();
-                return true;
+                self.menu_held = true;
+                self.menu_from_hook = from_hook;
+                return ForwardOutcome::handled(from_hook, true);
             }
         }
+        if is_down && held && from_hook && !self.hook_down[extended as usize][scan as usize] {
+            return ForwardOutcome::NONE;
+        }
         let Some(tx) = &self.tx else {
-            return false;
+            return ForwardOutcome::NONE;
         };
         if tx
             .send(InputEvent::keyboard(scan, is_down, extended))
@@ -158,7 +305,7 @@ impl Route {
             {
                 self.report.failed_send += 1;
             }
-            return false;
+            return ForwardOutcome::NONE;
         }
         #[cfg(test)]
         if is_down && !held {
@@ -169,13 +316,30 @@ impl Route {
                 _ => {}
             }
         }
-        self.down[extended as usize][scan as usize] = is_down;
-        true
+        let suppress = if is_down {
+            if !held {
+                self.down[extended as usize][scan as usize] = true;
+                self.hook_down[extended as usize][scan as usize] = from_hook;
+            }
+            from_hook && self.hook_down[extended as usize][scan as usize]
+        } else {
+            self.down[extended as usize][scan as usize] = false;
+            let was_from_hook =
+                std::mem::take(&mut self.hook_down[extended as usize][scan as usize]);
+            from_hook && was_from_hook
+        };
+        ForwardOutcome::handled(suppress, false)
     }
 
     fn release(&mut self) {
         self.monitor_held = false;
+        self.monitor_from_hook = false;
+        self.menu_held = false;
+        self.menu_from_hook = false;
+        self.fake_lctrl_down = false;
+        self.hook_down = [[false; 256]; 2];
         let Some(tx) = self.tx.take() else {
+            self.down = [[false; 256]; 2];
             return;
         };
         for (extended, keys) in self.down.iter_mut().enumerate() {
@@ -223,6 +387,10 @@ impl Capture {
         let mut route = self.route.lock();
         route.menu = cfg.menu();
         route.monitor = cfg.monitor();
+        route.monitor_held = false;
+        route.monitor_from_hook = false;
+        route.menu_held = false;
+        route.menu_from_hook = false;
     }
 
     pub(super) fn take_monitor(&self) -> bool {
@@ -272,45 +440,55 @@ impl Capture {
     }
 
     pub(super) fn window_key(&self, code: KeyCode, down: bool, repeat: bool) {
-        if !self.active() {
+        if !self.enabled.load(Ordering::Acquire) {
             return;
         }
         let Some((scan, extended)) = keycode_to_scancode(code) else {
             return;
         };
-        if down && !repeat {
-            self.window_presses.fetch_add(1, Ordering::Relaxed);
-        }
-        let mut route = self.route.lock();
-        #[cfg(test)]
-        if down
-            && !repeat
-            && matches!(
-                code,
-                KeyCode::SuperLeft | KeyCode::SuperRight | KeyCode::AltLeft | KeyCode::AltRight
-            )
-        {
-            route.report.missed += 1;
-        }
-        // Win delivered to winit already belongs to the local shell.
-        if down && matches!(code, KeyCode::SuperLeft | KeyCode::SuperRight) {
-            return;
-        }
-        if repeat
-            && !route.down[extended as usize]
-                .get(scan as usize)
-                .copied()
-                .unwrap_or(false)
-        {
-            return;
-        }
-        let _forwarded = route.forward(scan, extended, down, self);
-        #[cfg(test)]
-        if _forwarded {
+        let wake = {
+            let mut route = self.route.lock();
+            if !self.enabled.load(Ordering::Acquire) {
+                return;
+            }
+            if self.hud_requested() {
+                let _ = route.pending_hud_event(scan, extended, down, false);
+                return;
+            }
+            if down && !repeat {
+                self.window_presses.fetch_add(1, Ordering::Relaxed);
+            }
             #[cfg(test)]
+            if down
+                && !repeat
+                && matches!(
+                    code,
+                    KeyCode::SuperLeft | KeyCode::SuperRight | KeyCode::AltLeft | KeyCode::AltRight
+                )
             {
+                route.report.missed += 1;
+            }
+            // Win delivered to winit already belongs to the local shell.
+            if down && matches!(code, KeyCode::SuperLeft | KeyCode::SuperRight) {
+                return;
+            }
+            if repeat
+                && !route.down[extended as usize]
+                    .get(scan as usize)
+                    .copied()
+                    .unwrap_or(false)
+            {
+                return;
+            }
+            let outcome = route.forward(scan, extended, down, false, self);
+            #[cfg(test)]
+            if outcome.handled {
                 route.report.fallback += 1;
             }
+            outcome.wake
+        };
+        if wake {
+            self.wake();
         }
     }
 }
@@ -361,6 +539,10 @@ unsafe extern "system" fn callback(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
 }
 
+/// # Safety
+///
+/// When `code == HC_ACTION` and `l.0 != 0`, `l.0` must point to a valid,
+/// initialized `KBDLLHOOKSTRUCT` that remains live for the duration of the call.
 unsafe fn dispatch(
     code: i32,
     w: WPARAM,
@@ -387,7 +569,7 @@ unsafe fn dispatch(
                     ROUTED.fetch_add(1, Ordering::Relaxed);
                 }
                 // Do not inspect keys while the launcher, another app or the HUD owns input.
-                if !capture.active() {
+                if !capture.enabled.load(Ordering::Acquire) {
                     return false;
                 }
                 let focused = foreground() == *window;
@@ -396,12 +578,18 @@ unsafe fn dispatch(
                     capture.busy.fetch_add(1, Ordering::Relaxed);
                     return false;
                 };
-                if !capture.active() {
+                if !capture.enabled.load(Ordering::Acquire) {
                     return false;
                 }
-                // SAFETY: HC_ACTION provides a live KBDLLHOOKSTRUCT until this call returns.
+                let pending_hud = capture.hud_requested();
+                // SAFETY: caller guarantees HC_ACTION provides a live KBDLLHOOKSTRUCT.
                 let key = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
-                route.hook(focused, key, is_down, capture)
+                let outcome = route.hook(focused, key, is_down, pending_hud, capture);
+                drop(route);
+                if outcome.wake {
+                    capture.wake();
+                }
+                outcome.suppress
             })
             .unwrap_or(false)
         {
@@ -428,7 +616,10 @@ impl ShortcutHook {
         let worker = thread::Builder::new()
             .name("rw-shortcuts".into())
             .spawn(move || {
-                ROUTE.set(Some((HWND(address as *mut _), capture.clone())));
+                ROUTE.set(Some((
+                    HWND(std::ptr::without_provenance_mut(address)),
+                    capture.clone(),
+                )));
                 let result = pump(&active, &id, &capture);
                 #[cfg(test)]
                 capture.installed.store(false, Ordering::Release);
@@ -518,14 +709,16 @@ impl HookHealth {
     fn needs_repair(&mut self, now: Instant, active: bool, callbacks: u64, presses: u64) -> bool {
         let new_presses = presses.saturating_sub(self.previous_presses);
         let silent = callbacks == self.previous_callbacks;
+        let reset_presses = presses < self.previous_presses;
         self.previous_callbacks = callbacks;
         self.previous_presses = presses;
-        if !active || !silent {
+        if !silent || reset_presses {
             self.misses = 0;
             return false;
         }
         self.misses = self.misses.saturating_add(new_presses);
-        if self.misses < 2
+        if !active
+            || self.misses < 2
             || self
                 .last_attempt
                 .is_some_and(|t| now.duration_since(t).as_secs() < 3)
@@ -540,6 +733,12 @@ impl HookHealth {
 
 fn pump(active: &AtomicBool, id: &AtomicU32, capture: &Capture) -> windows::core::Result<()> {
     let mut msg = MSG::default();
+    // SAFETY: applies a standard priority level to this dedicated hook thread.
+    if let Err(error) =
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) }
+    {
+        tracing::warn!(%error, "Failed to raise shortcut worker thread priority");
+    }
     // SAFETY: initialize this thread's message queue before publishing its ID. msg is writable.
     unsafe {
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
@@ -549,9 +748,14 @@ fn pump(active: &AtomicBool, id: &AtomicU32, capture: &Capture) -> windows::core
     if !active.load(Ordering::SeqCst) {
         return Ok(());
     }
+    let mut timer_ms = if capture.active() {
+        ACTIVE_TIMER_MS
+    } else {
+        IDLE_TIMER_MS
+    };
     // SAFETY: a thread-local timer without a window or callback only posts WM_TIMER.
     // It wakes GetMessage if posting WM_NULL fails during shutdown.
-    let timer = unsafe { SetTimer(None, 0, 100, None) };
+    let timer = unsafe { SetTimer(None, 0, timer_ms, None) };
     if timer == 0 {
         return Err(windows::core::Error::from_win32());
     }
@@ -573,10 +777,22 @@ fn pump(active: &AtomicBool, id: &AtomicU32, capture: &Capture) -> windows::core
             -1 => return Err(windows::core::Error::from_win32()),
             0 => break,
             _ if msg.message == WM_TIMER && msg.wParam.0 == timer => {
+                let active_capture = capture.active();
+                let desired_ms = if active_capture {
+                    ACTIVE_TIMER_MS
+                } else {
+                    IDLE_TIMER_MS
+                };
+                if desired_ms != timer_ms {
+                    // SAFETY: updates the interval of this worker's existing null-HWND timer.
+                    if unsafe { SetTimer(None, timer, desired_ms, None) } != 0 {
+                        timer_ms = desired_ms;
+                    }
+                }
                 let now = Instant::now();
                 if health.needs_repair(
                     now,
-                    capture.active(),
+                    active_capture,
                     CALLBACKS.load(Ordering::Relaxed),
                     capture.window_presses.load(Ordering::Relaxed),
                 ) {
@@ -665,9 +881,12 @@ mod tests {
         assert!(!h.needs_repair(now, true, 1, 6));
         let later = now + std::time::Duration::from_secs(4);
         assert!(!h.needs_repair(later, true, 1, 7));
-        assert!(!h.needs_repair(later, false, 1, 9));
-        assert!(!h.needs_repair(later, true, 1, 9));
-        assert!(h.needs_repair(later, true, 1, 11));
+        assert!(!h.needs_repair(later, false, 1, 8));
+        assert!(h.needs_repair(later, true, 1, 8));
+        let reset = later + std::time::Duration::from_secs(4);
+        assert!(!h.needs_repair(reset, false, 1, 0));
+        assert!(!h.needs_repair(reset, true, 1, 1));
+        assert!(h.needs_repair(reset, true, 1, 2));
     }
 
     #[test]
@@ -926,7 +1145,9 @@ mod tests {
         capture.window_key(KeyCode::AltLeft, true, false);
         assert_eq!(invoke(WM_SYSKEYDOWN, key(0xf, LLKHF_ALTDOWN)), LRESULT(1));
         capture.window_key(KeyCode::Tab, false, false);
-        assert_eq!(invoke(WM_SYSKEYUP, key(0x38, LLKHF_UP)), LRESULT(1));
+        // AltLeft press arrived through the window path, so the hook forwards
+        // the release to the remote host without swallowing it locally.
+        assert_eq!(invoke(WM_SYSKEYUP, key(0x38, LLKHF_UP)), LRESULT(0));
         capture.pause();
         for (code, down) in [(0x38, true), (0xf, true), (0xf, false), (0x38, false)] {
             assert_eq!(
@@ -938,8 +1159,130 @@ mod tests {
         let r = capture.route.lock().report;
         assert_eq!(
             (r.missed, r.fallback, r.alt_tab, r.suppressed),
-            (1, 2, 1, 2)
+            (1, 2, 1, 1)
         );
+    }
+
+    #[test]
+    fn leaked_modifier_down_never_suppresses_repeat_or_release() {
+        let (capture, mut rx) = setup();
+        let guard = capture.route.lock();
+        assert_eq!(
+            invoke(WM_KEYDOWN, key(0x1d, KBDLLHOOKSTRUCT_FLAGS(0))),
+            LRESULT(0)
+        );
+        drop(guard);
+        capture.window_key(KeyCode::ControlLeft, true, false);
+        assert_eq!(
+            invoke(WM_KEYDOWN, key(0x1d, KBDLLHOOKSTRUCT_FLAGS(0))),
+            LRESULT(0)
+        );
+        assert_eq!(invoke(WM_KEYUP, key(0x1d, LLKHF_UP)), LRESULT(0));
+        capture.window_key(KeyCode::ControlLeft, false, false);
+        for down in [true, false] {
+            assert_eq!(
+                rx.try_recv().unwrap().1,
+                InputEvent::keyboard(0x1d, down, false)
+            );
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(capture.busy.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn alt_tab_focus_loss_releases_remote_modifiers_and_ignores_stale_up() {
+        let (capture, mut rx) = setup();
+        assert_eq!(
+            invoke(WM_SYSKEYDOWN, key(0x38, KBDLLHOOKSTRUCT_FLAGS(0))),
+            LRESULT(1)
+        );
+        assert_eq!(invoke(WM_SYSKEYDOWN, key(0x0f, LLKHF_ALTDOWN)), LRESULT(1));
+        capture.pause();
+        assert_eq!(
+            invoke(WM_SYSKEYUP, key(0x0f, LLKHF_ALTDOWN | LLKHF_UP)),
+            LRESULT(0)
+        );
+        assert_eq!(invoke(WM_SYSKEYUP, key(0x38, LLKHF_UP)), LRESULT(0));
+        for (scan, down) in [(0x38, true), (0x0f, true), (0x0f, false), (0x38, false)] {
+            assert_eq!(
+                rx.try_recv().unwrap().1,
+                InputEvent::keyboard(scan, down, false)
+            );
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn pending_hud_keeps_menu_held_and_balances_modifier_releases() {
+        let (capture, mut rx) = setup();
+        let plain = KBDLLHOOKSTRUCT_FLAGS(0);
+        assert_eq!(invoke(WM_KEYDOWN, key(0x1d, plain)), LRESULT(1));
+        assert_eq!(invoke(WM_KEYDOWN, key(0x2a, plain)), LRESULT(1));
+        assert_eq!(invoke(WM_KEYDOWN, key(0x18, plain)), LRESULT(1));
+        assert!(capture.hud_requested());
+        assert_eq!(invoke(WM_KEYDOWN, key(0x18, plain)), LRESULT(1));
+        assert_eq!(invoke(WM_KEYUP, key(0x18, LLKHF_UP)), LRESULT(1));
+        assert_eq!(invoke(WM_KEYDOWN, key(0x20, plain)), LRESULT(0));
+        assert_eq!(invoke(WM_KEYUP, key(0x2a, LLKHF_UP)), LRESULT(1));
+        assert_eq!(invoke(WM_KEYUP, key(0x1d, LLKHF_UP)), LRESULT(1));
+        capture.pause();
+        for (scan, down) in [(0x1d, true), (0x2a, true), (0x2a, false), (0x1d, false)] {
+            assert_eq!(
+                rx.try_recv().unwrap().1,
+                InputEvent::keyboard(scan, down, false)
+            );
+        }
+        assert!(rx.try_recv().is_err());
+        let (tx, mut rx2) = InputSender::channel();
+        capture.resume(&tx);
+        capture.window_key(KeyCode::F8, true, false);
+        assert!(capture.take_monitor());
+        capture.configure(&crate::config::AppConfig::default());
+        assert_eq!(invoke(WM_KEYDOWN, key(0x42, plain)), LRESULT(1));
+        assert!(capture.take_monitor());
+        assert!(rx2.try_recv().is_err());
+    }
+
+    #[test]
+    fn altgr_synthetic_left_ctrl_is_suppressed_without_affecting_physical_ctrl() {
+        let (capture, mut rx) = setup();
+        let fake_ctrl = |flags| KBDLLHOOKSTRUCT {
+            vkCode: u32::from(VK_LCONTROL.0),
+            scanCode: ALTGR_SYNTHETIC_LCTRL_SCAN,
+            flags,
+            ..Default::default()
+        };
+        assert_eq!(invoke(WM_KEYUP, fake_ctrl(LLKHF_UP)), LRESULT(0));
+        assert_eq!(
+            invoke(WM_KEYDOWN, fake_ctrl(KBDLLHOOKSTRUCT_FLAGS(0))),
+            LRESULT(1)
+        );
+        assert_eq!(invoke(WM_KEYDOWN, key(0x38, LLKHF_EXTENDED)), LRESULT(1));
+        assert_eq!(invoke(WM_KEYDOWN, key(0x53, LLKHF_EXTENDED)), LRESULT(1));
+        assert_eq!(
+            invoke(WM_KEYUP, key(0x53, LLKHF_EXTENDED | LLKHF_UP)),
+            LRESULT(1)
+        );
+        assert_eq!(invoke(WM_KEYUP, fake_ctrl(LLKHF_UP)), LRESULT(1));
+        assert_eq!(
+            invoke(WM_KEYUP, key(0x38, LLKHF_EXTENDED | LLKHF_UP)),
+            LRESULT(1)
+        );
+        for (scan, ext, down) in [
+            (0x38, true, true),
+            (0x53, true, true),
+            (0x53, true, false),
+            (0x38, true, false),
+        ] {
+            assert_eq!(
+                rx.try_recv().unwrap().1,
+                InputEvent::keyboard(scan, down, ext)
+            );
+        }
+        assert!(rx.try_recv().is_err());
+        let r = capture.route.lock().report;
+        assert_eq!(r.invalid, 0);
+        assert_eq!(r.suppressed, 6);
     }
 
     #[test]
@@ -967,8 +1310,10 @@ mod tests {
                 InputEvent::keyboard(scan as u16, true, true)
             );
         }
-        for msg in [WM_KEYDOWN, WM_KEYUP] {
-            assert_eq!(invoke(msg, key(0x53, LLKHF_EXTENDED)), LRESULT(0));
+        for flags in [LLKHF_EXTENDED, KBDLLHOOKSTRUCT_FLAGS(0)] {
+            for msg in [WM_KEYDOWN, WM_KEYUP] {
+                assert_eq!(invoke(msg, key(0x53, flags)), LRESULT(0));
+            }
         }
         assert!(rx.try_recv().is_err());
     }

@@ -84,6 +84,18 @@ pub fn keycode_to_scancode(key: KeyCode) -> Option<(u16, bool)> {
         KeyCode::F10 => Some((0x44, false)),
         KeyCode::F11 => Some((0x57, false)),
         KeyCode::F12 => Some((0x58, false)),
+        KeyCode::F13 => Some((0x64, false)),
+        KeyCode::F14 => Some((0x65, false)),
+        KeyCode::F15 => Some((0x66, false)),
+        KeyCode::F16 => Some((0x67, false)),
+        KeyCode::F17 => Some((0x68, false)),
+        KeyCode::F18 => Some((0x69, false)),
+        KeyCode::F19 => Some((0x6A, false)),
+        KeyCode::F20 => Some((0x6B, false)),
+        KeyCode::F21 => Some((0x6C, false)),
+        KeyCode::F22 => Some((0x6D, false)),
+        KeyCode::F23 => Some((0x6E, false)),
+        KeyCode::F24 => Some((0x76, false)),
 
         // Знаки препинания и русские буквы (б, ю, ., э, ж, х, ъ, ё, -, =)
         KeyCode::Minus => Some((0x0C, false)),
@@ -94,6 +106,7 @@ pub fn keycode_to_scancode(key: KeyCode) -> Option<(u16, bool)> {
         KeyCode::Quote => Some((0x28, false)),       // э
         KeyCode::Backquote => Some((0x29, false)),   // ё
         KeyCode::Backslash => Some((0x2B, false)),
+        KeyCode::IntlBackslash => Some((0x56, false)),
         KeyCode::Comma => Some((0x33, false)),  // б
         KeyCode::Period => Some((0x34, false)), // ю
         KeyCode::Slash => Some((0x35, false)),  // . / ?
@@ -103,7 +116,8 @@ pub fn keycode_to_scancode(key: KeyCode) -> Option<(u16, bool)> {
         KeyCode::SuperRight => Some((0x5C, true)),
         KeyCode::ContextMenu => Some((0x5D, true)),
         KeyCode::PrintScreen => Some((0x37, true)),
-        KeyCode::Pause => Some((0x45, true)),
+        KeyCode::ScrollLock => Some((0x46, false)),
+        KeyCode::Pause => Some((0x45, false)),
 
         // Numpad
         KeyCode::NumLock => Some((0x45, true)),
@@ -164,5 +178,51 @@ mod tests {
         assert_eq!(keycode_to_scancode(KeyCode::F10), Some((0x44, false)));
         assert_eq!(keycode_to_scancode(KeyCode::F11), Some((0x57, false)));
         assert_eq!(keycode_to_scancode(KeyCode::F12), Some((0x58, false)));
+        assert_eq!(keycode_to_scancode(KeyCode::F13), Some((0x64, false)));
+        assert_eq!(keycode_to_scancode(KeyCode::F23), Some((0x6E, false)));
+        assert_eq!(keycode_to_scancode(KeyCode::F24), Some((0x76, false)));
+    }
+
+    #[test]
+    fn pause_and_numlock_and_extra_keys_map_distinct_scancodes() {
+        assert_eq!(keycode_to_scancode(KeyCode::Pause), Some((0x45, false)));
+        assert_eq!(keycode_to_scancode(KeyCode::NumLock), Some((0x45, true)));
+        assert_ne!(
+            keycode_to_scancode(KeyCode::Pause),
+            keycode_to_scancode(KeyCode::NumLock)
+        );
+        assert_eq!(
+            keycode_to_scancode(KeyCode::ScrollLock),
+            Some((0x46, false))
+        );
+        assert_eq!(
+            keycode_to_scancode(KeyCode::IntlBackslash),
+            Some((0x56, false))
+        );
+        let all = [
+            KeyCode::Pause,
+            KeyCode::NumLock,
+            KeyCode::ScrollLock,
+            KeyCode::IntlBackslash,
+            KeyCode::F12,
+            KeyCode::F13,
+            KeyCode::F14,
+            KeyCode::F15,
+            KeyCode::F16,
+            KeyCode::F17,
+            KeyCode::F18,
+            KeyCode::F19,
+            KeyCode::F20,
+            KeyCode::F21,
+            KeyCode::F22,
+            KeyCode::F23,
+            KeyCode::F24,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for key in all {
+            let mapped = keycode_to_scancode(key).unwrap();
+            assert!(mapped.0 <= 255);
+            assert!(seen.insert(mapped), "duplicate scancode for {key:?}");
+        }
     }
 }

@@ -114,6 +114,43 @@ fn remote_input(focused: bool, overlay: bool, live: bool, relative: bool) -> Opt
 }
 
 #[test]
+fn held_mouse_buttons_deduplicate_and_release_cleanly() {
+    let (tx, mut rx) = InputSender::channel();
+    let mut held = HeldMouseButtons::default();
+    held.forward(&tx, MouseButton::Left, ButtonState::Released);
+    held.forward(&tx, MouseButton::Left, ButtonState::Pressed);
+    held.forward(&tx, MouseButton::Left, ButtonState::Pressed);
+    held.forward(&tx, MouseButton::Right, ButtonState::Pressed);
+    held.release(&tx);
+    held.release(&tx);
+    let mut events = Vec::new();
+    while let Ok((_, ev)) = rx.try_recv() {
+        events.push(ev);
+    }
+    assert_eq!(
+        events,
+        [
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                state: ButtonState::Pressed,
+            },
+            InputEvent::MouseButton {
+                button: MouseButton::Right,
+                state: ButtonState::Pressed,
+            },
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                state: ButtonState::Released,
+            },
+            InputEvent::MouseButton {
+                button: MouseButton::Right,
+                state: ButtonState::Released,
+            },
+        ]
+    );
+}
+
+#[test]
 fn hud_and_recovery_only_restore_capture_to_a_focused_live_session() {
     for relative in [false, true] {
         assert_eq!(remote_input(true, false, true, relative), Some(relative));
@@ -176,6 +213,9 @@ impl RemoteWardClientApp {
         } else {
             self.keyboard.pause();
             self.set_mouse_capture(false);
+            if let Some(ref session) = self.session {
+                self.held_mouse.release(&session.input_tx);
+            }
         }
     }
 

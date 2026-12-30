@@ -8,7 +8,10 @@ pub mod error;
 pub mod session;
 pub mod wgc;
 
-pub use dxgi::{AcquiredFrame, AdapterInfo, DxgiCapturer};
+pub use dxgi::{
+    AcquiredFrame, AdapterInfo, CapturedCursorShape, CursorUpdate, CursorUpdateCallback,
+    DxgiCapturer, MAX_CURSOR_DIM,
+};
 pub use error::CaptureError;
 pub use session::{
     CaptureBackend, OnBackendFrameCallback, ScreenCaptureSession, TimedBackendCallback,

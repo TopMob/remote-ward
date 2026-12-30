@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{w, Interface};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -36,7 +36,7 @@ extern "system" {
     ) -> *mut std::ffi::c_void;
 }
 
-use crate::dxgi::DxgiCapturer;
+use crate::dxgi::{CursorUpdate, CursorUpdateCallback, DxgiCapturer};
 use crate::error::CaptureError;
 use crate::wgc::{OnFrameCallback, TimedFrameCallback, WgcCaptureSession};
 use crate::{
@@ -210,6 +210,8 @@ pub struct ScreenCaptureSession {
     dxgi_closed: Arc<AtomicBool>,
     dxgi_heartbeat: Arc<LastFrameHeartbeat>,
     dxgi_thread: Option<std::thread::JoinHandle<()>>,
+    separate_cursor: Arc<AtomicBool>,
+    cursor_callback: Arc<Mutex<Option<CursorUpdateCallback>>>,
     pub backend: CaptureBackend,
     pub width: u32,
     pub height: u32,
@@ -414,6 +416,28 @@ impl ScreenCaptureSession {
         dxgi_fps: Option<Arc<AtomicU32>>,
         cb_arc: TimedBackendCallback,
     ) -> Result<Self, CaptureError> {
+        Self::start_timed_with_cursor(
+            monitor_index,
+            with_cursor,
+            force_dxgi,
+            dxgi_fps,
+            cb_arc,
+            None,
+            None,
+        )
+    }
+
+    pub fn start_timed_with_cursor(
+        monitor_index: usize,
+        with_cursor: bool,
+        force_dxgi: bool,
+        dxgi_fps: Option<Arc<AtomicU32>>,
+        cb_arc: TimedBackendCallback,
+        separate_cursor: Option<Arc<AtomicBool>>,
+        cursor_callback: Option<CursorUpdateCallback>,
+    ) -> Result<Self, CaptureError> {
+        let separate_flag = separate_cursor.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let cursor_cb_slot = Arc::new(Mutex::new(cursor_callback));
         if force_dxgi {
             let cb_dxgi: TimedFrameCallback = Arc::new(move |tex, dev, w, h, time| {
                 cb_arc(tex, dev, w, h, CaptureBackend::Dxgi, time)
@@ -423,6 +447,8 @@ impl ScreenCaptureSession {
                 cb_dxgi,
                 dxgi_fps,
                 with_cursor,
+                separate_flag,
+                cursor_cb_slot,
             );
         }
 
@@ -451,6 +477,8 @@ impl ScreenCaptureSession {
                     dxgi_closed: closed,
                     dxgi_heartbeat: heartbeat,
                     dxgi_thread: None,
+                    separate_cursor: separate_flag,
+                    cursor_callback: cursor_cb_slot,
                     backend: CaptureBackend::Wgc,
                     width,
                     height,
@@ -467,7 +495,28 @@ impl ScreenCaptureSession {
         let cb_dxgi: TimedFrameCallback = Arc::new(move |tex, dev, w, h, time| {
             cb_arc(tex, dev, w, h, CaptureBackend::Dxgi, time)
         });
-        Self::start_dxgi_monitor_internal(monitor_index, cb_dxgi, dxgi_fps, with_cursor)
+        Self::start_dxgi_monitor_internal(
+            monitor_index,
+            cb_dxgi,
+            dxgi_fps,
+            with_cursor,
+            separate_flag,
+            cursor_cb_slot,
+        )
+    }
+
+    pub fn set_separate_cursor(&self, enabled: bool) {
+        self.separate_cursor.store(enabled, Ordering::Release);
+    }
+
+    pub fn separate_cursor(&self) -> bool {
+        self.separate_cursor.load(Ordering::Acquire)
+    }
+
+    pub fn set_cursor_callback(&self, callback: Option<CursorUpdateCallback>) {
+        if let Ok(mut slot) = self.cursor_callback.lock() {
+            *slot = callback;
+        }
     }
 
     /// Прямой запуск через DXGI Desktop Duplication (для принудительного использования или тестирования резерва)
@@ -488,6 +537,8 @@ impl ScreenCaptureSession {
             Arc::new(move |tex, dev, w, h, _| callback(tex, dev, w, h)),
             None,
             true,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(None)),
         )
     }
 
@@ -496,6 +547,8 @@ impl ScreenCaptureSession {
         callback: TimedFrameCallback,
         fps: Option<Arc<AtomicU32>>,
         with_cursor: bool,
+        separate_cursor: Arc<AtomicBool>,
+        cursor_callback: Arc<Mutex<Option<CursorUpdateCallback>>>,
     ) -> Result<Self, CaptureError> {
         // SAFETY: `CreateDXGIFactory1` has no caller pointer preconditions.
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
@@ -515,6 +568,8 @@ impl ScreenCaptureSession {
         let closed_thread = Arc::clone(&closed_flag);
         let heartbeat = Arc::new(LastFrameHeartbeat::new());
         let heartbeat_thread = Arc::clone(&heartbeat);
+        let separate_thread = Arc::clone(&separate_cursor);
+        let cursor_cb_thread = Arc::clone(&cursor_callback);
 
         let thread = std::thread::Builder::new()
             .name("dxgi-capture-thread".into())
@@ -559,10 +614,32 @@ impl ScreenCaptureSession {
 
                     match capturer.acquire_frame(DXGI_ACQUIRE_TIMEOUT_MS) {
                         Ok(frame) => {
+                            let is_separate = separate_thread.load(Ordering::Acquire);
                             let pointer_changed = overlay.update_pointer(&frame.info);
+                            if is_separate {
+                                match overlay.track_separate_cursor(&frame) {
+                                    Ok(Some(update)) => {
+                                        let cb = cursor_cb_thread
+                                            .lock()
+                                            .ok()
+                                            .and_then(|guard| guard.clone());
+                                        if let Some(cb) = cb {
+                                            cb(update);
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        tracing::warn!(%e, "DXGI pointer shape query closed capture");
+                                        break;
+                                    }
+                                }
+                            } else {
+                                overlay.reset_separate_cursor();
+                            }
+                            let bake_cursor = with_cursor && !is_separate;
                             let decision = decide_dxgi_emit(
                                 frame.info.LastPresentTime,
-                                with_cursor,
+                                bake_cursor,
                                 pointer_changed,
                             );
                             if !decision.emit {
@@ -576,7 +653,7 @@ impl ScreenCaptureSession {
                                 }
                             }
                             let frame_time = crate::FrameTime::Dxgi(frame.info.LastPresentTime);
-                            let composited = if with_cursor {
+                            let composited = if bake_cursor {
                                 overlay.draw(&device, &context, &frame).ok().flatten()
                             } else {
                                 None
@@ -631,6 +708,8 @@ impl ScreenCaptureSession {
             dxgi_closed: closed_flag,
             dxgi_heartbeat: heartbeat,
             dxgi_thread: Some(thread),
+            separate_cursor,
+            cursor_callback,
             backend: CaptureBackend::Dxgi,
             width,
             height,
@@ -760,9 +839,74 @@ struct CursorOverlay {
     position: Option<(i32, i32)>,
     texture: Option<ID3D11Texture2D>,
     texture_spec: Option<(u32, u32, DXGI_FORMAT)>,
+    last_pointer: Option<(i32, i32, bool)>,
+    emitted_state: Option<(i32, i32, bool)>,
+    emitted_shape_id: Option<u64>,
+    shape_scratch: Vec<u8>,
 }
 
 impl CursorOverlay {
+    fn reset_separate_cursor(&mut self) {
+        self.last_pointer = None;
+        self.emitted_state = None;
+        self.emitted_shape_id = None;
+        self.shape_scratch.clear();
+    }
+
+    fn track_separate_cursor(
+        &mut self,
+        frame: &crate::dxgi::AcquiredFrame<'_>,
+    ) -> Result<Option<CursorUpdate>, CaptureError> {
+        if frame.info.LastMouseUpdateTime != 0 {
+            let p = frame.info.PointerPosition;
+            self.last_pointer = Some((p.Position.x, p.Position.y, p.Visible.as_bool()));
+        } else if self.last_pointer.is_none() {
+            self.last_pointer = self.position.map(|(x, y)| (x, y, true));
+        }
+
+        let shape = match frame.pointer_shape(&mut self.shape_scratch) {
+            Ok(Some(captured)) if self.emitted_shape_id != Some(captured.shape_id) => {
+                Some(captured)
+            }
+            Ok(_) => None,
+            Err(
+                err @ (CaptureError::AccessLost
+                | CaptureError::ModeChanged
+                | CaptureError::DeviceLost { .. }
+                | CaptureError::SessionDisconnected { .. }),
+            ) => return Err(err),
+            Err(err) => {
+                tracing::debug!(%err, "Failed to read DXGI pointer shape");
+                None
+            }
+        };
+
+        if let Some(captured) = shape {
+            self.emitted_shape_id = Some(captured.shape_id);
+            let (x, y, visible) = self.last_pointer.unwrap_or((0, 0, false));
+            self.emitted_state = self.last_pointer;
+            return Ok(Some(CursorUpdate {
+                shape: Some(captured),
+                x,
+                y,
+                visible,
+            }));
+        }
+
+        if let Some((x, y, visible)) = self.last_pointer {
+            if self.emitted_state != Some((x, y, visible)) {
+                self.emitted_state = Some((x, y, visible));
+                return Ok(Some(CursorUpdate {
+                    shape: None,
+                    x,
+                    y,
+                    visible,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     fn update_pointer(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO) -> bool {
         if info.LastMouseUpdateTime == 0 {
             return false;
@@ -874,6 +1018,8 @@ mod tests {
                     assert!(dxgi_idle(&CaptureError::Timeout(DXGI_ACQUIRE_TIMEOUT_MS)));
                     assert!(!dxgi_idle(&loss));
                 })),
+                separate_cursor: Arc::new(AtomicBool::new(false)),
+                cursor_callback: Arc::new(Mutex::new(None)),
                 backend: CaptureBackend::Dxgi,
                 width: 1,
                 height: 1,
@@ -982,6 +1128,8 @@ mod tests {
             dxgi_closed: Arc::new(AtomicBool::new(false)),
             dxgi_heartbeat: Arc::new(LastFrameHeartbeat::new()),
             dxgi_thread: None,
+            separate_cursor: Arc::new(AtomicBool::new(false)),
+            cursor_callback: Arc::new(Mutex::new(None)),
             backend: CaptureBackend::Dxgi,
             width: 1,
             height: 1,
@@ -1016,5 +1164,65 @@ mod tests {
         assert!(timer.wait(Duration::from_secs(5), &stop_event));
         assert!(start.elapsed() < Duration::from_secs(2));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn separate_cursor_controls_suppress_baked_cursor_emits() {
+        let session = ScreenCaptureSession {
+            wgc_session: None,
+            dxgi_stop: None,
+            dxgi_stop_event: None,
+            dxgi_closed: Arc::new(AtomicBool::new(false)),
+            dxgi_heartbeat: Arc::new(LastFrameHeartbeat::new()),
+            dxgi_thread: None,
+            separate_cursor: Arc::new(AtomicBool::new(false)),
+            cursor_callback: Arc::new(Mutex::new(None)),
+            backend: CaptureBackend::Dxgi,
+            width: 1,
+            height: 1,
+        };
+        assert!(!session.separate_cursor());
+        session.set_separate_cursor(true);
+        assert!(session.separate_cursor());
+        let seen = Arc::new(AtomicBool::new(false));
+        let seen_cb = Arc::clone(&seen);
+        session.set_cursor_callback(Some(Arc::new(move |_| {
+            seen_cb.store(true, Ordering::Release);
+        })));
+        let cb = session
+            .cursor_callback
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("callback must be stored");
+        cb(CursorUpdate {
+            shape: None,
+            x: 5,
+            y: 6,
+            visible: true,
+        });
+        assert!(seen.load(Ordering::Acquire));
+
+        let with_cursor = true;
+        let bake_when_separate = with_cursor && !session.separate_cursor();
+        assert!(!bake_when_separate);
+        assert_eq!(
+            decide_dxgi_emit(0, bake_when_separate, true),
+            DxgiEmitDecision {
+                emit: false,
+                advance_deadline: false,
+            }
+        );
+        session.set_separate_cursor(false);
+        assert!(!session.separate_cursor());
+        let bake_when_disabled = with_cursor && !session.separate_cursor();
+        assert!(bake_when_disabled);
+        assert_eq!(
+            decide_dxgi_emit(0, bake_when_disabled, true),
+            DxgiEmitDecision {
+                emit: true,
+                advance_deadline: false,
+            }
+        );
     }
 }

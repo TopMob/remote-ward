@@ -43,6 +43,10 @@ pub const MAX_CLIPBOARD_WIRE_BYTES: u32 = 20 * 1024 * 1024;
 pub const MAX_CLIPBOARD_TEXT_BYTES: u32 = 1024 * 1024;
 pub const MAX_CLIPBOARD_FILES_BYTES: u32 = 100 * 1024 * 1024;
 pub const MAX_CLIPBOARD_IMAGE_BYTES: u32 = 128 * 1024 * 1024;
+pub const CAP_FILES: u32 = crate::transfer::FILES;
+pub const CAP_CURSOR: u32 = 1 << 1;
+pub const MAX_CURSOR_DIM: u16 = 128;
+pub const MAX_CURSOR_COMPRESSED_BYTES: usize = 3584;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyframeReason {
@@ -446,6 +450,59 @@ pub enum ControlMessage {
         id: u64,
         packet: crate::transfer::Packet,
     },
+    CursorShape {
+        session_id: u64,
+        shape_id: u64,
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+        rgba_zstd: Vec<u8>,
+    },
+    CursorState {
+        session_id: u64,
+        shape_id: u64,
+        x: i32,
+        y: i32,
+        visible: bool,
+    },
+}
+
+fn validate_cursor_shape(
+    session_id: u64,
+    shape_id: u64,
+    width: u16,
+    height: u16,
+    hotspot_x: u16,
+    hotspot_y: u16,
+    rgba_zstd: &[u8],
+) -> Result<(), &'static str> {
+    if session_id == 0 {
+        return Err("cursor shape session_id must be non-zero");
+    }
+    if shape_id == 0 {
+        return Err("cursor shape_id must be non-zero");
+    }
+    if !(1..=MAX_CURSOR_DIM).contains(&width) || !(1..=MAX_CURSOR_DIM).contains(&height) {
+        return Err("cursor shape dimensions out of range");
+    }
+    if hotspot_x >= width || hotspot_y >= height {
+        return Err("cursor hotspot out of bounds");
+    }
+    if rgba_zstd.is_empty() || rgba_zstd.len() > MAX_CURSOR_COMPRESSED_BYTES {
+        return Err("cursor compressed payload size out of range");
+    }
+    Ok(())
+}
+
+fn validate_cursor_state(session_id: u64, shape_id: u64) -> Result<(), &'static str> {
+    if session_id == 0 {
+        return Err("cursor state session_id must be non-zero");
+    }
+    if shape_id == 0 {
+        return Err("cursor state shape_id must be non-zero");
+    }
+    Ok(())
 }
 
 fn validate_client_hello(hello: &ClientHello) -> Result<(), &'static str> {
@@ -616,6 +673,28 @@ impl ControlMessage {
                 }
                 Ok(())
             }
+            Self::CursorShape {
+                session_id,
+                shape_id,
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                rgba_zstd,
+            } => validate_cursor_shape(
+                *session_id,
+                *shape_id,
+                *width,
+                *height,
+                *hotspot_x,
+                *hotspot_y,
+                rgba_zstd,
+            ),
+            Self::CursorState {
+                session_id,
+                shape_id,
+                ..
+            } => validate_cursor_state(*session_id, *shape_id),
             _ => Ok(()),
         }
     }
@@ -664,6 +743,29 @@ impl ControlMessage {
                 packet,
             } => *session_id != 0 && *id != 0 && packet.valid(),
             Self::Capabilities { session_id, .. } => *session_id != 0,
+            Self::CursorShape {
+                session_id,
+                shape_id,
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                rgba_zstd,
+            } => validate_cursor_shape(
+                *session_id,
+                *shape_id,
+                *width,
+                *height,
+                *hotspot_x,
+                *hotspot_y,
+                rgba_zstd,
+            )
+            .is_ok(),
+            Self::CursorState {
+                session_id,
+                shape_id,
+                ..
+            } => validate_cursor_state(*session_id, *shape_id).is_ok(),
             _ => return Ok(()),
         };
         if valid && tail.is_empty() {
@@ -749,6 +851,8 @@ impl ControlMessage {
             Self::HudProbe { session_id, .. }
             | Self::Capabilities { session_id, .. }
             | Self::Transfer { session_id, .. }
+            | Self::CursorShape { session_id, .. }
+            | Self::CursorState { session_id, .. }
             | Self::HudReport { session_id, .. }
             | Self::ClipboardSync { session_id, .. }
             | Self::Clipboard { session_id, .. }
@@ -1353,4 +1457,285 @@ fn control_message_semantic_validation_and_keyframe_reason_roundtrip() {
     .unwrap();
     let decoded_direct: ServerHello = bincode::deserialize(&direct).unwrap();
     assert_eq!(decoded_direct.video_port, default_video_port());
+}
+
+#[test]
+fn cursor_constants_and_discriminants_preserve_existing_indices() {
+    assert_eq!(CAP_FILES, 1);
+    assert_eq!(CAP_FILES, crate::transfer::FILES);
+    assert_eq!(CAP_CURSOR, 1 << 1);
+    assert_eq!(MAX_CURSOR_DIM, 128);
+    assert_eq!(MAX_CURSOR_COMPRESSED_BYTES, 3584);
+
+    let cases: &[(u32, ControlMessage)] = &[
+        (0, ControlMessage::ClientHello(ClientHello::default())),
+        (1, ControlMessage::ServerHello(ServerHello::default())),
+        (
+            2,
+            ControlMessage::RequestKeyframe {
+                session_id: 1,
+                reason: KeyframeReason::Startup,
+            },
+        ),
+        (
+            11,
+            ControlMessage::SetLocalCursor {
+                session_id: 1,
+                enabled: true,
+            },
+        ),
+        (
+            26,
+            ControlMessage::HudReport {
+                session_id: 1,
+                monitors: None,
+                selected: 0,
+                privacy: false,
+                restore_failed: false,
+                video_kbps: 1000,
+                fps: 60,
+                cable: None,
+            },
+        ),
+        (
+            27,
+            ControlMessage::Capabilities {
+                session_id: 1,
+                bits: CAP_FILES | CAP_CURSOR,
+                reply: false,
+            },
+        ),
+        (
+            28,
+            ControlMessage::Transfer {
+                session_id: 1,
+                id: 1,
+                packet: crate::transfer::Packet::Accept,
+            },
+        ),
+        (
+            29,
+            ControlMessage::CursorShape {
+                session_id: 1,
+                shape_id: 99,
+                width: 32,
+                height: 32,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                rgba_zstd: vec![0x28, 0xB5, 0x2F, 0xFD],
+            },
+        ),
+        (
+            30,
+            ControlMessage::CursorState {
+                session_id: 1,
+                shape_id: 99,
+                x: -10,
+                y: 250,
+                visible: true,
+            },
+        ),
+    ];
+
+    for (expected_idx, msg) in cases {
+        let bytes = msg.to_bytes().expect("serialize");
+        assert_eq!(bytes[..4], expected_idx.to_le_bytes());
+        let decoded = ControlMessage::from_bytes(&bytes).expect("deserialize");
+        assert_eq!(decoded.to_bytes().expect("reserialize"), bytes);
+    }
+}
+
+#[test]
+fn cursor_messages_roundtrip_debug_and_validate_bounds() {
+    let max_payload = vec![0xAB; MAX_CURSOR_COMPRESSED_BYTES];
+    let shape = ControlMessage::CursorShape {
+        session_id: 42,
+        shape_id: 0x1234_5678,
+        width: MAX_CURSOR_DIM,
+        height: MAX_CURSOR_DIM,
+        hotspot_x: MAX_CURSOR_DIM - 1,
+        hotspot_y: MAX_CURSOR_DIM - 1,
+        rgba_zstd: max_payload.clone(),
+    };
+    assert_eq!(shape.session_id(), Some(42));
+    assert!(shape.validate().is_ok());
+
+    let shape_pkt = shape.to_packet().expect("serialize max cursor shape");
+    assert!(shape_pkt.len() <= MAX_CONTROL_PACKET_SIZE as usize);
+    let shape_dbg = format!("{shape:?}");
+    assert!(shape_dbg.contains("rgba_zstd_len"));
+    assert!(shape_dbg.contains(&MAX_CURSOR_COMPRESSED_BYTES.to_string()));
+    assert!(!shape_dbg.contains("171, 171"));
+
+    let decoded_shape = ControlMessage::from_packet(&shape_pkt).expect("decode cursor shape");
+    assert!(matches!(
+        decoded_shape,
+        ControlMessage::CursorShape {
+            session_id: 42,
+            shape_id: 0x1234_5678,
+            width: MAX_CURSOR_DIM,
+            height: MAX_CURSOR_DIM,
+            hotspot_x,
+            hotspot_y,
+            ref rgba_zstd,
+        } if hotspot_x == MAX_CURSOR_DIM - 1
+            && hotspot_y == MAX_CURSOR_DIM - 1
+            && rgba_zstd == &max_payload
+    ));
+
+    let mut trailing_shape = shape_pkt.clone();
+    trailing_shape.push(0);
+    assert!(ControlMessage::from_packet(&trailing_shape).is_err());
+
+    let invalid_shapes = [
+        ControlMessage::CursorShape {
+            session_id: 0,
+            shape_id: 1,
+            width: 16,
+            height: 16,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba_zstd: vec![1],
+        },
+        ControlMessage::CursorShape {
+            session_id: 1,
+            shape_id: 0,
+            width: 16,
+            height: 16,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba_zstd: vec![1],
+        },
+        ControlMessage::CursorShape {
+            session_id: 1,
+            shape_id: 1,
+            width: 0,
+            height: 16,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba_zstd: vec![1],
+        },
+        ControlMessage::CursorShape {
+            session_id: 1,
+            shape_id: 1,
+            width: 16,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba_zstd: vec![1],
+        },
+        ControlMessage::CursorShape {
+            session_id: 1,
+            shape_id: 1,
+            width: MAX_CURSOR_DIM + 1,
+            height: 16,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba_zstd: vec![1],
+        },
+        ControlMessage::CursorShape {
+            session_id: 1,
+            shape_id: 1,
+            width: 16,
+            height: MAX_CURSOR_DIM + 1,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba_zstd: vec![1],
+        },
+        ControlMessage::CursorShape {
+            session_id: 1,
+            shape_id: 1,
+            width: 16,
+            height: 16,
+            hotspot_x: 16,
+            hotspot_y: 0,
+            rgba_zstd: vec![1],
+        },
+        ControlMessage::CursorShape {
+            session_id: 1,
+            shape_id: 1,
+            width: 16,
+            height: 16,
+            hotspot_x: 0,
+            hotspot_y: 16,
+            rgba_zstd: vec![1],
+        },
+        ControlMessage::CursorShape {
+            session_id: 1,
+            shape_id: 1,
+            width: 16,
+            height: 16,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba_zstd: vec![],
+        },
+        ControlMessage::CursorShape {
+            session_id: 1,
+            shape_id: 1,
+            width: 16,
+            height: 16,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba_zstd: vec![1; MAX_CURSOR_COMPRESSED_BYTES + 1],
+        },
+    ];
+    for bad in invalid_shapes {
+        assert!(bad.validate().is_err());
+        assert!(bad.to_bytes().is_err());
+        let raw = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .serialize(&bad)
+            .expect("raw bincode encode");
+        assert!(ControlMessage::from_bytes(&raw).is_err());
+    }
+
+    let state = ControlMessage::CursorState {
+        session_id: 42,
+        shape_id: 7,
+        x: -120,
+        y: 840,
+        visible: false,
+    };
+    assert_eq!(state.session_id(), Some(42));
+    assert!(state.validate().is_ok());
+    let state_pkt = state.to_packet().expect("serialize cursor state");
+    let decoded_state = ControlMessage::from_packet(&state_pkt).expect("decode cursor state");
+    assert!(matches!(
+        decoded_state,
+        ControlMessage::CursorState {
+            session_id: 42,
+            shape_id: 7,
+            x: -120,
+            y: 840,
+            visible: false,
+        }
+    ));
+    let mut trailing_state = state_pkt;
+    trailing_state.push(0xFF);
+    assert!(ControlMessage::from_packet(&trailing_state).is_err());
+
+    for bad_state in [
+        ControlMessage::CursorState {
+            session_id: 0,
+            shape_id: 7,
+            x: 0,
+            y: 0,
+            visible: true,
+        },
+        ControlMessage::CursorState {
+            session_id: 42,
+            shape_id: 0,
+            x: 0,
+            y: 0,
+            visible: false,
+        },
+    ] {
+        assert!(bad_state.validate().is_err());
+        assert!(bad_state.to_bytes().is_err());
+        let raw = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .serialize(&bad_state)
+            .expect("raw bincode encode");
+        assert!(ControlMessage::from_bytes(&raw).is_err());
+    }
 }

@@ -63,6 +63,23 @@ impl fmt::Debug for ControlMessage {
                 .field("ack", ack)
                 .field("text", &text.as_ref().map(|_| "[redacted]"))
                 .finish(),
+            Self::CursorShape {
+                session_id,
+                shape_id,
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                rgba_zstd,
+            } => f.debug_struct("CursorShape")
+                .field("session_id", session_id)
+                .field("shape_id", shape_id)
+                .field("width", width)
+                .field("height", height)
+                .field("hotspot_x", hotspot_x)
+                .field("hotspot_y", hotspot_y)
+                .field("rgba_zstd_len", &rgba_zstd.len())
+                .finish(),
         ],
             RequestKeyframe { session_id, reason },
             Nack { session_id, frame_id, missing_packet_indices },
@@ -88,6 +105,7 @@ impl fmt::Debug for ControlMessage {
             ClipboardSync { session_id, packet },
             HudProbe { session_id, screens },
             Capabilities { session_id, bits, reply },
+            CursorState { session_id, shape_id, x, y, visible },
             HudReport { session_id, monitors, selected, privacy, restore_failed, video_kbps, fps, cable },
         )
     }

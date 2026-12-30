@@ -860,92 +860,6 @@ pub(super) fn apply_cursor_shape_msg(
     }))
 }
 
-#[cfg(test)]
-mod cursor_decompress_tests {
-    use super::*;
-
-    fn zstd_rle_frame(byte: u8, count: usize) -> Vec<u8> {
-        let mut out = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x38];
-        let mut remaining = count;
-        while remaining > 0 {
-            let chunk = remaining.min(131_071);
-            remaining -= chunk;
-            let last = u32::from(remaining == 0);
-            let header = last | (1 << 1) | ((chunk as u32) << 3);
-            out.extend_from_slice(&header.to_le_bytes()[..3]);
-            out.push(byte);
-        }
-        out
-    }
-
-    #[test]
-    fn cursor_decompress_accepts_valid_shape() {
-        let payload = zstd_rle_frame(0xAB, 2 * 2 * 4);
-        let decoded = decompress_cursor_rgba(2, 2, &payload).unwrap();
-        assert_eq!(decoded, vec![0xAB; 16]);
-
-        let max_expected = usize::from(core_protocol::MAX_CURSOR_DIM)
-            * usize::from(core_protocol::MAX_CURSOR_DIM)
-            * 4;
-        let max_payload = zstd_rle_frame(0x7F, max_expected);
-        let max_decoded = decompress_cursor_rgba(
-            core_protocol::MAX_CURSOR_DIM,
-            core_protocol::MAX_CURSOR_DIM,
-            &max_payload,
-        )
-        .unwrap();
-        assert_eq!(max_decoded.len(), max_expected);
-    }
-
-    #[test]
-    fn cursor_decompress_rejects_zip_bomb() {
-        let bomb_small = zstd_rle_frame(0, 256 * 1024);
-        assert!(bomb_small.len() < 32);
-        let err = host_server::decompress_bounded_zstd(&bomb_small, 4).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("exceeds expected size"), "{err}");
-        assert!(decompress_cursor_rgba(1, 1, &bomb_small).is_err());
-
-        let max_expected = usize::from(core_protocol::MAX_CURSOR_DIM)
-            * usize::from(core_protocol::MAX_CURSOR_DIM)
-            * 4;
-        let bomb_over_max = zstd_rle_frame(0, max_expected + 1);
-        let err = host_server::decompress_bounded_zstd(&bomb_over_max, max_expected).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("exceeds expected size"), "{err}");
-        assert!(decompress_cursor_rgba(
-            core_protocol::MAX_CURSOR_DIM,
-            core_protocol::MAX_CURSOR_DIM,
-            &bomb_over_max,
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn cursor_decompress_rejects_length_mismatch_and_invalid_dims() {
-        let short_payload = zstd_rle_frame(1, 15);
-        let err = host_server::decompress_bounded_zstd(&short_payload, 16).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("length mismatch"), "{err}");
-        assert!(decompress_cursor_rgba(2, 2, &short_payload).is_err());
-
-        let long_payload = zstd_rle_frame(1, 17);
-        let err = host_server::decompress_bounded_zstd(&long_payload, 16).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("exceeds expected size"), "{err}");
-        assert!(decompress_cursor_rgba(2, 2, &long_payload).is_err());
-
-        assert!(decompress_cursor_rgba(2, 2, &[0xFF, 0x00, 0x01]).is_err());
-        assert!(decompress_cursor_rgba(0, 2, &zstd_rle_frame(1, 4)).is_err());
-        assert!(decompress_cursor_rgba(
-            core_protocol::MAX_CURSOR_DIM + 1,
-            1,
-            &zstd_rle_frame(1, 4)
-        )
-        .is_err());
-    }
-}
-
 pub(super) async fn spawn_streaming_pipeline(
     host_endpoint: String,
     config: &AppConfig,
@@ -2213,4 +2127,90 @@ pub(super) async fn spawn_streaming_pipeline(
     }
 
     Ok(session)
+}
+
+#[cfg(test)]
+mod cursor_decompress_tests {
+    use super::*;
+
+    fn zstd_rle_frame(byte: u8, count: usize) -> Vec<u8> {
+        let mut out = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x38];
+        let mut remaining = count;
+        while remaining > 0 {
+            let chunk = remaining.min(131_071);
+            remaining -= chunk;
+            let last = u32::from(remaining == 0);
+            let header = last | (1 << 1) | ((chunk as u32) << 3);
+            out.extend_from_slice(&header.to_le_bytes()[..3]);
+            out.push(byte);
+        }
+        out
+    }
+
+    #[test]
+    fn cursor_decompress_accepts_valid_shape() {
+        let payload = zstd_rle_frame(0xAB, 2 * 2 * 4);
+        let decoded = decompress_cursor_rgba(2, 2, &payload).unwrap();
+        assert_eq!(decoded, vec![0xAB; 16]);
+
+        let max_expected = usize::from(core_protocol::MAX_CURSOR_DIM)
+            * usize::from(core_protocol::MAX_CURSOR_DIM)
+            * 4;
+        let max_payload = zstd_rle_frame(0x7F, max_expected);
+        let max_decoded = decompress_cursor_rgba(
+            core_protocol::MAX_CURSOR_DIM,
+            core_protocol::MAX_CURSOR_DIM,
+            &max_payload,
+        )
+        .unwrap();
+        assert_eq!(max_decoded.len(), max_expected);
+    }
+
+    #[test]
+    fn cursor_decompress_rejects_zip_bomb() {
+        let bomb_small = zstd_rle_frame(0, 256 * 1024);
+        assert!(bomb_small.len() < 32);
+        let err = host_server::decompress_bounded_zstd(&bomb_small, 4).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds expected size"), "{err}");
+        assert!(decompress_cursor_rgba(1, 1, &bomb_small).is_err());
+
+        let max_expected = usize::from(core_protocol::MAX_CURSOR_DIM)
+            * usize::from(core_protocol::MAX_CURSOR_DIM)
+            * 4;
+        let bomb_over_max = zstd_rle_frame(0, max_expected + 1);
+        let err = host_server::decompress_bounded_zstd(&bomb_over_max, max_expected).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds expected size"), "{err}");
+        assert!(decompress_cursor_rgba(
+            core_protocol::MAX_CURSOR_DIM,
+            core_protocol::MAX_CURSOR_DIM,
+            &bomb_over_max,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn cursor_decompress_rejects_length_mismatch_and_invalid_dims() {
+        let short_payload = zstd_rle_frame(1, 15);
+        let err = host_server::decompress_bounded_zstd(&short_payload, 16).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("length mismatch"), "{err}");
+        assert!(decompress_cursor_rgba(2, 2, &short_payload).is_err());
+
+        let long_payload = zstd_rle_frame(1, 17);
+        let err = host_server::decompress_bounded_zstd(&long_payload, 16).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds expected size"), "{err}");
+        assert!(decompress_cursor_rgba(2, 2, &long_payload).is_err());
+
+        assert!(decompress_cursor_rgba(2, 2, &[0xFF, 0x00, 0x01]).is_err());
+        assert!(decompress_cursor_rgba(0, 2, &zstd_rle_frame(1, 4)).is_err());
+        assert!(decompress_cursor_rgba(
+            core_protocol::MAX_CURSOR_DIM + 1,
+            1,
+            &zstd_rle_frame(1, 4)
+        )
+        .is_err());
+    }
 }

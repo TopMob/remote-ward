@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use windows::core::Interface as WinInterface;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
@@ -133,6 +134,24 @@ struct SharedCallbackState {
     pending: Mutex<PendingState>,
     wake: Condvar,
     fps: Option<Arc<AtomicU32>>,
+}
+
+fn pending_texture_desc(src_desc: &D3D11_TEXTURE2D_DESC) -> D3D11_TEXTURE2D_DESC {
+    D3D11_TEXTURE2D_DESC {
+        Width: src_desc.Width,
+        Height: src_desc.Height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: src_desc.Format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    }
 }
 
 impl SharedCallbackState {
@@ -267,21 +286,7 @@ impl SharedCallbackState {
                 c
             }
             _ => {
-                let desc = D3D11_TEXTURE2D_DESC {
-                    Width: src_desc.Width,
-                    Height: src_desc.Height,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: src_desc.Format,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                    CPUAccessFlags: 0,
-                    MiscFlags: 0,
-                };
+                let desc = pending_texture_desc(&src_desc);
                 let mut created: Option<ID3D11Texture2D> = None;
                 // SAFETY: `device` is valid and `created` points to a local Option slot.
                 let ok = unsafe { device.CreateTexture2D(&desc, None, Some(&mut created)) }.is_ok();
@@ -780,6 +785,20 @@ impl Drop for WgcCaptureSession {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn pending_frame_supports_video_processor_and_compute_input() {
+        let desc = pending_texture_desc(&D3D11_TEXTURE2D_DESC {
+            Width: 2560,
+            Height: 1440,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        });
+        assert_eq!((desc.Width, desc.Height), (2560, 1440));
+        assert_eq!(desc.Usage, D3D11_USAGE_DEFAULT);
+        assert_ne!(desc.BindFlags & D3D11_BIND_RENDER_TARGET.0 as u32, 0);
+        assert_ne!(desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32, 0);
+    }
 
     fn make_shared(callback: TimedFrameCallback) -> (Arc<SharedCallbackState>, Arc<AtomicBool>) {
         let closed = Arc::new(AtomicBool::new(false));

@@ -37,6 +37,12 @@ impl StreamSize {
 
 /// Максимально допустимый размер полезной нагрузки управляющего пакета для защиты от OOM
 pub const MAX_CONTROL_PACKET_SIZE: u64 = 4096;
+/// Maximum number of missing fragment indices allowed in a single NACK message.
+pub const MAX_NACK_INDICES: usize = 32;
+pub const MAX_CLIPBOARD_WIRE_BYTES: u32 = 20 * 1024 * 1024;
+pub const MAX_CLIPBOARD_TEXT_BYTES: u32 = 1024 * 1024;
+pub const MAX_CLIPBOARD_FILES_BYTES: u32 = 100 * 1024 * 1024;
+pub const MAX_CLIPBOARD_IMAGE_BYTES: u32 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyframeReason {
@@ -61,12 +67,23 @@ impl std::fmt::Display for KeyframeReason {
 
 impl From<&str> for KeyframeReason {
     fn from(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
-            "startup" => Self::Startup,
-            "decoder reset" | "decoder queue overflow" => Self::DecoderReset,
-            "stream change" => Self::StreamChange,
-            "user" | "user request" => Self::UserRequest,
-            _ => Self::PacketLoss,
+        if s.eq_ignore_ascii_case("startup") {
+            Self::Startup
+        } else if s.eq_ignore_ascii_case("decoderreset")
+            || s.eq_ignore_ascii_case("decoder reset")
+            || s.eq_ignore_ascii_case("decoder queue overflow")
+        {
+            Self::DecoderReset
+        } else if s.eq_ignore_ascii_case("streamchange") || s.eq_ignore_ascii_case("stream change")
+        {
+            Self::StreamChange
+        } else if s.eq_ignore_ascii_case("user")
+            || s.eq_ignore_ascii_case("userrequest")
+            || s.eq_ignore_ascii_case("user request")
+        {
+            Self::UserRequest
+        } else {
+            Self::PacketLoss
         }
     }
 }
@@ -88,12 +105,9 @@ pub enum StreamingStrategy {
     WanRemote,
 }
 
-fn default_refresh_rate() -> u32 {
-    60
-}
-
 mod debug;
 
+/// Client handshake payload. Fields are encoded positionally by bincode 1.3; do not reorder.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ClientHello {
     pub client_name: String,
@@ -105,9 +119,7 @@ pub struct ClientHello {
     pub screen_width: u32,
     pub screen_height: u32,
     pub target_fps: u32,
-    #[serde(default = "default_refresh_rate")]
     pub display_refresh_rate: u32,
-    #[serde(default)]
     pub supports_tearing: bool,
     pub dpi_scale: f32,
     pub video_port: u16,
@@ -130,12 +142,17 @@ impl Default for ClientHello {
             display_refresh_rate: 60,
             supports_tearing: true,
             dpi_scale: 1.0,
-            video_port: 48000,
+            video_port: default_video_port(),
             supports_nack: true,
         }
     }
 }
 
+/// Server handshake payload. Fields are encoded positionally by bincode 1.3; do not reorder.
+///
+/// `video_port` is omitted from direct `bincode::serialize(&server_hello)` calls and is carried
+/// instead as an optional 4-byte `b"VP" + u16_be` trailer by `ControlMessage::to_bytes` /
+/// `ControlMessage::from_bytes`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerHello {
     pub server_name: String,
@@ -143,14 +160,14 @@ pub struct ServerHello {
     pub protocol_version: u32,
     pub session_id: u64,
     pub selected_codec: VideoCodec,
-    #[serde(default)]
     pub strategy: StreamingStrategy,
     pub width: u32,
     pub height: u32,
     pub target_fps: u32,
     /// Сервер включил NACK
     pub nack_enabled: bool,
-    /// Optional trailer on the wire, so default v1 packets stay byte-identical.
+    /// Excluded from the bincode body so default-port packets remain wire-compatible.
+    /// Direct bincode serialization drops this field; use `ControlMessage::to_bytes` / `from_bytes`.
     #[serde(skip, default = "default_video_port")]
     pub video_port: u16,
 }
@@ -210,6 +227,16 @@ pub enum ClipboardKind {
     Files,
 }
 
+impl ClipboardKind {
+    pub const fn max_raw_bytes(self) -> u32 {
+        match self {
+            Self::Text => MAX_CLIPBOARD_TEXT_BYTES,
+            Self::Files => MAX_CLIPBOARD_FILES_BYTES,
+            Self::Dib | Self::DibV5 => MAX_CLIPBOARD_IMAGE_BYTES,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardMeta {
     pub id: u64,
@@ -218,6 +245,24 @@ pub struct ClipboardMeta {
     pub raw: u32,
     pub size: u32,
     pub crc: u32,
+}
+
+impl ClipboardMeta {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.id == 0 {
+            return Err("clipboard id must be non-zero");
+        }
+        if self.size == 0 || self.size > self.raw {
+            return Err("invalid clipboard compressed size");
+        }
+        if self.size > MAX_CLIPBOARD_WIRE_BYTES {
+            return Err("clipboard wire size exceeds limit");
+        }
+        if self.raw > self.kind.max_raw_bytes() {
+            return Err("clipboard raw size exceeds limit");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -403,6 +448,22 @@ pub enum ControlMessage {
     },
 }
 
+fn validate_client_hello(hello: &ClientHello) -> Result<(), &'static str> {
+    if !hello.dpi_scale.is_finite() || hello.dpi_scale <= 0.0 {
+        return Err("invalid client dpi_scale");
+    }
+    if !(crate::MIN_FPS..=crate::MAX_FPS).contains(&hello.target_fps) {
+        return Err("client target_fps out of range");
+    }
+    if hello.screen_width == 0 || hello.screen_height == 0 {
+        return Err("client screen dimensions must be non-zero");
+    }
+    if hello.supported_codecs.is_empty() {
+        return Err("client must offer at least one codec");
+    }
+    Ok(())
+}
+
 impl ControlMessage {
     pub fn stream_request(hello: ClientHello, video_kbps: u32, size: StreamSize) -> Self {
         if size != StreamSize::Native {
@@ -420,6 +481,149 @@ impl ControlMessage {
         }
     }
 
+    /// Semantic validation separate from wire decoding so callers choose strict rejection or clamping.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        match self {
+            Self::ClientHello(hello) => validate_client_hello(hello),
+            Self::ClientHelloWithRate { hello, video_kbps }
+            | Self::ClientHelloWithSize {
+                hello, video_kbps, ..
+            } => {
+                validate_client_hello(hello)?;
+                if !(crate::MIN_VIDEO_KBPS..=crate::MAX_VIDEO_KBPS).contains(video_kbps) {
+                    return Err("video bitrate out of range");
+                }
+                Ok(())
+            }
+            Self::ServerHello(hello) => {
+                if hello.video_port == 0 {
+                    return Err("server video_port must be non-zero");
+                }
+                if !crate::valid_stream_size(hello.width, hello.height) {
+                    return Err("invalid server stream dimensions");
+                }
+                if !(crate::MIN_FPS..=crate::MAX_FPS).contains(&hello.target_fps) {
+                    return Err("server target_fps out of range");
+                }
+                Ok(())
+            }
+            Self::Nack {
+                missing_packet_indices,
+                ..
+            } => {
+                if missing_packet_indices.is_empty()
+                    || missing_packet_indices.len() > MAX_NACK_INDICES
+                {
+                    return Err("invalid NACK index count");
+                }
+                let mut sorted = [0u16; MAX_NACK_INDICES];
+                for (&idx, slot) in missing_packet_indices.iter().zip(&mut sorted) {
+                    if idx as usize >= crate::MAX_PACKETS_PER_FRAME {
+                        return Err("NACK packet index out of range");
+                    }
+                    *slot = idx;
+                }
+                let slice = &mut sorted[..missing_packet_indices.len()];
+                slice.sort_unstable();
+                if slice.windows(2).any(|pair| pair[0] == pair[1]) {
+                    return Err("duplicate NACK packet index");
+                }
+                Ok(())
+            }
+            Self::ChangeStreamSettings {
+                target_bitrate_kbps,
+                target_fps,
+                ..
+            } => {
+                if !(crate::MIN_VIDEO_KBPS..=crate::MAX_VIDEO_KBPS).contains(target_bitrate_kbps) {
+                    return Err("target bitrate out of range");
+                }
+                if !(crate::MIN_FPS..=crate::MAX_FPS).contains(target_fps) {
+                    return Err("target fps out of range");
+                }
+                Ok(())
+            }
+            Self::ClientStats {
+                packet_loss_rate, ..
+            } => {
+                if !packet_loss_rate.is_finite() || !(0.0..=1.0).contains(packet_loss_rate) {
+                    return Err("packet_loss_rate out of range");
+                }
+                Ok(())
+            }
+            Self::SetPrivacyDisplay {
+                enabled,
+                width,
+                height,
+                refresh_rate,
+                ..
+            } => {
+                if *enabled && (!crate::valid_stream_size(*width, *height) || *refresh_rate == 0) {
+                    return Err("invalid privacy display mode");
+                }
+                Ok(())
+            }
+            Self::PrivacyDisplayAck {
+                enabled,
+                width,
+                height,
+                ..
+            } => {
+                if *enabled && !crate::valid_stream_size(*width, *height) {
+                    return Err("invalid privacy display dimensions");
+                }
+                Ok(())
+            }
+            Self::ClipboardSync {
+                packet: ClipboardPacket::Data { meta, bytes, .. },
+                ..
+            } => {
+                meta.validate()?;
+                if bytes.is_empty() {
+                    return Err("clipboard fragment must be non-empty");
+                }
+                Ok(())
+            }
+            Self::HudReport {
+                monitors,
+                video_kbps,
+                fps,
+                ..
+            } => {
+                if let Some(list) = monitors {
+                    if list.len() > 32 || list.iter().any(|&(w, h)| !crate::valid_stream_size(w, h))
+                    {
+                        return Err("invalid monitor list in HUD report");
+                    }
+                }
+                if *video_kbps > crate::MAX_VIDEO_KBPS {
+                    return Err("HUD report video_kbps out of range");
+                }
+                if !(crate::MIN_FPS..=crate::MAX_FPS).contains(fps) {
+                    return Err("HUD report fps out of range");
+                }
+                Ok(())
+            }
+            Self::Capabilities { session_id, .. } => {
+                if *session_id == 0 {
+                    return Err("capabilities session_id must be non-zero");
+                }
+                Ok(())
+            }
+            Self::Transfer {
+                session_id,
+                id,
+                packet,
+            } => {
+                if *session_id == 0 || *id == 0 || !packet.valid() {
+                    return Err("invalid transfer message");
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Быстрая бинарная сериализация сообщения управления
     pub fn to_bytes(&self) -> Result<Vec<u8>, bincode::Error> {
         let mut bytes = Vec::with_capacity(128);
@@ -429,12 +633,29 @@ impl ControlMessage {
 
     fn write_body(&self, bytes: &mut Vec<u8>) -> Result<(), bincode::Error> {
         self.validate_extension(&[])?;
-        bincode::serialize_into(&mut *bytes, self)?;
+        let start = bytes.len();
+        let trailer_len = match self {
+            Self::ServerHello(h) if h.video_port != default_video_port() => 4,
+            _ => 0,
+        };
+        let body_limit = MAX_CONTROL_PACKET_SIZE.saturating_sub(trailer_len);
+        if let Err(err) = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(body_limit)
+            .serialize_into(&mut *bytes, self)
+        {
+            bytes.truncate(start);
+            return Err(err);
+        }
         if let Self::ServerHello(h) = self {
             if h.video_port != default_video_port() {
                 bytes.extend_from_slice(b"VP");
                 bytes.extend_from_slice(&h.video_port.to_be_bytes());
             }
+        }
+        if (bytes.len() - start) as u64 > MAX_CONTROL_PACKET_SIZE {
+            bytes.truncate(start);
+            return Err(bincode::ErrorKind::SizeLimit.into());
         }
         Ok(())
     }
@@ -457,6 +678,9 @@ impl ControlMessage {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, bincode::Error> {
+        if bytes.len() as u64 > MAX_CONTROL_PACKET_SIZE {
+            return Err(bincode::ErrorKind::SizeLimit.into());
+        }
         let mut tail = bytes;
         let mut message: Self = bincode::DefaultOptions::new()
             .with_fixint_encoding()
@@ -464,12 +688,20 @@ impl ControlMessage {
             .with_limit(MAX_CONTROL_PACKET_SIZE)
             .deserialize_from(&mut tail)?;
         if let Self::ServerHello(hello) = &mut message {
-            if let Some(port) = tail.strip_prefix(b"VP") {
-                let [hi, lo, ..] = port else {
-                    return Err(bincode::ErrorKind::Custom("incomplete video port".into()).into());
-                };
-                hello.video_port = u16::from_be_bytes([*hi, *lo]);
+            match tail {
+                [] => {}
+                [b'V', b'P', hi, lo] => {
+                    hello.video_port = u16::from_be_bytes([*hi, *lo]);
+                    tail = &[];
+                }
+                _ => {
+                    return Err(
+                        bincode::ErrorKind::Custom("invalid ServerHello trailer".into()).into(),
+                    );
+                }
             }
+        } else if !tail.is_empty() {
+            return Err(bincode::ErrorKind::Custom("unexpected trailing bytes".into()).into());
         }
         message.validate_extension(tail)?;
         Ok(message)
@@ -828,4 +1060,283 @@ fn video_port_trailer_keeps_legacy_hello_compatible() {
             assert!(ControlMessage::from_packet(&packet[..packet.len() - 1]).is_err());
         }
     }
+}
+
+#[test]
+fn control_size_bounds_and_trailing_bytes_are_enforced() {
+    let limit = MAX_CONTROL_PACKET_SIZE as usize;
+    // Disconnect header: 4-byte discriminant + 8-byte session_id + 8-byte string len = 20 bytes.
+    let exact = ControlMessage::Disconnect {
+        session_id: 1,
+        reason: "a".repeat(limit - 20),
+    };
+    let exact_bytes = exact.to_bytes().unwrap();
+    assert_eq!(exact_bytes.len(), limit);
+    assert!(ControlMessage::from_bytes(&exact_bytes).is_ok());
+
+    let oversize = ControlMessage::Disconnect {
+        session_id: 1,
+        reason: "a".repeat(limit - 19),
+    };
+    assert!(oversize.to_bytes().is_err());
+    assert!(oversize.to_packet().is_err());
+
+    let mut oversized_wire = exact_bytes.clone();
+    oversized_wire.push(0);
+    assert!(ControlMessage::from_bytes(&oversized_wire).is_err());
+
+    let ping = ControlMessage::Ping {
+        session_id: 1,
+        sequence: 2,
+        send_timestamp_us: 3,
+    };
+    let mut ping_trailing = ping.to_bytes().unwrap();
+    ping_trailing.push(0xAA);
+    assert!(ControlMessage::from_bytes(&ping_trailing).is_err());
+
+    let mut hello_base = ControlMessage::ServerHello(ServerHello {
+        server_name: String::new(),
+        server_version: String::new(),
+        video_port: 55555,
+        ..Default::default()
+    });
+    if let ControlMessage::ServerHello(ref mut h) = hello_base {
+        let bare = bincode::serialize(h).unwrap();
+        let pad = (limit - 4 - 4) - bare.len();
+        h.server_name.push_str(&"b".repeat(pad));
+    }
+    let hello_exact = hello_base.to_bytes().unwrap();
+    assert_eq!(hello_exact.len(), limit);
+    assert!(matches!(
+        ControlMessage::from_bytes(&hello_exact).unwrap(),
+        ControlMessage::ServerHello(h) if h.video_port == 55555
+    ));
+
+    if let ControlMessage::ServerHello(ref mut h) = hello_base {
+        h.server_name.push('c');
+    }
+    assert!(hello_base.to_bytes().is_err());
+
+    let default_hello = ControlMessage::ServerHello(ServerHello::default())
+        .to_bytes()
+        .unwrap();
+    for bad_tail in [
+        &b"V"[..],
+        &b"VP"[..],
+        &b"VP\x00"[..],
+        &b"VP\x00\x01\x02"[..],
+        &b"\x00"[..],
+    ] {
+        let mut wire = default_hello.clone();
+        wire.extend_from_slice(bad_tail);
+        assert!(ControlMessage::from_bytes(&wire).is_err());
+    }
+    let mut explicit_port = default_hello.clone();
+    explicit_port.extend_from_slice(b"VP\xbb\x80");
+    assert!(matches!(
+        ControlMessage::from_bytes(&explicit_port).unwrap(),
+        ControlMessage::ServerHello(h) if h.video_port == 48000
+    ));
+    let mut oversized_default_hello = ControlMessage::ServerHello(ServerHello {
+        server_name: String::new(),
+        server_version: String::new(),
+        ..Default::default()
+    });
+    if let ControlMessage::ServerHello(ref mut h) = oversized_default_hello {
+        let bare = bincode::serialize(h).unwrap();
+        h.server_name
+            .push_str(&"x".repeat((limit - 5) - bare.len()));
+    }
+    let mut body_4095_plus_vp = oversized_default_hello.to_bytes().unwrap();
+    assert_eq!(body_4095_plus_vp.len(), limit - 1);
+    body_4095_plus_vp.extend_from_slice(b"VP\xd9\x03");
+    assert_eq!(body_4095_plus_vp.len(), limit + 3);
+    assert!(ControlMessage::from_bytes(&body_4095_plus_vp).is_err());
+}
+
+#[test]
+fn control_message_semantic_validation_and_keyframe_reason_roundtrip() {
+    for reason in [
+        KeyframeReason::Startup,
+        KeyframeReason::PacketLoss,
+        KeyframeReason::DecoderReset,
+        KeyframeReason::StreamChange,
+        KeyframeReason::UserRequest,
+    ] {
+        let rendered = reason.to_string();
+        assert_eq!(KeyframeReason::from(rendered.as_str()), reason);
+        assert_eq!(KeyframeReason::from(rendered.to_ascii_lowercase()), reason);
+        assert_eq!(KeyframeReason::from(rendered.to_ascii_uppercase()), reason);
+    }
+    assert_eq!(
+        KeyframeReason::from("decoder reset"),
+        KeyframeReason::DecoderReset
+    );
+    assert_eq!(
+        KeyframeReason::from("decoder queue overflow"),
+        KeyframeReason::DecoderReset
+    );
+    assert_eq!(
+        KeyframeReason::from("stream change"),
+        KeyframeReason::StreamChange
+    );
+    assert_eq!(
+        KeyframeReason::from("user request"),
+        KeyframeReason::UserRequest
+    );
+    assert_eq!(KeyframeReason::from("user"), KeyframeReason::UserRequest);
+    assert_eq!(
+        KeyframeReason::from("unexpected"),
+        KeyframeReason::PacketLoss
+    );
+
+    assert!(ControlMessage::ClientHello(ClientHello {
+        video_port: 0,
+        ..Default::default()
+    })
+    .validate()
+    .is_ok());
+
+    for bad_dpi in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0] {
+        assert!(ControlMessage::ClientHello(ClientHello {
+            dpi_scale: bad_dpi,
+            ..Default::default()
+        })
+        .validate()
+        .is_err());
+    }
+    for bad_loss in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 1.01] {
+        assert!(ControlMessage::ClientStats {
+            session_id: 1,
+            rtt_us: 1000,
+            jitter_us: 100,
+            decode_latency_us: 100,
+            render_latency_us: 100,
+            packet_loss_rate: bad_loss,
+            nack_sent_count: 0,
+        }
+        .validate()
+        .is_err());
+    }
+    assert!(ControlMessage::ServerHello(ServerHello {
+        video_port: 0,
+        ..Default::default()
+    })
+    .validate()
+    .is_err());
+    assert!(ControlMessage::ServerHello(ServerHello {
+        target_fps: crate::MIN_FPS - 1,
+        ..Default::default()
+    })
+    .validate()
+    .is_err());
+    assert!(ControlMessage::ServerHello(ServerHello {
+        width: 1921,
+        height: 1080,
+        ..Default::default()
+    })
+    .validate()
+    .is_err());
+
+    assert!(ControlMessage::Nack {
+        session_id: 1,
+        frame_id: 1,
+        missing_packet_indices: vec![],
+    }
+    .validate()
+    .is_err());
+    assert!(ControlMessage::Nack {
+        session_id: 1,
+        frame_id: 1,
+        missing_packet_indices: vec![1, 1],
+    }
+    .validate()
+    .is_err());
+    assert!(ControlMessage::Nack {
+        session_id: 1,
+        frame_id: 1,
+        missing_packet_indices: (0..=(MAX_NACK_INDICES as u16)).collect(),
+    }
+    .validate()
+    .is_err());
+    assert!(ControlMessage::Nack {
+        session_id: 1,
+        frame_id: 1,
+        missing_packet_indices: vec![crate::MAX_PACKETS_PER_FRAME as u16],
+    }
+    .validate()
+    .is_err());
+    assert!(ControlMessage::Nack {
+        session_id: 1,
+        frame_id: 1,
+        missing_packet_indices: (0..(MAX_NACK_INDICES as u16)).collect(),
+    }
+    .validate()
+    .is_ok());
+
+    let clip_msg = |meta: ClipboardMeta, bytes: Vec<u8>| ControlMessage::ClipboardSync {
+        session_id: 1,
+        packet: ClipboardPacket::Data {
+            meta,
+            index: 0,
+            bytes,
+        },
+    };
+    let good_meta = ClipboardMeta {
+        id: 1,
+        base: 0,
+        kind: ClipboardKind::Text,
+        raw: 16,
+        size: 16,
+        crc: 0,
+    };
+    assert!(clip_msg(good_meta, vec![1]).validate().is_ok());
+    assert!(clip_msg(
+        ClipboardMeta {
+            raw: u32::MAX,
+            ..good_meta
+        },
+        vec![1]
+    )
+    .validate()
+    .is_err());
+    assert!(clip_msg(
+        ClipboardMeta {
+            size: MAX_CLIPBOARD_WIRE_BYTES + 1,
+            raw: MAX_CLIPBOARD_IMAGE_BYTES,
+            kind: ClipboardKind::Dib,
+            ..good_meta
+        },
+        vec![1]
+    )
+    .validate()
+    .is_err());
+    assert!(clip_msg(
+        ClipboardMeta {
+            size: 17,
+            ..good_meta
+        },
+        vec![1]
+    )
+    .validate()
+    .is_err());
+    assert!(clip_msg(good_meta, vec![]).validate().is_err());
+
+    assert!(ControlMessage::ChangeStreamSettings {
+        session_id: 1,
+        target_bitrate_kbps: crate::MAX_VIDEO_KBPS + 1,
+        target_fps: 60,
+    }
+    .validate()
+    .is_err());
+    assert!(ControlMessage::BandwidthTest { step: 1 }
+        .session_id()
+        .is_none());
+    let direct = bincode::serialize(&ServerHello {
+        video_port: 55555,
+        ..Default::default()
+    })
+    .unwrap();
+    let decoded_direct: ServerHello = bincode::deserialize(&direct).unwrap();
+    assert_eq!(decoded_direct.video_port, default_video_port());
 }

@@ -26,6 +26,14 @@ pub enum PacketError {
     UnknownChannel(u8),
     #[error("Несоответствие размера полезной нагрузки: в заголовке {declared}, в буфере {actual}")]
     PayloadLengthMismatch { declared: usize, actual: usize },
+    #[error("Некорректные поля заголовка: {0}")]
+    InvalidHeader(&'static str),
+}
+
+/// Compare wrapping 32-bit sequence or frame identifiers using RFC 1982 half-range ordering.
+#[inline]
+pub const fn is_newer_sequence(new_id: u32, old_id: u32) -> bool {
+    (new_id.wrapping_sub(old_id) as i32) > 0
 }
 
 #[repr(u8)]
@@ -57,6 +65,7 @@ pub mod flags {
     pub const HOLE_PUNCH: u8 = 1 << 3;
     /// Пакет является повторной передачей по NACK-запросу
     pub const RETRANSMIT: u8 = 1 << 4;
+    pub const KNOWN_MASK: u8 = KEYFRAME | LAST_PACKET_IN_FRAME | HOLE_PUNCH | RETRANSMIT;
 }
 
 /// Фиксированный бинарный заголовок для высокоскоростных датаграмм (Zero-Copy, 40 байт)
@@ -221,15 +230,33 @@ impl DatagramHeader {
 
         let _ = ChannelId::try_from(header.channel)?;
 
+        if (header.flags & !flags::KNOWN_MASK) != 0 {
+            return Err(PacketError::InvalidHeader("unknown flags"));
+        }
+        if header.reserved != [0; 3] || header.reserved2 != [0; 6] {
+            return Err(PacketError::InvalidHeader("non-zero reserved bytes"));
+        }
+        if header.get_session_id() == 0 {
+            return Err(PacketError::InvalidHeader("session_id == 0"));
+        }
+        let total_packets = header.get_total_packets();
+        let packet_index = header.get_packet_index();
+        if total_packets == 0
+            || usize::from(total_packets) > crate::MAX_PACKETS_PER_FRAME
+            || packet_index >= total_packets
+        {
+            return Err(PacketError::InvalidHeader("invalid packet index/total"));
+        }
+
         let declared_len = header.get_payload_len() as usize;
-        if payload.len() < declared_len {
+        if payload.len() != declared_len {
             return Err(PacketError::PayloadLengthMismatch {
                 declared: declared_len,
                 actual: payload.len(),
             });
         }
 
-        Ok((header, &payload[..declared_len]))
+        Ok((header, payload))
     }
 }
 
@@ -311,5 +338,72 @@ mod tests {
                 "DEFAULT_MAX_PAYLOAD_SIZE must fit inside 1280-byte IPv6 MTU"
             );
         }
+    }
+
+    #[test]
+    fn parse_rejects_trailing_bytes_and_invalid_header_fields() {
+        let valid = DatagramHeader::new(
+            42,
+            ChannelId::Video,
+            flags::LAST_PACKET_IN_FRAME,
+            1,
+            0,
+            1,
+            10,
+            4,
+        );
+        let mut with_tail = valid.as_bytes().to_vec();
+        with_tail.extend_from_slice(&[1, 2, 3, 4, 5]);
+        assert!(matches!(
+            DatagramHeader::parse(&with_tail),
+            Err(PacketError::PayloadLengthMismatch {
+                declared: 4,
+                actual: 5
+            })
+        ));
+
+        let bad_cases = [
+            DatagramHeader::new(0, ChannelId::Video, 0, 1, 0, 1, 0, 0),
+            DatagramHeader::new(1, ChannelId::Video, 1 << 7, 1, 0, 1, 0, 0),
+            DatagramHeader::new(1, ChannelId::Video, 0, 1, 0, 0, 0, 0),
+            DatagramHeader::new(1, ChannelId::Video, 0, 1, 1, 1, 0, 0),
+            DatagramHeader::new(
+                1,
+                ChannelId::Video,
+                0,
+                1,
+                0,
+                crate::MAX_PACKETS_PER_FRAME as u16 + 1,
+                0,
+                0,
+            ),
+            {
+                let mut h = DatagramHeader::new(1, ChannelId::Video, 0, 1, 0, 1, 0, 0);
+                h.reserved[0] = 1;
+                h
+            },
+            {
+                let mut h = DatagramHeader::new(1, ChannelId::Video, 0, 1, 0, 1, 0, 0);
+                h.reserved2[5] = 1;
+                h
+            },
+        ];
+        for header in bad_cases {
+            assert!(matches!(
+                DatagramHeader::parse(header.as_bytes()),
+                Err(PacketError::InvalidHeader(_))
+            ));
+        }
+
+        // Zero-length non-hole-punch headers remain accepted for byte accounting callers.
+        let empty = DatagramHeader::new(1, ChannelId::AudioHostToClient, 0, 1, 0, 1, 0, 0);
+        assert!(DatagramHeader::parse(empty.as_bytes()).is_ok());
+
+        assert!(is_newer_sequence(1, 0));
+        assert!(is_newer_sequence(0, u32::MAX));
+        assert!(!is_newer_sequence(u32::MAX, 0));
+        assert!(!is_newer_sequence(5, 5));
+        assert!(is_newer_sequence(1 << 30, 0));
+        assert!(!is_newer_sequence(1 << 31, 0));
     }
 }

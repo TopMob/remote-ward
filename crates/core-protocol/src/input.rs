@@ -4,6 +4,17 @@ use serde::{Deserialize, Serialize};
 /// Максимально допустимый размер датаграммы ввода для защиты от OOM
 pub const MAX_INPUT_PACKET_SIZE: u64 = 4096;
 
+/// Bitmask of valid `MouseButton` positions in `HeldInput::buttons` (bits 1..=5).
+pub const VALID_BUTTONS_MASK: u8 = (1 << MouseButton::Left as u8)
+    | (1 << MouseButton::Right as u8)
+    | (1 << MouseButton::Middle as u8)
+    | (1 << MouseButton::X1 as u8)
+    | (1 << MouseButton::X2 as u8);
+
+/// Maximum number of simultaneously held keys accepted from a single input snapshot.
+pub const MAX_SNAPSHOT_HELD_KEYS: usize = 32;
+
+/// На wire-уровне bincode 1.3 кодирует enum как `u32`; `repr(u8)` задаёт битовые позиции для `HeldInput`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MouseButton {
@@ -64,6 +75,17 @@ pub struct HeldInput {
 }
 
 impl HeldInput {
+    pub fn held_key_count(&self) -> usize {
+        self.keys
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
+    }
+
+    pub fn is_valid(&self) -> bool {
+        (self.buttons & !VALID_BUTTONS_MASK) == 0 && self.held_key_count() <= MAX_SNAPSHOT_HELD_KEYS
+    }
+
     pub fn apply(&mut self, event: &InputEvent) {
         match *event {
             InputEvent::Keyboard {
@@ -88,16 +110,26 @@ impl HeldInput {
                     self.buttons &= !bit;
                 }
             }
-            InputEvent::Snapshot(ref state) => self.clone_from(state),
+            InputEvent::Snapshot(ref state) => {
+                self.keys = state.keys;
+                self.buttons = state.buttons & VALID_BUTTONS_MASK;
+            }
             _ => {}
         }
     }
 
     pub fn changes(&self, desired: &Self, mut emit: impl FnMut(InputEvent)) {
+        let mut remaining_key_presses = MAX_SNAPSHOT_HELD_KEYS;
         for down in [false, true] {
             for (i, (&have, &want)) in self.keys.iter().zip(&desired.keys).enumerate() {
                 let mut changed = if down { want & !have } else { have & !want };
                 while changed != 0 {
+                    if down {
+                        if remaining_key_presses == 0 {
+                            break;
+                        }
+                        remaining_key_presses -= 1;
+                    }
                     let key = i * 64 + changed.trailing_zeros() as usize;
                     emit(InputEvent::keyboard((key % 256) as u16, down, key >= 256));
                     changed &= changed - 1;
@@ -158,24 +190,28 @@ impl InputPacket {
         if out_buf.is_empty() {
             return Err(bincode::ErrorKind::SizeLimit.into());
         }
-        out_buf[0] = crate::packet::MSG_TYPE_INPUT;
         let mut cursor = std::io::Cursor::new(&mut out_buf[1..]);
         bincode::DefaultOptions::new()
             .with_fixint_encoding()
-            .allow_trailing_bytes()
             .with_limit(MAX_INPUT_PACKET_SIZE)
             .serialize_into(&mut cursor, self)?;
-        Ok(1 + cursor.position() as usize)
+        let written = cursor.position() as usize;
+        out_buf[0] = crate::packet::MSG_TYPE_INPUT;
+        Ok(1 + written)
     }
 
     /// Строгая десериализация из сетевой датаграммы с префиксом MSG_TYPE_INPUT с лимитом размера
     pub fn from_packet(packet: &[u8]) -> Result<Self, bincode::Error> {
         if packet.first() == Some(&crate::packet::MSG_TYPE_INPUT) {
+            let body = &packet[1..];
+            if body.len() as u64 > MAX_INPUT_PACKET_SIZE {
+                return Err(bincode::ErrorKind::SizeLimit.into());
+            }
             bincode::DefaultOptions::new()
                 .with_fixint_encoding()
-                .allow_trailing_bytes()
+                .reject_trailing_bytes()
                 .with_limit(MAX_INPUT_PACKET_SIZE)
-                .deserialize(&packet[1..])
+                .deserialize(body)
         } else {
             Err(
                 bincode::ErrorKind::Custom("Пакет не содержит префикс MSG_TYPE_INPUT".to_string())
@@ -201,9 +237,12 @@ impl InputEvent {
 
     /// Десериализация бинарного пакета ввода с защитой от OOM
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, bincode::Error> {
+        if bytes.len() as u64 > MAX_INPUT_PACKET_SIZE {
+            return Err(bincode::ErrorKind::SizeLimit.into());
+        }
         bincode::DefaultOptions::new()
             .with_fixint_encoding()
-            .allow_trailing_bytes()
+            .reject_trailing_bytes()
             .with_limit(MAX_INPUT_PACKET_SIZE)
             .deserialize(bytes)
     }
@@ -240,5 +279,73 @@ mod tests {
             assert_eq!(event.to_bytes().unwrap(), legacy);
             assert_eq!(InputEvent::from_bytes(&legacy).unwrap(), event);
         }
+    }
+
+    #[test]
+    fn snapshot_masks_buttons_and_bounds_key_press_expansion() {
+        let rogue = HeldInput {
+            keys: [!0u64; 8],
+            buttons: 0xFF,
+        };
+        assert!(!rogue.is_valid());
+        assert_eq!(rogue.held_key_count(), 512);
+
+        let mut held = HeldInput::default();
+        held.apply(&InputEvent::Snapshot(rogue.clone()));
+        assert_eq!(held.buttons, VALID_BUTTONS_MASK);
+
+        let mut emitted_keys = 0usize;
+        let mut emitted_buttons = 0usize;
+        HeldInput::default().changes(&rogue, |event| match event {
+            InputEvent::Keyboard { is_down: true, .. } => emitted_keys += 1,
+            InputEvent::MouseButton {
+                state: ButtonState::Pressed,
+                ..
+            } => emitted_buttons += 1,
+            other => panic!("unexpected event: {other:?}"),
+        });
+        assert_eq!(emitted_keys, MAX_SNAPSHOT_HELD_KEYS);
+        assert_eq!(emitted_buttons, 5);
+
+        // Releases are never capped so full held state can always clear.
+        let mut released_keys = 0usize;
+        let mut released_buttons = 0usize;
+        held.changes(&HeldInput::default(), |event| match event {
+            InputEvent::Keyboard { is_down: false, .. } => released_keys += 1,
+            InputEvent::MouseButton {
+                state: ButtonState::Released,
+                ..
+            } => released_buttons += 1,
+            other => panic!("unexpected event: {other:?}"),
+        });
+        assert_eq!(released_keys, 512);
+        assert_eq!(released_buttons, 5);
+
+        let mut clean = HeldInput::default();
+        clean.apply(&InputEvent::Snapshot(HeldInput {
+            keys: [0; 8],
+            buttons: 0b1100_0001,
+        }));
+        assert_eq!(clean, HeldInput::default());
+        assert!(clean.is_valid());
+    }
+
+    #[test]
+    fn input_rejects_trailing_bytes_and_preserves_prefix_on_short_slice() {
+        let packet = InputPacket::new(7, 1, InputEvent::Snapshot(HeldInput::default()));
+        let mut wire = packet.to_packet().unwrap();
+        assert_eq!(wire.len(), 82);
+        wire.push(0);
+        assert!(InputPacket::from_packet(&wire).is_err());
+
+        let mut event_wire = InputEvent::MouseMoveRelative { dx: 1, dy: 2 }
+            .to_bytes()
+            .unwrap();
+        event_wire.push(0);
+        assert!(InputEvent::from_bytes(&event_wire).is_err());
+
+        let mut short = [0xAAu8; 4];
+        assert!(packet.write_to_slice(&mut short).is_err());
+        assert_eq!(short[0], 0xAA);
     }
 }

@@ -3,7 +3,7 @@ use thiserror::Error;
 
 /// Единый максимальный лимит UDP-фрагментов на один видеокадр для всех компонентов
 /// (`FramePacketizer`, `NackBuffer`, `FrameReassembler`).
-/// 2048 * 1380 байт ≈ 2.82 МБ на кадр.
+/// С `DEFAULT_MAX_PAYLOAD_SIZE` (1160 байт): 2048 * 1160 = 2 375 680 байт (~2.27 МиБ) на кадр.
 pub const MAX_PACKETS_PER_FRAME: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -12,6 +12,7 @@ pub enum FramePacketizeError {
     TooManyPackets { required: usize, max: usize },
 }
 
+/// Заголовок кодируется через bincode 1.3 с дискриминантом `u32` (атрибут `repr(u8)` влияет только на представление в памяти).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum VideoCodec {
@@ -117,6 +118,9 @@ impl FramePacketizer {
         payload: &[u8],
         out_buf: &mut [u8],
     ) -> usize {
+        if usize::from(header.get_payload_len()) != payload.len() {
+            return 0;
+        }
         let header_bytes = bytemuck::bytes_of(header);
         let total_len = header_bytes.len() + payload.len();
         if out_buf.len() < total_len {
@@ -140,6 +144,7 @@ impl FramePacketizer {
         max_payload_size: usize,
         out_packets: &mut Vec<Vec<u8>>,
     ) -> Result<usize, FramePacketizeError> {
+        let effective_max = max_payload_size.clamp(1, u16::MAX as usize);
         let mut count = 0usize;
         for (header, chunk) in Self::try_packetize(
             session_id,
@@ -147,11 +152,11 @@ impl FramePacketizer {
             timestamp_us,
             is_keyframe,
             frame_data,
-            max_payload_size,
+            effective_max,
         )? {
             if count == out_packets.len() {
                 out_packets.push(Vec::with_capacity(
-                    super::packet::DatagramHeader::SIZE + max_payload_size.max(1),
+                    super::packet::DatagramHeader::SIZE + effective_max,
                 ));
             }
             let buf = &mut out_packets[count];
@@ -299,5 +304,56 @@ mod tests {
             MAX_PACKETS_PER_FRAME
         );
         assert!(capped.last().unwrap().0.is_last_packet());
+    }
+
+    #[test]
+    fn frame_capacity_and_write_datagram_bounds_match_contract() {
+        assert_eq!(
+            MAX_PACKETS_PER_FRAME * crate::DEFAULT_MAX_PAYLOAD_SIZE,
+            2_375_680
+        );
+        assert_eq!(FramePacketizer::required_packet_count(0, 100), 0);
+        assert_eq!(FramePacketizer::required_packet_count(10, 0), 10);
+
+        let mut pool = Vec::new();
+        let count = FramePacketizer::packetize_into_pool(
+            1,
+            2,
+            3,
+            true,
+            &[7u8; 64],
+            u16::MAX as usize + 1024,
+            &mut pool,
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            pool[0].capacity(),
+            crate::DatagramHeader::SIZE + u16::MAX as usize
+        );
+
+        let header = crate::DatagramHeader::new(
+            1,
+            crate::ChannelId::Video,
+            crate::flags::LAST_PACKET_IN_FRAME,
+            1,
+            0,
+            1,
+            0,
+            4,
+        );
+        let mut out = [0u8; 64];
+        assert_eq!(
+            FramePacketizer::write_datagram(&header, &[1, 2], &mut out),
+            0
+        );
+        assert_eq!(
+            FramePacketizer::write_datagram(&header, &[1, 2, 3, 4], &mut out),
+            crate::DatagramHeader::SIZE + 4
+        );
+        assert_eq!(
+            FramePacketizer::write_datagram(&header, &[1, 2, 3, 4], &mut out[..16]),
+            0
+        );
     }
 }

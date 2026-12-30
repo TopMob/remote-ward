@@ -127,18 +127,56 @@ mod tests {
 
     #[test]
     fn test_client_server_hello_roundtrip() {
+        let client_hello = ClientHello {
+            client_name: "test-client".into(),
+            client_version: "0.2.0".into(),
+            protocol_version: u32::from(PROTOCOL_VERSION),
+            client_token: 42,
+            supported_codecs: vec![VideoCodec::H264, VideoCodec::HEVC],
+            preferred_codec: Some(VideoCodec::HEVC),
+            screen_width: 2560,
+            screen_height: 1440,
+            target_fps: 120,
+            display_refresh_rate: 144,
+            supports_tearing: true,
+            dpi_scale: 1.25,
+            video_port: 54000,
+            supports_nack: true,
+        };
+        let client_msg = ControlMessage::ClientHello(client_hello.clone());
+        let client_pkt = client_msg.to_packet().expect("serialize client hello");
+        match ControlMessage::from_packet(&client_pkt).expect("deserialize client hello") {
+            ControlMessage::ClientHello(h) => {
+                assert_eq!(h.client_name, client_hello.client_name);
+                assert_eq!(h.client_version, client_hello.client_version);
+                assert_eq!(h.protocol_version, u32::from(PROTOCOL_VERSION));
+                assert_eq!(h.client_token, 42);
+                assert_eq!(h.supported_codecs, client_hello.supported_codecs);
+                assert_eq!(h.preferred_codec, client_hello.preferred_codec);
+                assert_eq!(h.screen_width, 2560);
+                assert_eq!(h.screen_height, 1440);
+                assert_eq!(h.target_fps, 120);
+                assert_eq!(h.display_refresh_rate, 144);
+                assert!(h.supports_tearing);
+                assert_eq!(h.dpi_scale, 1.25);
+                assert_eq!(h.video_port, 54000);
+                assert!(h.supports_nack);
+            }
+            _ => panic!("Expected ClientHello"),
+        }
+
         let server_hello = ControlMessage::ServerHello(ServerHello {
             server_name: "test-server".into(),
             server_version: "0.1.0".into(),
-            protocol_version: 1,
+            protocol_version: u32::from(PROTOCOL_VERSION),
             session_id: 100,
-            selected_codec: VideoCodec::H264,
+            selected_codec: VideoCodec::HEVC,
             strategy: StreamingStrategy::UltraLan,
             width: 1920,
             height: 1080,
             target_fps: 120,
             nack_enabled: true,
-            video_port: 48000,
+            video_port: 55555,
         });
 
         let pkt = server_hello.to_packet().expect("serialize");
@@ -146,11 +184,26 @@ mod tests {
         match decoded {
             ControlMessage::ServerHello(h) => {
                 assert_eq!(h.server_name, "test-server");
+                assert_eq!(h.server_version, "0.1.0");
+                assert_eq!(h.protocol_version, u32::from(PROTOCOL_VERSION));
+                assert_eq!(h.session_id, 100);
+                assert_eq!(h.selected_codec, VideoCodec::HEVC);
                 assert_eq!(h.strategy, StreamingStrategy::UltraLan);
+                assert_eq!(h.width, 1920);
+                assert_eq!(h.height, 1080);
                 assert_eq!(h.target_fps, 120);
+                assert!(h.nack_enabled);
+                assert_eq!(h.video_port, 55555);
             }
             _ => panic!("Expected ServerHello"),
         }
+
+        assert!(valid_stream_size(2, 2));
+        assert!(valid_stream_size(8192, 4320));
+        assert!(!valid_stream_size(0, 1080));
+        assert!(!valid_stream_size(1921, 1080));
+        assert!(!valid_stream_size(8194, 1080));
+        assert!(!valid_stream_size(8192, 4322));
     }
 
     #[test]

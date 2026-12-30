@@ -1,5 +1,61 @@
 use super::*;
 impl RemoteWardClientApp {
+    fn remote_cursor_for_draw(&self) -> Option<(Arc<DecodedCursorShape>, i32, i32)> {
+        if self.launcher_ui.show_overlay
+            || self.stream_notice().is_some()
+            || self.launcher_ui.relative_mouse
+        {
+            return None;
+        }
+        let session = self.session.as_ref()?;
+        session.cursor_state.lock().render_snapshot()
+    }
+
+    pub(super) fn sync_remote_cursor_visibility(&mut self) {
+        let focused = self.window.as_ref().is_some_and(Window::has_focus);
+        let has_remote_cursor = focused && self.remote_cursor_for_draw().is_some();
+        let should_hide = has_remote_cursor && !self.mouse_captured;
+        if should_hide && !self.os_cursor_hidden_for_remote {
+            if let Some(ref window) = self.window {
+                window.set_cursor_visible(false);
+            }
+            self.os_cursor_hidden_for_remote = true;
+        } else if !should_hide && self.os_cursor_hidden_for_remote {
+            if !self.mouse_captured {
+                if let Some(ref window) = self.window {
+                    window.set_cursor_visible(true);
+                }
+            }
+            self.os_cursor_hidden_for_remote = false;
+        }
+    }
+
+    fn draw_remote_cursor(&mut self) -> bool {
+        let Some((shape, cx, cy)) = self.remote_cursor_for_draw() else {
+            return true;
+        };
+        let draw_res = self.renderer.as_mut().map(|d3d11| {
+            d3d11.draw_cursor(
+                shape.shape_id,
+                shape.width,
+                shape.height,
+                shape.hotspot_x,
+                shape.hotspot_y,
+                &shape.rgba,
+                cx,
+                cy,
+            )
+        });
+        if let Some(Err(e)) = draw_res {
+            if self.renderer.as_ref().is_some_and(|r| r.is_device_lost()) {
+                self.handle_renderer_error("cursor draw", &e);
+                return false;
+            }
+            tracing::warn!("Ошибка отрисовки курсора: {:?}", e);
+        }
+        true
+    }
+
     pub(super) fn get_hwnd(&self) -> Option<HWND> {
         let window = self.window.as_ref()?;
         if let Ok(handle) = window.window_handle() {
@@ -559,12 +615,14 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
             WindowEvent::Focused(true) => {
                 self.last_cursor_pixel = None;
                 self.sync_stream_input();
+                self.sync_remote_cursor_visibility();
             }
             WindowEvent::Focused(false) => {
                 self.modifiers = Default::default();
                 self.last_cursor_pixel = None;
                 self.launcher_ui.recording = None;
                 self.release_held_inputs();
+                self.sync_remote_cursor_visibility();
             }
             WindowEvent::KeyboardInput {
                 event: key_event, ..
@@ -826,6 +884,19 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
             self.toggle_hud_overlay();
         }
         self.sync_stream_input();
+        if let Some(ref session) = self.session {
+            let rev = session.cursor_state.lock().revision;
+            if rev != self.last_cursor_revision {
+                self.last_cursor_revision = rev;
+                if !self.launcher_ui.show_overlay
+                    && self.stream_notice().is_none()
+                    && !self.launcher_ui.relative_mouse
+                {
+                    self.needs_redraw = true;
+                }
+            }
+        }
+        self.sync_remote_cursor_visibility();
         event_loop.set_control_flow(ControlFlow::WaitUntil(
             Instant::now() + Duration::from_millis(32),
         ));
@@ -878,6 +949,8 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                         self.keyboard.reset();
                         self.keyboard.configure(&self.app_config);
                         self.last_cursor_pixel = None;
+                        self.last_cursor_revision = 0;
+                        self.os_cursor_hidden_for_remote = false;
                         self.frames_rendered = 0;
                         self.last_fps = 0;
                         self.last_stats_instant = Instant::now();
@@ -891,6 +964,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                         self.launcher_ui.hud.transfer = session.transfer.clone();
                         self.session = Some(session);
                         self.sync_stream_input();
+                        self.sync_remote_cursor_visibility();
                     }
                     Err(err) => {
                         tracing::warn!("Не удалось подключиться к хосту: {}", err);
@@ -1113,6 +1187,8 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                         renderer.clear([0., 0., 0., 1.]);
                     }
                     self.suspend_video_input();
+                } else if !self.draw_remote_cursor() {
+                    return;
                 }
                 if self.renderer.is_some() {
                     match self.paint_egui_and_present(
@@ -1233,6 +1309,8 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                     if self.handle_renderer_error("HUD redraw_last_frame", &e) {
                         return;
                     }
+                } else if matches!(redraw_res, Some(Ok(true))) && !self.draw_remote_cursor() {
+                    return;
                 }
 
                 if self.renderer.is_some() {

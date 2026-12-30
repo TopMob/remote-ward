@@ -805,6 +805,147 @@ pub(super) fn start_decoder(
     ))
 }
 
+pub(super) fn decompress_cursor_rgba(
+    width: u16,
+    height: u16,
+    rgba_zstd: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    if !(1..=core_protocol::MAX_CURSOR_DIM).contains(&width)
+        || !(1..=core_protocol::MAX_CURSOR_DIM).contains(&height)
+    {
+        return Err("cursor dimensions out of range");
+    }
+    if rgba_zstd.is_empty() || rgba_zstd.len() > core_protocol::MAX_CURSOR_COMPRESSED_BYTES {
+        return Err("cursor compressed payload size out of range");
+    }
+    let expected = usize::from(width)
+        .checked_mul(usize::from(height))
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("cursor dimensions overflow")?;
+    host_server::decompress_bounded_zstd(rgba_zstd, expected)
+        .map_err(|_| "cursor zstd decompression failed or size mismatch")
+}
+
+pub(super) fn apply_cursor_shape_msg(
+    state: &parking_lot::Mutex<RemoteCursorState>,
+    shape_id: u64,
+    width: u16,
+    height: u16,
+    hotspot_x: u16,
+    hotspot_y: u16,
+    rgba_zstd: &[u8],
+) -> Result<bool, &'static str> {
+    if shape_id == 0 {
+        return Err("cursor shape_id must be non-zero");
+    }
+    if !(1..=core_protocol::MAX_CURSOR_DIM).contains(&width)
+        || !(1..=core_protocol::MAX_CURSOR_DIM).contains(&height)
+    {
+        return Err("cursor dimensions out of range");
+    }
+    if hotspot_x >= width || hotspot_y >= height {
+        return Err("cursor hotspot out of bounds");
+    }
+    if !state.lock().active {
+        return Ok(false);
+    }
+    let rgba = decompress_cursor_rgba(width, height, rgba_zstd)?;
+    Ok(state.lock().set_shape(DecodedCursorShape {
+        shape_id,
+        width,
+        height,
+        hotspot_x,
+        hotspot_y,
+        rgba,
+    }))
+}
+
+#[cfg(test)]
+mod cursor_decompress_tests {
+    use super::*;
+
+    fn zstd_rle_frame(byte: u8, count: usize) -> Vec<u8> {
+        let mut out = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x38];
+        let mut remaining = count;
+        while remaining > 0 {
+            let chunk = remaining.min(131_071);
+            remaining -= chunk;
+            let last = u32::from(remaining == 0);
+            let header = last | (1 << 1) | ((chunk as u32) << 3);
+            out.extend_from_slice(&header.to_le_bytes()[..3]);
+            out.push(byte);
+        }
+        out
+    }
+
+    #[test]
+    fn cursor_decompress_accepts_valid_shape() {
+        let payload = zstd_rle_frame(0xAB, 2 * 2 * 4);
+        let decoded = decompress_cursor_rgba(2, 2, &payload).unwrap();
+        assert_eq!(decoded, vec![0xAB; 16]);
+
+        let max_expected = usize::from(core_protocol::MAX_CURSOR_DIM)
+            * usize::from(core_protocol::MAX_CURSOR_DIM)
+            * 4;
+        let max_payload = zstd_rle_frame(0x7F, max_expected);
+        let max_decoded = decompress_cursor_rgba(
+            core_protocol::MAX_CURSOR_DIM,
+            core_protocol::MAX_CURSOR_DIM,
+            &max_payload,
+        )
+        .unwrap();
+        assert_eq!(max_decoded.len(), max_expected);
+    }
+
+    #[test]
+    fn cursor_decompress_rejects_zip_bomb() {
+        let bomb_small = zstd_rle_frame(0, 256 * 1024);
+        assert!(bomb_small.len() < 32);
+        let err = host_server::decompress_bounded_zstd(&bomb_small, 4).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds expected size"), "{err}");
+        assert!(decompress_cursor_rgba(1, 1, &bomb_small).is_err());
+
+        let max_expected = usize::from(core_protocol::MAX_CURSOR_DIM)
+            * usize::from(core_protocol::MAX_CURSOR_DIM)
+            * 4;
+        let bomb_over_max = zstd_rle_frame(0, max_expected + 1);
+        let err = host_server::decompress_bounded_zstd(&bomb_over_max, max_expected).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds expected size"), "{err}");
+        assert!(decompress_cursor_rgba(
+            core_protocol::MAX_CURSOR_DIM,
+            core_protocol::MAX_CURSOR_DIM,
+            &bomb_over_max,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn cursor_decompress_rejects_length_mismatch_and_invalid_dims() {
+        let short_payload = zstd_rle_frame(1, 15);
+        let err = host_server::decompress_bounded_zstd(&short_payload, 16).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("length mismatch"), "{err}");
+        assert!(decompress_cursor_rgba(2, 2, &short_payload).is_err());
+
+        let long_payload = zstd_rle_frame(1, 17);
+        let err = host_server::decompress_bounded_zstd(&long_payload, 16).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds expected size"), "{err}");
+        assert!(decompress_cursor_rgba(2, 2, &long_payload).is_err());
+
+        assert!(decompress_cursor_rgba(2, 2, &[0xFF, 0x00, 0x01]).is_err());
+        assert!(decompress_cursor_rgba(0, 2, &zstd_rle_frame(1, 4)).is_err());
+        assert!(decompress_cursor_rgba(
+            core_protocol::MAX_CURSOR_DIM + 1,
+            1,
+            &zstd_rle_frame(1, 4)
+        )
+        .is_err());
+    }
+}
+
 pub(super) async fn spawn_streaming_pipeline(
     host_endpoint: String,
     config: &AppConfig,
@@ -947,6 +1088,7 @@ pub(super) async fn spawn_streaming_pipeline(
         monitor_resize_tx,
         buf_pool_tx_session,
     } = channels;
+    let cursor_proxy = proxy.clone();
     let _ = frame_queue.proxy.set(proxy);
     let session_id = server_hello.session_id;
     control_socket.activate(host_ctrl_addr, session_id);
@@ -1048,6 +1190,24 @@ pub(super) async fn spawn_streaming_pipeline(
         None
     };
     let transfer = files.as_ref().map(|peer| peer.handle.clone());
+    let has_files = files.is_some();
+    let desired_caps = core_protocol::CAP_CURSOR
+        | if has_files {
+            core_protocol::CAP_FILES
+        } else {
+            0
+        };
+    let cursor_state = Arc::new(parking_lot::Mutex::new(RemoteCursorState::default()));
+    let cursor_state_ctrl = Arc::clone(&cursor_state);
+    let cursor_state_ping = Arc::clone(&cursor_state);
+    let caps_replied = Arc::new(AtomicBool::new(false));
+    let caps_replied_ctrl = Arc::clone(&caps_replied);
+    let caps_replied_ping = Arc::clone(&caps_replied);
+    let _ = control_cmd_tx.send(ControlMessage::Capabilities {
+        session_id,
+        bits: desired_caps,
+        reply: false,
+    });
     let current_rtt_rx = Arc::clone(&current_rtt_us);
     let feedback_heartbeat = heartbeat.clone();
     tasks.push(tokio::spawn(async move {
@@ -1078,8 +1238,64 @@ pub(super) async fn spawn_streaming_pipeline(
                             ControlMessage::Capabilities {
                                 bits, reply: true, ..
                             } => {
+                                caps_replied_ctrl.store(true, Ordering::Release);
+                                if (bits & core_protocol::CAP_CURSOR) != 0 {
+                                    cursor_state_ctrl.lock().activate();
+                                }
                                 if let Some(peer) = &files {
                                     peer.negotiate(bits);
+                                }
+                            }
+                            ControlMessage::CursorShape {
+                                shape_id,
+                                width,
+                                height,
+                                hotspot_x,
+                                hotspot_y,
+                                rgba_zstd,
+                                ..
+                            } => match apply_cursor_shape_msg(
+                                &cursor_state_ctrl,
+                                shape_id,
+                                width,
+                                height,
+                                hotspot_x,
+                                hotspot_y,
+                                &rgba_zstd,
+                            ) {
+                                Ok(true) => {
+                                    if let Some(ref p) = cursor_proxy {
+                                        let _ = p.send_event(tray::Event::Wake);
+                                    }
+                                }
+                                Ok(false) => {}
+                                Err(reason) => {
+                                    tracing::debug!(
+                                        shape_id,
+                                        width,
+                                        height,
+                                        reason,
+                                        "rejected cursor shape"
+                                    );
+                                }
+                            },
+                            ControlMessage::CursorState {
+                                shape_id,
+                                x,
+                                y,
+                                visible,
+                                ..
+                            } => {
+                                let changed = cursor_state_ctrl.lock().set_pos(CursorPos {
+                                    shape_id,
+                                    x,
+                                    y,
+                                    visible,
+                                });
+                                if changed {
+                                    if let Some(ref p) = cursor_proxy {
+                                        let _ = p.send_event(tray::Event::Wake);
+                                    }
                                 }
                             }
                             ControlMessage::Transfer { id, packet, .. } => {
@@ -1351,6 +1567,7 @@ pub(super) async fn spawn_streaming_pipeline(
     let audio_ping = sound.clone();
     let commands = control_cmd_tx.clone();
     tasks.push(tokio::spawn(async move {
+        let mut caps_attempts = 1u32;
         let mut ticks = tokio::time::interval(health::PING_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while is_running_ping.load(Ordering::Acquire) {
@@ -1360,6 +1577,17 @@ pub(super) async fn spawn_streaming_pipeline(
             }
             if !is_running_ping.load(Ordering::Acquire) {
                 break;
+            }
+            let cursor_active = cursor_state_ping.lock().active;
+            let need_caps_retry =
+                !caps_replied_ping.load(Ordering::Acquire) || (has_files && !cursor_active);
+            if need_caps_retry && caps_attempts < 5 {
+                caps_attempts += 1;
+                let _ = commands.send(ControlMessage::Capabilities {
+                    session_id,
+                    bits: desired_caps,
+                    reply: false,
+                });
             }
             let (sequence, send_timestamp_us) = heartbeat_tx.lock().ping(Instant::now());
             if !audio_ping.confirmed.load(Ordering::Acquire) || sequence % 20 == 0 {
@@ -1976,6 +2204,7 @@ pub(super) async fn spawn_streaming_pipeline(
         sound,
         clipboard,
         transfer,
+        cursor_state,
         disconnect_reason,
     };
 

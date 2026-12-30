@@ -15,19 +15,22 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
-    ID3D11RenderTargetView, ID3D11Resource, ID3D11SamplerState, ID3D11ShaderResourceView,
-    ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_BOX, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_FLAG,
+    D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
+    ID3D11PixelShader, ID3D11RenderTargetView, ID3D11Resource, ID3D11SamplerState,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
+    D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BOX, D3D11_BUFFER_DESC,
+    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_FLAG,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD, D3D11_RENDER_TARGET_BLEND_DESC,
+    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
+    D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_SRV,
     D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
     D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM,
-    DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, IDXGIAdapter, IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGIFactory5,
@@ -147,6 +150,177 @@ float4 main(VSOutput input) : SV_Target {
 }
 "#;
 
+const VS_CURSOR_HLSL: &str = r#"
+cbuffer CursorConstants : register(b0) {
+    float4 u_ndc_rect;
+};
+
+struct VSOutput {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VSOutput main(uint id : SV_VertexID) {
+    VSOutput output;
+    float2 uvs[4] = {
+        float2(0.0, 0.0),
+        float2(1.0, 0.0),
+        float2(0.0, 1.0),
+        float2(1.0, 1.0)
+    };
+    float2 uv = uvs[id];
+    output.pos = float4(
+        lerp(u_ndc_rect.x, u_ndc_rect.z, uv.x),
+        lerp(u_ndc_rect.y, u_ndc_rect.w, uv.y),
+        0.0,
+        1.0
+    );
+    output.uv = uv;
+    return output;
+}
+"#;
+
+const PS_CURSOR_HLSL: &str = r#"
+Texture2D<float4> texCursor : register(t0);
+SamplerState      samp      : register(s0);
+
+struct VSOutput {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+float4 main(VSOutput input) : SV_Target {
+    return texCursor.Sample(samp, input.uv);
+}
+"#;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CursorQuadRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+fn compute_letterbox_viewport(
+    surface_w: u32,
+    surface_h: u32,
+    tex_w: u32,
+    tex_h: u32,
+) -> (f32, f32, f32, f32) {
+    if tex_w > 0 && tex_h > 0 && surface_w > 0 && surface_h > 0 {
+        let scale = (surface_w as f32 / tex_w as f32).min(surface_h as f32 / tex_h as f32);
+        let tw = (tex_w as f32 * scale).round();
+        let th = (tex_h as f32 * scale).round();
+        let ox = ((surface_w as f32 - tw) / 2.0).round();
+        let oy = ((surface_h as f32 - th) / 2.0).round();
+        (ox, oy, tw, th)
+    } else {
+        (0.0, 0.0, surface_w as f32, surface_h as f32)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_cursor_rect(
+    surface_w: u32,
+    surface_h: u32,
+    tex_w: u32,
+    tex_h: u32,
+    cursor_x: i32,
+    cursor_y: i32,
+    hotspot_x: u16,
+    hotspot_y: u16,
+    cursor_w: u16,
+    cursor_h: u16,
+) -> Option<CursorQuadRect> {
+    if surface_w == 0
+        || surface_h == 0
+        || tex_w == 0
+        || tex_h == 0
+        || cursor_w == 0
+        || cursor_h == 0
+    {
+        return None;
+    }
+    let (vp_x, vp_y, vp_w, vp_h) = compute_letterbox_viewport(surface_w, surface_h, tex_w, tex_h);
+    if vp_w <= 0.0 || vp_h <= 0.0 {
+        return None;
+    }
+    let scale_x = vp_w / tex_w as f32;
+    let scale_y = vp_h / tex_h as f32;
+    let left_src = cursor_x as f64 - hotspot_x as f64;
+    let top_src = cursor_y as f64 - hotspot_y as f64;
+    let x = vp_x + (left_src as f32) * scale_x;
+    let y = vp_y + (top_src as f32) * scale_y;
+    let w = cursor_w as f32 * scale_x;
+    let h = cursor_h as f32 * scale_y;
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
+    {
+        return None;
+    }
+    if x + w <= vp_x || x >= vp_x + vp_w || y + h <= vp_y || y >= vp_y + vp_h {
+        return None;
+    }
+    Some(CursorQuadRect { x, y, w, h })
+}
+
+struct CursorPipeline {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    cb: ID3D11Buffer,
+    blend_state: ID3D11BlendState,
+}
+
+impl CursorPipeline {
+    fn new(device: &ID3D11Device) -> Result<Self, windows::core::Error> {
+        let vs = compile_vertex_shader(device, VS_CURSOR_HLSL)?;
+        let ps = compile_pixel_shader(device, PS_CURSOR_HLSL)?;
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: 16,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
+        let mut cb = None;
+        // SAFETY: cb_desc describes a valid 16-byte dynamic constant buffer on `device`.
+        unsafe {
+            device.CreateBuffer(&cb_desc, None, Some(&mut cb))?;
+        }
+        let cb = cb.ok_or(E_POINTER)?;
+
+        let mut blend_desc = D3D11_BLEND_DESC::default();
+        blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: windows::Win32::Foundation::BOOL(1),
+            SrcBlend: D3D11_BLEND_SRC_ALPHA,
+            DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D11_BLEND_ONE,
+            DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOpAlpha: D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        let mut blend_state = None;
+        // SAFETY: blend_desc contains valid straight-alpha blend constants on `device`.
+        unsafe {
+            device.CreateBlendState(&blend_desc, Some(&mut blend_state))?;
+        }
+        let blend_state = blend_state.ok_or(E_POINTER)?;
+        Ok(Self {
+            vs,
+            ps,
+            cb,
+            blend_state,
+        })
+    }
+}
+
+struct CachedCursorTexture {
+    shape_id: u64,
+    _tex: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum LastFrameSource {
     None,
@@ -199,6 +373,8 @@ pub struct D3D11Renderer {
     gpu_tex_w: u32,
     gpu_tex_h: u32,
     last_frame_source: LastFrameSource,
+    cursor_pipeline: Option<CursorPipeline>,
+    cursor_texture: Option<CachedCursorTexture>,
     egui_painter: crate::egui_painter::D3D11EguiPainter,
     pub tearing_supported: bool,
     width: u32,
@@ -718,6 +894,8 @@ impl D3D11Renderer {
             gpu_tex_w: 0,
             gpu_tex_h: 0,
             last_frame_source: LastFrameSource::None,
+            cursor_pipeline: None,
+            cursor_texture: None,
             egui_painter,
             tearing_supported: allow_tearing,
             width: actual_w,
@@ -734,7 +912,9 @@ impl D3D11Renderer {
     /// Обновление размеров SwapChain при изменении размера окна
     pub fn leave_stream(&mut self, reconnect: bool) {
         self.last_frame_source.leave_stream(reconnect);
+        self.cursor_texture = None;
         if !reconnect {
+            self.cursor_pipeline = None;
             self.tex_y = None;
             self.tex_uv = None;
             self.srv_y = None;
@@ -1001,6 +1181,125 @@ impl D3D11Renderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_cursor(
+        &mut self,
+        shape_id: u64,
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+        rgba: &[u8],
+        x: i32,
+        y: i32,
+    ) -> Result<bool, windows::core::Error> {
+        let rtv = match self.render_target.as_ref() {
+            Some(r) => r,
+            None => return Ok(false),
+        };
+        let (tex_w, tex_h) = match self.last_frame_source {
+            LastFrameSource::Gpu => (self.gpu_tex_w, self.gpu_tex_h),
+            LastFrameSource::Cpu => (self.tex_w, self.tex_h),
+            LastFrameSource::None => return Ok(false),
+        };
+        if shape_id == 0
+            || !(1..=core_protocol::MAX_CURSOR_DIM).contains(&width)
+            || !(1..=core_protocol::MAX_CURSOR_DIM).contains(&height)
+            || hotspot_x >= width
+            || hotspot_y >= height
+        {
+            return Ok(false);
+        }
+        let expected_bytes = usize::from(width) * usize::from(height) * 4;
+        if rgba.len() != expected_bytes {
+            return Err(E_INVALIDARG.into());
+        }
+        let Some(rect) = compute_cursor_rect(
+            self.width,
+            self.height,
+            tex_w,
+            tex_h,
+            x,
+            y,
+            hotspot_x,
+            hotspot_y,
+            width,
+            height,
+        ) else {
+            return Ok(false);
+        };
+        let (vp_x, vp_y, vp_w, vp_h) =
+            compute_letterbox_viewport(self.width, self.height, tex_w, tex_h);
+        if vp_w <= 0.0 || vp_h <= 0.0 {
+            return Ok(false);
+        }
+
+        if self.cursor_pipeline.is_none() {
+            self.cursor_pipeline = Some(CursorPipeline::new(&self.device)?);
+        }
+        if self
+            .cursor_texture
+            .as_ref()
+            .is_none_or(|cached| cached.shape_id != shape_id)
+        {
+            self.cursor_texture = None;
+            let uploaded = create_cursor_texture(&self.device, shape_id, width, height, rgba)?;
+            self.cursor_texture = Some(uploaded);
+        }
+
+        let pipeline = self.cursor_pipeline.as_ref().ok_or(E_POINTER)?;
+        let cursor_tex = self.cursor_texture.as_ref().ok_or(E_POINTER)?;
+        let ndc_rect = [
+            2.0 * (rect.x - vp_x) / vp_w - 1.0,
+            1.0 - 2.0 * (rect.y - vp_y) / vp_h,
+            2.0 * (rect.x + rect.w - vp_x) / vp_w - 1.0,
+            1.0 - 2.0 * (rect.y + rect.h - vp_y) / vp_h,
+        ];
+
+        // SAFETY: All bound COM resources live on `self.device` for the duration of the draw call.
+        unsafe {
+            {
+                let mapped = Mapping::new(&self.context, &pipeline.cb, D3D11_MAP_WRITE_DISCARD)?;
+                // SAFETY: `pipeline.cb` is 16 bytes and `ndc_rect` is 4 x f32 (16 bytes).
+                std::ptr::copy_nonoverlapping(
+                    ndc_rect.as_ptr().cast::<u8>(),
+                    mapped.data.as_ptr(),
+                    16,
+                );
+            }
+            let viewport = D3D11_VIEWPORT {
+                TopLeftX: vp_x,
+                TopLeftY: vp_y,
+                Width: vp_w,
+                Height: vp_h,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            self.context.RSSetViewports(Some(&[viewport]));
+            self.context
+                .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            self.context
+                .OMSetBlendState(&pipeline.blend_state, None, 0xFFFFFFFF);
+            self.context.RSSetState(None);
+            self.context.IASetInputLayout(None);
+            self.context
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            self.context.VSSetShader(&pipeline.vs, None);
+            self.context
+                .VSSetConstantBuffers(0, Some(&[Some(pipeline.cb.clone())]));
+            self.context.PSSetShader(&pipeline.ps, None);
+            self.context
+                .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            let srvs = [Some(cursor_tex.srv.clone())];
+            self.context.PSSetShaderResources(0, Some(&srvs));
+            self.context.Draw(4, 0);
+            let null_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
+            self.context.PSSetShaderResources(0, Some(&null_srvs));
+            self.context.OMSetBlendState(None, None, 0xFFFFFFFF);
+        }
+        Ok(true)
+    }
+
     fn draw_quad(&self) -> Result<bool, windows::core::Error> {
         let rtv = match self.render_target.as_ref() {
             Some(r) => r,
@@ -1036,19 +1335,8 @@ impl D3D11Renderer {
 
         // SAFETY: All bound COM resources live on `self.device` for the duration of the draw call.
         unsafe {
-            // Расчет пропорционального Viewport с сохранением соотношения сторон (Letterbox)
             let (vp_x, vp_y, vp_w, vp_h) =
-                if tex_w > 0 && tex_h > 0 && self.width > 0 && self.height > 0 {
-                    let scale =
-                        (self.width as f32 / tex_w as f32).min(self.height as f32 / tex_h as f32);
-                    let tw = (tex_w as f32 * scale).round();
-                    let th = (tex_h as f32 * scale).round();
-                    let ox = ((self.width as f32 - tw) / 2.0).round();
-                    let oy = ((self.height as f32 - th) / 2.0).round();
-                    (ox, oy, tw, th)
-                } else {
-                    (0.0, 0.0, self.width as f32, self.height as f32)
-                };
+                compute_letterbox_viewport(self.width, self.height, tex_w, tex_h);
 
             // Очищаем буфер черным для полос letterbox при несовпадении аспектов
             self.context
@@ -1098,6 +1386,55 @@ impl D3D11Renderer {
 
         Ok(true)
     }
+}
+
+fn create_cursor_texture(
+    device: &ID3D11Device,
+    shape_id: u64,
+    w: u16,
+    h: u16,
+    rgba: &[u8],
+) -> Result<CachedCursorTexture, windows::core::Error> {
+    let expected = usize::from(w) * usize::from(h) * 4;
+    if w == 0 || h == 0 || rgba.len() != expected {
+        return Err(E_INVALIDARG.into());
+    }
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: u32::from(w),
+        Height: u32::from(h),
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        ..Default::default()
+    };
+    let init_data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: rgba.as_ptr().cast(),
+        SysMemPitch: (usize::from(w) * 4) as u32,
+        SysMemSlicePitch: 0,
+    };
+    let mut tex = None;
+    // SAFETY: `init_data` covers exactly `w * h * 4` bytes matching `desc` on `device`.
+    unsafe {
+        device.CreateTexture2D(&desc, Some(&init_data), Some(&mut tex))?;
+    }
+    let tex = tex.ok_or(E_POINTER)?;
+    let mut srv = None;
+    // SAFETY: `tex` is a live RGBA8 shader-resource texture created on `device`.
+    unsafe {
+        device.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
+    }
+    let srv = srv.ok_or(E_POINTER)?;
+    Ok(CachedCursorTexture {
+        shape_id,
+        _tex: tex,
+        srv,
+    })
 }
 
 fn create_nv12_upload_textures(
@@ -1274,6 +1611,71 @@ fn cas_strength_rejects_non_finite_values_and_clamps() {
     assert_eq!(sanitize_cas_strength(-0.5), 0.0);
     assert_eq!(sanitize_cas_strength(0.45), 0.45);
     assert_eq!(sanitize_cas_strength(2.5), 1.0);
+}
+
+#[test]
+fn cursor_rect_maps_16_by_9_letterboxed_and_negative_hotspot() {
+    assert_eq!(
+        compute_cursor_rect(1920, 1080, 1920, 1080, 100, 200, 0, 0, 32, 32),
+        Some(CursorQuadRect {
+            x: 100.0,
+            y: 200.0,
+            w: 32.0,
+            h: 32.0,
+        })
+    );
+    assert_eq!(
+        compute_cursor_rect(1280, 720, 2560, 1440, 200, 100, 10, 20, 32, 32),
+        Some(CursorQuadRect {
+            x: 95.0,
+            y: 40.0,
+            w: 16.0,
+            h: 16.0,
+        })
+    );
+    assert_eq!(
+        compute_cursor_rect(1920, 1200, 1920, 1080, 500, 300, 4, 8, 32, 32),
+        Some(CursorQuadRect {
+            x: 496.0,
+            y: 352.0,
+            w: 32.0,
+            h: 32.0,
+        })
+    );
+    assert_eq!(
+        compute_cursor_rect(2560, 1080, 1920, 1080, 10, 20, 2, 4, 24, 24),
+        Some(CursorQuadRect {
+            x: 328.0,
+            y: 16.0,
+            w: 24.0,
+            h: 24.0,
+        })
+    );
+    assert_eq!(
+        compute_cursor_rect(1920, 1080, 1920, 1080, 5, 3, 16, 16, 32, 32),
+        Some(CursorQuadRect {
+            x: -11.0,
+            y: -13.0,
+            w: 32.0,
+            h: 32.0,
+        })
+    );
+    assert_eq!(
+        compute_cursor_rect(1920, 1080, 1920, 1080, -32, 0, 0, 0, 32, 32),
+        None
+    );
+    assert_eq!(
+        compute_cursor_rect(1920, 1080, 1920, 1080, 1920, 100, 0, 0, 32, 32),
+        None
+    );
+    assert_eq!(
+        compute_cursor_rect(0, 1080, 1920, 1080, 10, 10, 0, 0, 32, 32),
+        None
+    );
+    assert_eq!(
+        compute_cursor_rect(1920, 1080, 1920, 1080, 10, 10, 0, 0, 0, 32),
+        None
+    );
 }
 
 #[test]

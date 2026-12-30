@@ -52,6 +52,82 @@ use core_protocol::{
 };
 use core_transport::FrameReassembler;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedCursorShape {
+    pub shape_id: u64,
+    pub width: u16,
+    pub height: u16,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorPos {
+    pub shape_id: u64,
+    pub x: i32,
+    pub y: i32,
+    pub visible: bool,
+}
+
+#[derive(Default, Debug)]
+pub struct RemoteCursorState {
+    pub active: bool,
+    pub revision: u64,
+    pub shape: Option<Arc<DecodedCursorShape>>,
+    pub pos: Option<CursorPos>,
+}
+
+impl RemoteCursorState {
+    pub(super) fn activate(&mut self) {
+        self.active = true;
+    }
+
+    pub(super) fn set_shape(&mut self, shape: DecodedCursorShape) -> bool {
+        if !self.active {
+            return false;
+        }
+        let shape_id = shape.shape_id;
+        self.shape = Some(Arc::new(shape));
+        if self
+            .pos
+            .is_some_and(|p| p.visible && p.shape_id == shape_id)
+        {
+            self.revision = self.revision.wrapping_add(1);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn set_pos(&mut self, pos: CursorPos) -> bool {
+        if !self.active || self.pos == Some(pos) {
+            return false;
+        }
+        self.pos = Some(pos);
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    pub(super) fn render_snapshot(&self) -> Option<(Arc<DecodedCursorShape>, i32, i32)> {
+        if !self.active {
+            return None;
+        }
+        let pos = self.pos?;
+        if !pos.visible {
+            return None;
+        }
+        let shape = self.shape.as_ref()?;
+        if shape.shape_id != pos.shape_id {
+            return None;
+        }
+        Some((Arc::clone(shape), pos.x, pos.y))
+    }
+
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 pub enum StreamFrameData {
     Gpu {
         texture: ID3D11Texture2D,
@@ -483,6 +559,7 @@ pub struct StreamingSession {
     sound: Arc<crate::audio_player::Sound>,
     clipboard: Option<Arc<host_server::clipboard::Progress>>,
     transfer: Option<host_server::transfer::Handle>,
+    pub cursor_state: Arc<parking_lot::Mutex<RemoteCursorState>>,
     pub disconnect_reason: Arc<parking_lot::Mutex<Option<String>>>,
 }
 
@@ -595,6 +672,7 @@ impl Drop for StreamingSession {
             progress.cancel();
         }
         *self.microphone.lock() = Microphone::default();
+        self.cursor_state.lock().reset();
         self.is_running.store(false, Ordering::SeqCst);
         self.cancel_notify.notify_waiters();
         self.raw_frame_queue.close();
@@ -668,6 +746,8 @@ pub struct RemoteWardClientApp {
     keyboard: Arc<shortcuts::Capture>,
     shortcut_error: Option<String>,
     mouse_captured: bool,
+    os_cursor_hidden_for_remote: bool,
+    last_cursor_revision: u64,
     cursor_in_bar: bool,
     last_cursor_pixel: Option<(u32, u32)>,
     drained_frames: Vec<StreamFrame>,
@@ -745,6 +825,8 @@ impl RemoteWardClientApp {
             keyboard: Arc::default(),
             shortcut_error: None,
             mouse_captured: false,
+            os_cursor_hidden_for_remote: false,
+            last_cursor_revision: 0,
             cursor_in_bar: false,
             last_cursor_pixel: None,
             drained_frames: Vec::new(),
@@ -948,6 +1030,7 @@ impl RemoteWardClientApp {
             }
         });
         self.sync_stream_input();
+        self.sync_remote_cursor_visibility();
         if opening {
             self.release_held_inputs();
             self.last_hud_present = Instant::now() - Duration::from_millis(32);
@@ -978,6 +1061,7 @@ impl RemoteWardClientApp {
         self.modifiers = Default::default();
 
         if let Some(ref session) = self.session {
+            session.cursor_state.lock().reset();
             let _ = session.control_tx.send(ControlMessage::Disconnect {
                 session_id: session.session_id,
                 reason: reason.into(),
@@ -989,6 +1073,8 @@ impl RemoteWardClientApp {
         self.clear_stream_notice = false;
         self.needs_redraw = false;
         self.last_cursor_pixel = None;
+        self.last_cursor_revision = 0;
+        self.os_cursor_hidden_for_remote = false;
         self.drained_frames.clear();
         self.connecting_target = None;
         self.session_rx = None;
@@ -1678,6 +1764,59 @@ mod tests {
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn cursor_state_resets_on_disconnect_and_gates_unnegotiated_updates() {
+        let mut state = RemoteCursorState::default();
+        let shape = DecodedCursorShape {
+            shape_id: 42,
+            width: 2,
+            height: 2,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            rgba: vec![255; 16],
+        };
+        assert!(!state.set_shape(shape.clone()));
+        assert!(!state.set_pos(CursorPos {
+            shape_id: 42,
+            x: 10,
+            y: 20,
+            visible: true,
+        }));
+        assert!(state.render_snapshot().is_none());
+
+        state.activate();
+        assert!(state.set_pos(CursorPos {
+            shape_id: 42,
+            x: 10,
+            y: 20,
+            visible: true,
+        }));
+        assert!(state.render_snapshot().is_none());
+        assert!(state.set_shape(shape));
+        let (loaded, x, y) = state.render_snapshot().unwrap();
+        assert_eq!((loaded.shape_id, x, y), (42, 10, 20));
+        assert!(!state.set_pos(CursorPos {
+            shape_id: 42,
+            x: 10,
+            y: 20,
+            visible: true,
+        }));
+        assert!(state.set_pos(CursorPos {
+            shape_id: 99,
+            x: 10,
+            y: 20,
+            visible: true,
+        }));
+        assert!(state.render_snapshot().is_none());
+
+        state.reset();
+        assert!(!state.active);
+        assert_eq!(state.revision, 0);
+        assert!(state.shape.is_none());
+        assert!(state.pos.is_none());
+        assert!(state.render_snapshot().is_none());
     }
 
     #[test]

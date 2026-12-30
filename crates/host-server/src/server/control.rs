@@ -1,6 +1,68 @@
 use super::*;
 mod feedback;
+mod input;
 use core_transport::congestion::DelaySignal;
+
+const CONTROL_PLAIN_BUF: usize = 1 + core_protocol::MAX_CONTROL_PACKET_SIZE as usize;
+const CONTROL_WIRE_BUF: usize = CONTROL_PLAIN_BUF + 24;
+
+fn is_local_lan_ip(ip: std::net::IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn validate_incoming_control(msg: &ControlMessage, fallback_fps: u32) -> Result<(), &'static str> {
+    match msg {
+        ControlMessage::ClientHello(hello)
+            if !(core_protocol::MIN_FPS..=core_protocol::MAX_FPS).contains(&hello.target_fps) =>
+        {
+            let mut clamped = hello.clone();
+            clamped.target_fps = negotiate_client_fps(hello.target_fps, fallback_fps);
+            ControlMessage::ClientHello(clamped).validate()
+        }
+        ControlMessage::ClientHelloWithRate { hello, video_kbps }
+            if !(core_protocol::MIN_FPS..=core_protocol::MAX_FPS).contains(&hello.target_fps) =>
+        {
+            let mut clamped = hello.clone();
+            clamped.target_fps = negotiate_client_fps(hello.target_fps, fallback_fps);
+            ControlMessage::ClientHelloWithRate {
+                hello: clamped,
+                video_kbps: *video_kbps,
+            }
+            .validate()
+        }
+        ControlMessage::ClientHelloWithSize {
+            hello,
+            video_kbps,
+            size,
+        } if !(core_protocol::MIN_FPS..=core_protocol::MAX_FPS).contains(&hello.target_fps) => {
+            let mut clamped = hello.clone();
+            clamped.target_fps = negotiate_client_fps(hello.target_fps, fallback_fps);
+            ControlMessage::ClientHelloWithSize {
+                hello: clamped,
+                video_kbps: *video_kbps,
+                size: *size,
+            }
+            .validate()
+        }
+        _ => msg.validate(),
+    }
+}
+
+fn ceiling_allows(ceiling: StreamSize, size: StreamSize) -> bool {
+    matches!(
+        (ceiling, size),
+        (StreamSize::Native, _) | (StreamSize::P720, StreamSize::P720) | (_, StreamSize::P540)
+    )
+}
 #[derive(Default)]
 struct AutomaticRefresh {
     last: Option<(u64, Instant)>,
@@ -72,6 +134,7 @@ pub(super) struct NackRequest {
     pub(super) missing_indices: Vec<u16>,
     pub(super) target_addr: SocketAddr,
 }
+#[cfg(test)]
 fn accept_input(last: &mut Option<(u64, u32)>, session: u64, packet: &InputPacket) -> bool {
     if session == 0
         || packet.session_id != session
@@ -212,6 +275,9 @@ impl RemoteWardHost {
     ) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
         let use_stun = self.config.stun;
         let control_video = Arc::clone(video);
+        let (input_tx, input_worker) =
+            input::InputWorker::spawn(Arc::clone(&self.state), Arc::clone(&self.input_injector));
+        let input_tx_wd = input_tx.clone();
 
         // Фоновая задача обработки управляющих сообщений и ввода
         let control_task = {
@@ -236,14 +302,18 @@ impl RemoteWardHost {
             let mut feedback = feedback::Feedback::new(mode);
             let expected_token = self.config.auth_token;
             tokio::spawn(async move {
-                let mut buf = [0u8; 4120];
-                let mut plain = [0; 4096];
+                let mut buf = [0u8; CONTROL_WIRE_BUF];
+                let mut plain = [0u8; CONTROL_PLAIN_BUF];
                 let mut probe = tokio::task::JoinSet::new();
                 let mut next_probe = Instant::now();
-                let mut input_sequence = None;
+                let mut input_tracker = input::InputTracker::default();
+                let mut observed_sid = state.session_id.load(Ordering::Acquire);
                 let mut last_probe = (0, 0);
                 let mut next_resize = Instant::now();
                 let mut setup = tokio::task::JoinSet::new();
+                let mut resize_task = tokio::task::JoinSet::new();
+                let mut switch_monitor = tokio::task::JoinSet::new();
+                let switch_seq = Arc::new(AtomicU64::new(0));
                 let mut exchange = encoder_setup::Exchange::default();
                 let openings = Arc::new(tokio::sync::Semaphore::new(2));
                 let mut pending = None;
@@ -252,18 +322,39 @@ impl RemoteWardHost {
                 let revision = Arc::new(AtomicU64::new(0));
                 let mut next_hud = Instant::now();
                 let mut hud = tokio::task::JoinSet::new();
+                let mut err_limiter = RecvErrorLimiter::default();
+                let idle_tick = tokio::time::sleep(Duration::from_millis(250));
+                tokio::pin!(idle_tick);
                 while state.is_running.load(Ordering::Relaxed) {
-                    if caps.is_some_and(|(sid, _)| sid != state.session_id.load(Ordering::Acquire))
-                    {
+                    let current_sid = state.session_id.load(Ordering::Acquire);
+                    if current_sid != observed_sid {
+                        observed_sid = current_sid;
+                        slow.store(false, Ordering::Relaxed);
+                        automatic_refresh = AutomaticRefresh::default();
+                        report_after_setup = None;
+                        desired = None;
+                        pending = None;
+                        last_probe = (0, 0);
+                        input_tracker.reset();
+                        revision.fetch_add(1, Ordering::AcqRel);
+                        resize_task.abort_all();
+                        if current_sid != 0 {
+                            probe.abort_all();
+                        }
+                        if mic_command.session != current_sid {
+                            mic_opening.store(0, Ordering::Release);
+                        }
+                    }
+                    if caps.is_some_and(|(sid, _)| sid != current_sid) {
                         caps = None;
                         transfer = None;
                         *state.transfer.lock() = None;
                     }
-                    if clip.is_some() && state.session_id.load(Ordering::Acquire) != clip_sid {
+                    if clip.is_some() && current_sid != clip_sid {
                         clip = None;
                         clip_sid = 0;
                     }
-                    if setup.is_empty() && Instant::now() >= next_resize {
+                    if resize_task.is_empty() && Instant::now() >= next_resize {
                         if let Some((sid, size, version)) = pending
                             .take()
                             .filter(|(_, size, _)| *size != *state.stream_size.read())
@@ -272,24 +363,44 @@ impl RemoteWardHost {
                             let video = control_video.clone();
                             let revision = revision.clone();
                             next_resize = Instant::now() + Duration::from_secs(3);
-                            setup.spawn_blocking(move || {
+                            resize_task.spawn_blocking(move || {
                                 resize(&peer, &video, sid, size, &revision, version, mode)
                             });
                         }
                     }
                     let recv_res = tokio::select! {
                         result = setup.join_next(), if !setup.is_empty() => {
-                            if let Some(Err(error)) = result {tracing::warn!(%error,"encoder setup failed");}
-                            if let Some((sid,sequence,src))=report_after_setup.take() {
-                                stream_report(&socket,&state,&mic_command,sid,sequence,src).await;
+                            if let Some(Err(error)) = result {
+                                tracing::warn!(%error, "encoder setup failed");
+                            }
+                            continue;
+                        }
+                        result = resize_task.join_next(), if !resize_task.is_empty() => {
+                            if let Some(Err(error)) = result {
+                                if !error.is_cancelled() {
+                                    tracing::warn!(%error, "stream resize failed");
+                                }
+                            }
+                            if let Some((sid, sequence, src)) = report_after_setup.take() {
+                                stream_report(&socket, &state, &mic_command, sid, sequence, src).await;
+                            }
+                            continue;
+                        }
+                        result = switch_monitor.join_next(), if !switch_monitor.is_empty() => {
+                            if let Some(Err(error)) = result {
+                                tracing::warn!(%error, "monitor switch failed");
                             }
                             continue;
                         }
                         res = socket.raw.recv_from(&mut buf) => res,
-                        _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
+                        _ = &mut idle_tick => {
+                            idle_tick.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(250));
+                            continue;
+                        }
                     };
                     match recv_res {
                         Ok((len, src)) => {
+                            err_limiter.on_ok();
                             if !state.is_running.load(Ordering::Acquire) {
                                 break;
                             }
@@ -356,25 +467,21 @@ impl RemoteWardHost {
                                                 }) {
                                                     if state.last_held_input.lock().take().is_some()
                                                     {
-                                                        injector.release_all();
+                                                        input_tx.enqueue_release();
                                                     }
                                                     continue;
                                                 }
-                                                if !accept_input(
-                                                    &mut input_sequence,
-                                                    active_sid,
-                                                    &input_pkt,
-                                                ) {
+                                                if !input_tracker.accept(active_sid, &input_pkt) {
                                                     continue;
                                                 }
                                                 *state.last_client_activity.lock() = Instant::now();
                                                 if let core_protocol::InputEvent::MouseMoveAbsolute { x, y } = &mut input_pkt.event {
                                                     let size = *state.stream_size.read();
                                                     if size != StreamSize::Native {
-                                                        let (_,_,w,h) = injector.region_snapshot();
-                                                        let (cw,ch) = size.fit((w,h));
-                                                        *x = source_pixel(*x,cw,w);
-                                                        *y = source_pixel(*y,ch,h);
+                                                        let (_, _, w, h) = injector.region_snapshot();
+                                                        let (cw, ch) = size.fit((w, h));
+                                                        *x = source_pixel(*x, cw, w);
+                                                        *y = source_pixel(*y, ch, h);
                                                     }
                                                 }
                                                 if matches!(
@@ -386,12 +493,8 @@ impl RemoteWardHost {
                                                     *state.last_held_input.lock() =
                                                         Some(Instant::now());
                                                 }
-                                                if let Err(e) = injector.inject(&input_pkt.event) {
-                                                    tracing::trace!(
-                                                        "Ошибка инжекции ввода: {:?}",
-                                                        e
-                                                    );
-                                                }
+                                                let _ = input_tx
+                                                    .enqueue_event(active_sid, input_pkt.event);
                                             }
                                         }
                                     }
@@ -401,6 +504,15 @@ impl RemoteWardHost {
 
                             // 2. Проверяем управляющие сообщения (MSG_TYPE_CONTROL)
                             if let Ok(ctrl_msg) = ControlMessage::from_packet(data) {
+                                if let Err(reason) =
+                                    validate_incoming_control(&ctrl_msg, config_fps)
+                                {
+                                    tracing::debug!(
+                                        reason,
+                                        "Отклонён некорректный управляющий пакет"
+                                    );
+                                    continue;
+                                }
                                 let active_sid = state.session_id.load(Ordering::SeqCst);
                                 let is_known_client = {
                                     let ctrl = state.client_control_endpoint.read();
@@ -410,7 +522,7 @@ impl RemoteWardHost {
                                     && active_sid != 0
                                     && ctrl_msg.session_id() == Some(active_sid);
 
-                                // Обновляем last_client_activity СТРОГО после парсинга и проверки session_id == active_sid
+                                // Обновляем last_client_activity СТРОГО после парсинга, валидации и проверки session_id == active_sid
                                 if is_authorized_session {
                                     *state.last_client_activity.lock() = Instant::now();
                                 }
@@ -430,6 +542,7 @@ impl RemoteWardHost {
                                     ControlMessage::BandwidthTest { step } => {
                                         while probe.try_join_next().is_some() {}
                                         if active_sid == 0
+                                            && setup.is_empty()
                                             && probe.is_empty()
                                             && Instant::now() >= next_probe
                                         {
@@ -467,7 +580,7 @@ impl RemoteWardHost {
                                             || (active_sid != 0
                                                 && !is_known_client
                                                 && state.last_client_activity.lock().elapsed()
-                                                    < Duration::from_secs(2))
+                                                    <= SESSION_TAKEOVER_TIMEOUT)
                                         {
                                             continue;
                                         }
@@ -484,11 +597,17 @@ impl RemoteWardHost {
                                         else {
                                             continue;
                                         };
+                                        revision.fetch_add(1, Ordering::AcqRel);
+                                        pending = None;
+                                        desired = None;
+                                        report_after_setup = None;
+                                        resize_task.abort_all();
+                                        probe.abort_all();
                                         let state = state.clone();
                                         let control_video = control_video.clone();
                                         let socket = socket.clone();
-                                        let injector = injector.clone();
                                         let paced_sender_ctrl = paced_sender_ctrl.clone();
+                                        let input_tx_setup = input_tx.clone();
                                         setup.spawn(async move {
                                             let session_state = Arc::clone(&state);
                                             let slot = Arc::clone(&control_video);
@@ -537,11 +656,7 @@ impl RemoteWardHost {
                                             let new_sid = plan.sid;
                                             let selected = plan.codec;
                                             let (real_w, real_h) = plan.dimensions;
-                                            let is_local_lan = src.ip().is_loopback()
-                                                || match src.ip() {
-                                                    std::net::IpAddr::V4(ipv4) => ipv4.is_private(),
-                                                    std::net::IpAddr::V6(_) => false,
-                                                };
+                                            let is_local_lan = is_local_lan_ip(src.ip());
 
                                             let client_refresh_rate = hello.display_refresh_rate;
 
@@ -576,12 +691,14 @@ impl RemoteWardHost {
                                                 }
                                                 socket.try_accept_session(src, new_sid, &bytes, deadline)
                                             }, |replacement| {
-                                                if replacement { injector.release_all(); }
+                                                if replacement {
+                                                    input_tx_setup.enqueue_release();
+                                                }
                                                 let (x, y, w, h) = region.unwrap_or_else(|| (0, 0,
                                                     state.display_width.load(Ordering::Relaxed),
                                                     state.display_height.load(Ordering::Relaxed),
                                                 ));
-                                                injector.update_region(x, y, w, h);
+                                                input_tx_setup.enqueue_region(new_sid, (x, y, w, h));
                                                 paced_sender_ctrl.set_target_fps(negotiated_fps);
                                                 socket.set_outbound_rate(state.target_bitrate_kbps.load(Ordering::Acquire));
                                             }).await;
@@ -610,27 +727,19 @@ impl RemoteWardHost {
                                         ..
                                     } if is_authorized_session => {
                                         if let Some(target) = *state.client_endpoint.read() {
-                                            let mut sanitized = missing_packet_indices;
-                                            sanitized.sort_unstable();
-                                            sanitized.dedup();
-                                            if sanitized.len() > 32 {
-                                                sanitized.truncate(32);
-                                            }
-                                            if !sanitized.is_empty() {
-                                                if let Err(
-                                                    tokio::sync::mpsc::error::TrySendError::Full(_),
-                                                ) = nack_tx_ctrl.try_send(NackRequest {
-                                                    queued: Instant::now(),
-                                                    session_id: active_sid,
-                                                    frame_id,
-                                                    missing_indices: sanitized,
-                                                    target_addr: target,
-                                                }) {
-                                                    tracing::trace!(
-                                                        "[NACK] Очередь ретрансмитов заполнена, пропуск NACK для кадра #{}",
-                                                        frame_id
-                                                    );
-                                                }
+                                            if let Err(
+                                                tokio::sync::mpsc::error::TrySendError::Full(_),
+                                            ) = nack_tx_ctrl.try_send(NackRequest {
+                                                queued: Instant::now(),
+                                                session_id: active_sid,
+                                                frame_id,
+                                                missing_indices: missing_packet_indices,
+                                                target_addr: target,
+                                            }) {
+                                                tracing::trace!(
+                                                    "[NACK] Очередь ретрансмитов заполнена, пропуск NACK для кадра #{}",
+                                                    frame_id
+                                                );
                                             }
                                         }
                                     }
@@ -760,7 +869,9 @@ impl RemoteWardHost {
                                             send_timestamp_us,
                                         ) {
                                             if let Ok(pong_bytes) = pong.to_packet() {
-                                                let _ = socket.send_to(&pong_bytes, src).await;
+                                                let _ = socket
+                                                    .send_session(ping_sid, &pong_bytes, src)
+                                                    .await;
                                             }
                                         }
                                     }
@@ -775,19 +886,27 @@ impl RemoteWardHost {
                                             core_protocol::MAX_VIDEO_KBPS,
                                         );
                                         let clamped_fps = clamp_target_fps(target_fps);
-                                        let old = state
-                                            .target_bitrate_kbps
-                                            .swap(clamped, Ordering::SeqCst);
-                                        let old_fps =
-                                            state.target_fps.swap(clamped_fps, Ordering::SeqCst);
-                                        paced_sender_ctrl.set_target_fps(clamped_fps);
-                                        socket.set_outbound_rate(clamped);
-                                        {
+                                        let (old, old_fps) = {
+                                            let _guard = state.session_lifecycle_lock.lock();
+                                            if state.session_id.load(Ordering::Acquire)
+                                                != active_sid
+                                            {
+                                                continue;
+                                            }
+                                            let old = state
+                                                .target_bitrate_kbps
+                                                .swap(clamped, Ordering::SeqCst);
+                                            let old_fps = state
+                                                .target_fps
+                                                .swap(clamped_fps, Ordering::SeqCst);
+                                            paced_sender_ctrl.set_target_fps(clamped_fps);
+                                            socket.set_outbound_rate(clamped);
                                             let mut cc = state.congestion.write();
                                             cc.set_bitrate_ceiling(clamped);
                                             cc.set_target_bitrate(clamped);
                                             feedback.settings(active_sid, control_sequence);
-                                        }
+                                            (old, old_fps)
+                                        };
                                         tracing::info!(
                                             "[СЕТЬ] Клиент запросил изменение параметров: битрейт {} -> {} кбит/с, FPS {} -> {}",
                                             old, clamped, old_fps, clamped_fps
@@ -840,17 +959,17 @@ impl RemoteWardHost {
                                                     .load(Ordering::Acquire),
                                                 video_kbps: super::supervisor::video_budget(&state),
                                                 fps: state.target_fps.load(Ordering::Relaxed),
-                                                cable: state
-                                                    .virtual_mic
-                                                    .lock()
-                                                    .as_ref()
-                                                    .filter(|mic| mic.ready())
-                                                    .map(|mic| {
-                                                        mic.device_name()
-                                                            .chars()
-                                                            .take(128)
-                                                            .collect()
-                                                    }),
+                                                cable: {
+                                                    let mic = state.virtual_mic.lock();
+                                                    mic.as_ref().filter(|mic| mic.ready()).map(
+                                                        |mic| {
+                                                            mic.device_name()
+                                                                .chars()
+                                                                .take(128)
+                                                                .collect()
+                                                        },
+                                                    )
+                                                },
                                             };
                                             if let Ok(bytes) = report.to_packet() {
                                                 let _ = socket
@@ -884,7 +1003,7 @@ impl RemoteWardHost {
                                             continue;
                                         }
                                         if pending.is_some()
-                                            && setup.is_empty()
+                                            && resize_task.is_empty()
                                             && Instant::now() >= next_resize
                                         {
                                             report_after_setup = Some((active_sid, sequence, src));
@@ -984,28 +1103,54 @@ impl RemoteWardHost {
                                             );
                                             continue;
                                         }
-                                        let monitors = tokio::task::spawn_blocking(
-                                            ScreenCaptureSession::enumerate_monitors,
-                                        )
-                                        .await
-                                        .ok()
-                                        .and_then(|res| res.ok())
-                                        .unwrap_or_default();
-                                        let count = if monitors.is_empty() {
-                                            1
-                                        } else {
-                                            monitors.len() as u32
-                                        };
-                                        let actual_index = monitor_index % count;
-                                        tracing::info!(
-                                            "Клиент запросил переключение монитора: индекс {} (всего мониторов: {}) -> выбор: #{}",
-                                            monitor_index, count, actual_index
-                                        );
-                                        state
-                                            .target_monitor_index
-                                            .store(actual_index, Ordering::SeqCst);
-                                        state.force_keyframe.store(true, Ordering::SeqCst);
-                                        state.keyframe_notify.notify_one();
+                                        let seq = switch_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                                        let state = state.clone();
+                                        let switch_seq = switch_seq.clone();
+                                        let input_tx_switch = input_tx.clone();
+                                        switch_monitor.spawn(async move {
+                                            let monitors = tokio::task::spawn_blocking(
+                                                ScreenCaptureSession::enumerate_monitors,
+                                            )
+                                            .await
+                                            .ok()
+                                            .and_then(|res| res.ok())
+                                            .unwrap_or_default();
+                                            let count = if monitors.is_empty() {
+                                                1
+                                            } else {
+                                                monitors.len() as u32
+                                            };
+                                            let actual_index = monitor_index % count;
+                                            let updated = {
+                                                let _guard = state.session_lifecycle_lock.lock();
+                                                if !state.is_running.load(Ordering::Acquire)
+                                                    || state.session_id.load(Ordering::Acquire)
+                                                        != active_sid
+                                                    || state
+                                                        .privacy_display_enabled
+                                                        .load(Ordering::Acquire)
+                                                    || switch_seq.load(Ordering::Acquire) != seq
+                                                {
+                                                    false
+                                                } else {
+                                                    state
+                                                        .target_monitor_index
+                                                        .store(actual_index, Ordering::SeqCst);
+                                                    state
+                                                        .force_keyframe
+                                                        .store(true, Ordering::SeqCst);
+                                                    true
+                                                }
+                                            };
+                                            if updated {
+                                                input_tx_switch.enqueue_refresh();
+                                                state.keyframe_notify.notify_one();
+                                                tracing::info!(
+                                                    "Клиент запросил переключение монитора: индекс {} (всего мониторов: {}) -> выбор: #{}",
+                                                    monitor_index, count, actual_index
+                                                );
+                                            }
+                                        });
                                     }
 
                                     ControlMessage::SetPrivacyDisplay {
@@ -1015,26 +1160,48 @@ impl RemoteWardHost {
                                         refresh_rate,
                                         ..
                                     } if is_authorized_session => {
+                                        {
+                                            let _guard = state.session_lifecycle_lock.lock();
+                                            if state.session_id.load(Ordering::Acquire)
+                                                != active_sid
+                                            {
+                                                continue;
+                                            }
+                                            *state.privacy_request.lock() =
+                                                Some(PrivacyDisplayRequest {
+                                                    session_id: active_sid,
+                                                    enabled,
+                                                    width,
+                                                    height,
+                                                    refresh_rate,
+                                                });
+                                        }
                                         tracing::info!(
                                             "Клиент запросил приватный виртуальный дисплей: enabled={}, {}x{}@{}Hz",
                                             enabled, width, height, refresh_rate
                                         );
-                                        *state.privacy_request.lock() =
-                                            Some(PrivacyDisplayRequest {
-                                                session_id: active_sid,
-                                                enabled,
-                                                width,
-                                                height,
-                                                refresh_rate,
-                                            });
                                         state.privacy_notify.notify_one();
                                     }
 
                                     ControlMessage::SetLocalCursor { enabled, .. }
                                         if is_authorized_session =>
                                     {
-                                        tracing::info!("Клиент установил локальный аппаратный курсор (0 мс задержки): {}", enabled);
-                                        state.local_cursor_enabled.store(enabled, Ordering::SeqCst);
+                                        let updated = {
+                                            let _guard = state.session_lifecycle_lock.lock();
+                                            if state.session_id.load(Ordering::Acquire)
+                                                != active_sid
+                                            {
+                                                false
+                                            } else {
+                                                state
+                                                    .local_cursor_enabled
+                                                    .store(enabled, Ordering::SeqCst);
+                                                true
+                                            }
+                                        };
+                                        if updated {
+                                            tracing::info!("Клиент установил локальный аппаратный курсор (0 мс задержки): {}", enabled);
+                                        }
                                     }
 
                                     ControlMessage::SetHostAudioEnabled { enabled, .. }
@@ -1056,7 +1223,8 @@ impl RemoteWardHost {
                                             enabled,
                                         };
                                         if let Ok(bytes) = ack.to_packet() {
-                                            let _ = socket.send_to(&bytes, src).await;
+                                            let _ =
+                                                socket.send_session(active_sid, &bytes, src).await;
                                         }
                                     }
 
@@ -1065,6 +1233,7 @@ impl RemoteWardHost {
                                         generation,
                                         ..
                                     } if is_authorized_session => {
+                                        let mut dropped_mic = None;
                                         let start = {
                                             let _guard = state.session_lifecycle_lock.lock();
                                             if state.session_id.load(Ordering::Acquire)
@@ -1083,7 +1252,10 @@ impl RemoteWardHost {
                                             }
                                             if !enabled {
                                                 mic_opening.store(0, Ordering::Release);
-                                                state.virtual_mic.lock().take();
+                                                dropped_mic = state.virtual_mic.lock().take();
+                                                if let Some(mic) = &dropped_mic {
+                                                    mic.clear();
+                                                }
                                                 false
                                             } else if state.virtual_mic.lock().is_some() {
                                                 false
@@ -1096,6 +1268,11 @@ impl RemoteWardHost {
                                                 true
                                             }
                                         };
+                                        if let Some(old_mic) = dropped_mic {
+                                            drop(tokio::task::spawn_blocking(move || {
+                                                drop(old_mic)
+                                            }));
+                                        }
                                         let state = state.clone();
                                         let socket = socket.clone();
                                         let opening = mic_opening.clone();
@@ -1106,26 +1283,49 @@ impl RemoteWardHost {
                                                     crate::mic_output::VirtualMicPlayer::start,
                                                 )
                                                 .await;
-                                                let _guard = state.session_lifecycle_lock.lock();
-                                                if state.session_id.load(Ordering::Acquire)
-                                                    != active_sid
-                                                    || opening
-                                                        .compare_exchange(
-                                                            generation,
-                                                            0,
-                                                            Ordering::AcqRel,
-                                                            Ordering::Acquire,
-                                                        )
-                                                        .is_err()
-                                                {
-                                                    return;
-                                                }
-                                                match result {
-                                                    Ok(Ok(player)) => {
-                                                        *state.virtual_mic.lock() = Some(player)
+                                                let (stale, previous_mic) = {
+                                                    let _guard =
+                                                        state.session_lifecycle_lock.lock();
+                                                    if state.session_id.load(Ordering::Acquire)
+                                                        != active_sid
+                                                        || opening
+                                                            .compare_exchange(
+                                                                generation,
+                                                                0,
+                                                                Ordering::AcqRel,
+                                                                Ordering::Acquire,
+                                                            )
+                                                            .is_err()
+                                                    {
+                                                        (true, result.ok().and_then(Result::ok))
+                                                    } else {
+                                                        match result {
+                                                            Ok(Ok(player)) => (
+                                                                false,
+                                                                state
+                                                                    .virtual_mic
+                                                                    .lock()
+                                                                    .replace(player),
+                                                            ),
+                                                            Ok(Err(err)) => {
+                                                                error = Some(err);
+                                                                (false, None)
+                                                            }
+                                                            Err(e) => {
+                                                                error = Some(e.to_string());
+                                                                (false, None)
+                                                            }
+                                                        }
                                                     }
-                                                    Ok(Err(err)) => error = Some(err),
-                                                    Err(e) => error = Some(e.to_string()),
+                                                };
+                                                if let Some(old_mic) = previous_mic {
+                                                    old_mic.clear();
+                                                    drop(tokio::task::spawn_blocking(move || {
+                                                        drop(old_mic)
+                                                    }));
+                                                }
+                                                if stale {
+                                                    return;
                                                 }
                                             }
                                             let ack = ControlMessage::MicStatusAck {
@@ -1135,7 +1335,9 @@ impl RemoteWardHost {
                                                 error,
                                             };
                                             if let Ok(bytes) = ack.to_packet() {
-                                                let _ = socket.send_to(&bytes, src).await;
+                                                let _ = socket
+                                                    .send_session(active_sid, &bytes, src)
+                                                    .await;
                                             }
                                         });
                                     }
@@ -1152,8 +1354,17 @@ impl RemoteWardHost {
                                                 ),
                                                 Ordering::Release,
                                             );
-                                            injector.release_all()
+                                            input_tx.enqueue_release();
+                                            socket.clear_active();
+                                            socket.clear_confirmed();
                                         }) {
+                                            slow.store(false, Ordering::Relaxed);
+                                            revision.fetch_add(1, Ordering::AcqRel);
+                                            pending = None;
+                                            desired = None;
+                                            report_after_setup = None;
+                                            resize_task.abort_all();
+                                            probe.abort_all();
                                             state.privacy_notify.notify_one();
                                         }
                                     }
@@ -1163,22 +1374,54 @@ impl RemoteWardHost {
                             }
                         }
                         Err(e) => {
-                            tracing::error!("Ошибка чтения control сокета: {:?}", e);
+                            let (action, delay, suppressed) =
+                                err_limiter.on_error(&e, Instant::now());
+                            if let Some(count) = suppressed {
+                                match action {
+                                    RecvErrorAction::Stop => {
+                                        tracing::error!(
+                                            %e,
+                                            suppressed = count,
+                                            "Критический сбой control сокета, остановка цикла управления"
+                                        );
+                                        break;
+                                    }
+                                    RecvErrorAction::Backoff => {
+                                        tracing::error!(
+                                            %e,
+                                            suppressed = count,
+                                            "Ошибка чтения control сокета"
+                                        );
+                                    }
+                                    RecvErrorAction::AuthDrop => {
+                                        tracing::debug!(
+                                            %e,
+                                            suppressed = count,
+                                            "Некорректная датаграмма на control сокете"
+                                        );
+                                    }
+                                    RecvErrorAction::Continue => {}
+                                }
+                            }
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
                         }
                     }
                 }
+                input_worker.shutdown().await;
             })
         };
 
         // Фоновый Watchdog активности клиента (Stuck Keys @ 2s, Session Expire @ HOST_SESSION_EXPIRE_MS)
         let watchdog_task = {
             let state_wd = Arc::clone(&self.state);
-            let injector_wd = Arc::clone(&self.input_injector);
             let socket_wd = Arc::clone(control_socket);
             tokio::spawn(async move {
                 const SESSION_EXPIRE_TIMEOUT: Duration =
                     Duration::from_millis(core_protocol::HOST_SESSION_EXPIRE_MS);
                 let mut interval = tokio::time::interval(Duration::from_millis(250));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 while state_wd.is_running.load(Ordering::Relaxed) {
                     interval.tick().await;
                     let ctrl_addr = *state_wd.client_control_endpoint.read();
@@ -1187,7 +1430,7 @@ impl RemoteWardHost {
                     if has_client {
                         let idle = state_wd.last_client_activity.lock().elapsed();
                         release_expired_input(&state_wd, Instant::now(), || {
-                            injector_wd.release_all()
+                            input_tx_wd.enqueue_release();
                         });
                         if idle > SESSION_EXPIRE_TIMEOUT {
                             let timed_out_sid = state_wd.session_id.load(Ordering::Acquire);
@@ -1195,7 +1438,7 @@ impl RemoteWardHost {
                                 &state_wd,
                                 timed_out_sid,
                                 Some(SESSION_EXPIRE_TIMEOUT),
-                                || injector_wd.release_all(),
+                                || input_tx_wd.enqueue_release(),
                             ) {
                                 tracing::warn!(
                                     "Таймаут сессии клиента (>{} мс без активности, sid={}). Сброс состояния клавиш и сессии.",
@@ -1208,7 +1451,18 @@ impl RemoteWardHost {
                                         reason: "session_timeout".into(),
                                     };
                                     if let Ok(pkt) = disc.to_packet() {
-                                        let _ = socket_wd.send_to(&pkt, addr).await;
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_millis(100),
+                                            socket_wd.send_session(timed_out_sid, &pkt, addr),
+                                        )
+                                        .await;
+                                    }
+                                }
+                                // Clear only the retired active peer; a concurrent reconnect may already live in `confirmed`.
+                                {
+                                    let _guard = state_wd.session_lifecycle_lock.lock();
+                                    if state_wd.session_id.load(Ordering::Acquire) == 0 {
+                                        socket_wd.clear_active();
                                     }
                                 }
                                 state_wd.privacy_notify.notify_one();
@@ -1234,7 +1488,9 @@ fn resize(
 ) {
     if state.session_id.load(Ordering::Acquire) != sid
         || !state.is_running.load(Ordering::Acquire)
+        || revision.load(Ordering::Acquire) != version
         || !mode.allow_size(state, size)
+        || !ceiling_allows(*state.stream_ceiling.read(), size)
     {
         return;
     }
@@ -1243,19 +1499,14 @@ fn resize(
         return;
     };
     let dst = size.fit(source);
-    if !matches!(
-        (*state.stream_ceiling.read(), size),
-        (StreamSize::Native, _) | (StreamSize::P720, StreamSize::P720) | (_, StreamSize::P540)
-    ) {
-        return;
-    }
     let settings = Settings {
         codec: *state.selected_codec.read(),
         fps: state.target_fps.load(Ordering::Relaxed),
         bitrate_kbps: supervisor::video_budget(state),
     };
     let started = Instant::now();
-    if let Err(error) = candidate.prepare(settings) {
+    let current = || current_probe(state, sid, revision, version, started);
+    if let Err(error) = candidate.prepare_while(settings, current) {
         tracing::warn!(%error, ?size, "keeping current stream resolution");
         return;
     } else {
@@ -1263,6 +1514,7 @@ fn resize(
         let _guard = state.session_lifecycle_lock.lock();
         if !current_probe(state, sid, revision, version, started)
             || !mode.allow_size(state, size)
+            || !ceiling_allows(*state.stream_ceiling.read(), size)
             || !slot.install(&mut candidate)
         {
             return;
@@ -1287,6 +1539,106 @@ fn current_probe(
         && state.is_running.load(Ordering::Acquire)
         && revision.load(Ordering::Acquire) == version
         && started.elapsed() < Duration::from_secs(5)
+}
+
+#[test]
+fn incoming_control_validation_enforces_bounds_and_allows_clamped_hello_fps() {
+    let mut hello = core_protocol::ClientHello {
+        target_fps: 240,
+        dpi_scale: 1.0,
+        screen_width: 1920,
+        screen_height: 1080,
+        supported_codecs: vec![VideoCodec::H264],
+        ..Default::default()
+    };
+    assert!(validate_incoming_control(&ControlMessage::ClientHello(hello.clone()), 60).is_ok());
+    hello.target_fps = 0;
+    assert!(validate_incoming_control(&ControlMessage::ClientHello(hello.clone()), 60).is_ok());
+    hello.dpi_scale = f32::NAN;
+    assert!(validate_incoming_control(&ControlMessage::ClientHello(hello.clone()), 60).is_err());
+    hello.dpi_scale = 1.0;
+    hello.target_fps = 60;
+    assert!(validate_incoming_control(
+        &ControlMessage::ClientHelloWithRate {
+            hello: hello.clone(),
+            video_kbps: 500
+        },
+        60
+    )
+    .is_err());
+    assert!(validate_incoming_control(
+        &ControlMessage::ClientStats {
+            session_id: 1,
+            rtt_us: 1000,
+            jitter_us: 100,
+            decode_latency_us: 100,
+            render_latency_us: 100,
+            packet_loss_rate: f32::NAN,
+            nack_sent_count: 0,
+        },
+        60
+    )
+    .is_err());
+    assert!(validate_incoming_control(
+        &ControlMessage::Nack {
+            session_id: 1,
+            frame_id: 1,
+            missing_packet_indices: vec![2, 2],
+        },
+        60
+    )
+    .is_err());
+    assert!(validate_incoming_control(
+        &ControlMessage::Nack {
+            session_id: 1,
+            frame_id: 1,
+            missing_packet_indices: (0..33).collect(),
+        },
+        60
+    )
+    .is_err());
+    assert!(validate_incoming_control(
+        &ControlMessage::ChangeStreamSettings {
+            session_id: 1,
+            target_bitrate_kbps: 500,
+            target_fps: 60,
+        },
+        60
+    )
+    .is_err());
+}
+
+#[test]
+fn control_receive_buffers_fit_max_packet_and_lan_ip_classification() {
+    assert_eq!(CONTROL_PLAIN_BUF, 4097);
+    assert_eq!(CONTROL_WIRE_BUF, 4121);
+    assert!(is_local_lan_ip("127.0.0.1".parse().unwrap()));
+    assert!(is_local_lan_ip("192.168.1.5".parse().unwrap()));
+    assert!(is_local_lan_ip("169.254.1.5".parse().unwrap()));
+    assert!(is_local_lan_ip("fd00::1".parse().unwrap()));
+    assert!(is_local_lan_ip("fe80::1".parse().unwrap()));
+    assert!(!is_local_lan_ip("100.64.0.10".parse().unwrap()));
+    assert!(!is_local_lan_ip("8.8.8.8".parse().unwrap()));
+}
+
+#[test]
+fn resize_checks_stream_ceiling_before_locking_video() {
+    let state = RemoteWardHost::new(HostConfig::default()).state();
+    let video = Mutex::new(Pipeline::default());
+    state.session_id.store(5, Ordering::Release);
+    *state.stream_ceiling.write() = StreamSize::P540;
+    *state.stream_size.write() = StreamSize::P540;
+    let _held = video.lock();
+    resize(
+        &state,
+        &video,
+        5,
+        StreamSize::P720,
+        &AtomicU64::new(1),
+        1,
+        feedback::Mode::Legacy,
+    );
+    assert_eq!(*state.stream_size.read(), StreamSize::P540);
 }
 
 #[tokio::test]

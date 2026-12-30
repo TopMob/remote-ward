@@ -92,12 +92,17 @@ impl HostConfig {
     /// 2) host_auth_token из настроек пользователя
     /// 3) случайное ненулевое значение
     pub fn resolve_auth_token() -> u64 {
+        let config_text = std::fs::read_to_string(Self::config_path()).ok();
+        Self::resolve_auth_token_from(config_text.as_deref())
+    }
+
+    fn resolve_auth_token_from(config_text: Option<&str>) -> u64 {
         if let Some(token) = Self::env_auth_token() {
             return token;
         }
 
-        if let Ok(content) = std::fs::read_to_string(Self::config_path()) {
-            if let Some(token) = parse_auth_token_from_json(&content) {
+        if let Some(content) = config_text {
+            if let Some(token) = parse_auth_token_from_json(content) {
                 return token;
             }
         }
@@ -119,14 +124,20 @@ impl HostConfig {
 
 impl HostConfig {
     pub fn standalone() -> anyhow::Result<Self> {
-        let mut config = Self::default();
-        match std::fs::read_to_string(Self::config_path()) {
-            Ok(text) => {
-                config.read_network_settings(&text)?;
-                crate::credentials::migrate(&Self::config_path(), &text)?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        let text = match std::fs::read_to_string(Self::config_path()) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
+        };
+        let mut config = Self {
+            lan_discovery: true,
+            clipboard_files: std::env::var("REMOTE_WARD_CLIPBOARD_FILES").as_deref() == Ok("1"),
+            clipboard: std::env::var("REMOTE_WARD_CLIPBOARD").as_deref() == Ok("1"),
+            ..Self::isolated(Self::resolve_auth_token_from(text.as_deref()))
+        };
+        if let Some(text) = text {
+            config.read_network_settings(&text)?;
+            crate::credentials::migrate(&Self::config_path(), &text)?;
         }
         Ok(config)
     }
@@ -187,6 +198,135 @@ impl Default for HostConfig {
             clipboard_files: std::env::var("REMOTE_WARD_CLIPBOARD_FILES").as_deref() == Ok("1"),
             clipboard: std::env::var("REMOTE_WARD_CLIPBOARD").as_deref() == Ok("1"),
             ..Self::isolated(Self::resolve_auth_token())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecvErrorAction {
+    Continue,
+    AuthDrop,
+    Backoff,
+    Stop,
+}
+
+pub(super) fn classify_recv_error(err: &std::io::Error) -> RecvErrorAction {
+    use std::io::ErrorKind;
+    if matches!(
+        err.kind(),
+        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+    ) {
+        return RecvErrorAction::Continue;
+    }
+    if err.kind() == ErrorKind::InvalidData {
+        return RecvErrorAction::AuthDrop;
+    }
+    // Fatal Winsock handle errors: WSAEINVAL (10022), WSAENOTSOCK (10038), WSAESHUTDOWN (10058).
+    if matches!(err.raw_os_error(), Some(10022 | 10038 | 10058)) {
+        return RecvErrorAction::Stop;
+    }
+    RecvErrorAction::Backoff
+}
+
+#[derive(Default)]
+pub(super) struct RecvErrorLimiter {
+    consecutive_auth: u32,
+    consecutive_backoff: u32,
+    last_log: Option<Instant>,
+    suppressed: u32,
+}
+
+impl RecvErrorLimiter {
+    pub(super) fn on_ok(&mut self) {
+        self.consecutive_auth = 0;
+        self.consecutive_backoff = 0;
+    }
+
+    pub(super) fn on_error(
+        &mut self,
+        err: &std::io::Error,
+        now: Instant,
+    ) -> (RecvErrorAction, Duration, Option<u32>) {
+        let action = classify_recv_error(err);
+        let delay = match action {
+            RecvErrorAction::Continue => Duration::ZERO,
+            RecvErrorAction::AuthDrop => {
+                self.consecutive_auth = self.consecutive_auth.saturating_add(1);
+                if self.consecutive_auth >= 8 {
+                    Duration::from_millis(1)
+                } else {
+                    Duration::ZERO
+                }
+            }
+            RecvErrorAction::Backoff => {
+                self.consecutive_backoff = self.consecutive_backoff.saturating_add(1);
+                let ms = (20u64
+                    .saturating_mul(1u64 << self.consecutive_backoff.saturating_sub(1).min(3)))
+                .min(100);
+                Duration::from_millis(ms)
+            }
+            RecvErrorAction::Stop => Duration::ZERO,
+        };
+        let should_log = matches!(action, RecvErrorAction::Stop)
+            || (action != RecvErrorAction::Continue
+                && self.last_log.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= Duration::from_secs(5)
+                }));
+        let log_suppressed = if should_log {
+            self.last_log = Some(now);
+            Some(std::mem::take(&mut self.suppressed))
+        } else {
+            if action != RecvErrorAction::Continue {
+                self.suppressed = self.suppressed.saturating_add(1);
+            }
+            None
+        };
+        (action, delay, log_suppressed)
+    }
+}
+
+struct StartupGuard {
+    is_running: Arc<AtomicBool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+    active: bool,
+}
+
+impl StartupGuard {
+    fn new(is_running: Arc<AtomicBool>, tasks: Vec<tokio::task::JoinHandle<()>>) -> Self {
+        Self {
+            is_running,
+            tasks,
+            threads: Vec::new(),
+            active: true,
+        }
+    }
+
+    fn take_parts(
+        mut self,
+    ) -> (
+        Vec<tokio::task::JoinHandle<()>>,
+        Vec<std::thread::JoinHandle<()>>,
+    ) {
+        self.active = false;
+        (
+            std::mem::take(&mut self.tasks),
+            std::mem::take(&mut self.threads),
+        )
+    }
+}
+
+impl Drop for StartupGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.is_running.store(false, Ordering::SeqCst);
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
         }
     }
 }
@@ -401,6 +541,10 @@ impl RemoteWardHost {
 
         let (stun_tx_id, stun_task, discovery_task) =
             self.discovery(&control_socket, gpu_name, video_port);
+        let mut startup_guard = StartupGuard::new(
+            Arc::clone(&self.state.is_running),
+            vec![stun_task, discovery_task],
+        );
         // 2. Создаем сокет для видеопотока с отключенным SIO_UDP_CONNRESET, буферами 4 МБ и QoS DSCP 34 (AF41)
         let _ = video_socket_raw.set_read_timeout(Some(Duration::from_millis(200)));
         core_transport::optimize_std_udp_socket(&video_socket_raw);
@@ -418,75 +562,145 @@ impl RemoteWardHost {
             std::thread::Builder::new()
                 .name("hole-punch".into())
                 .spawn(move || {
-                    let mut audio_rx=crate::audio::AudioRx::default();
+                    let mut audio_rx = crate::audio::AudioRx::default();
                     let mut punch_buf = [0u8; 2048];
-                    let mut short_wait=false;
+                    let mut short_wait = false;
+                    let mut err_limiter = RecvErrorLimiter::default();
                     while state_punch.is_running.load(Ordering::Relaxed) {
-                        if let Some(sid)=audio_rx.pending_session(){
-                            let mic=state_punch.virtual_mic.lock();
-                            if let Some(mic)=mic.as_ref().filter(|_|sid==state_punch.session_id.load(Ordering::Acquire)){
-                                audio_rx.flush_due(Instant::now(),|pcm|mic.queue_pcm(pcm));
-                            } else {audio_rx=Default::default();}
+                        if let Some(sid) = audio_rx.pending_session() {
+                            let writer = {
+                                let mic = state_punch.virtual_mic.lock();
+                                mic.as_ref()
+                                    .filter(|_| sid == state_punch.session_id.load(Ordering::Acquire))
+                                    .map(|m| m.writer())
+                            };
+                            if let Some(writer) = writer {
+                                audio_rx.flush_due(Instant::now(), |pcm| writer.queue_pcm(pcm));
+                            } else {
+                                audio_rx = Default::default();
+                            }
                         }
-                        let pending=audio_rx.pending_session().is_some();
-                        if pending!=short_wait && video_socket_punch.set_read_timeout(Duration::from_millis(if pending{5}else{200})).is_ok(){short_wait=pending;}
+                        let pending = audio_rx.pending_session().is_some();
+                        if pending != short_wait
+                            && video_socket_punch
+                                .set_read_timeout(Duration::from_millis(if pending { 5 } else { 200 }))
+                                .is_ok()
+                        {
+                            short_wait = pending;
+                        }
 
-                        if let Ok((len, src)) = video_socket_punch.recv_from(&mut punch_buf) {
-                            if len >= core_protocol::DatagramHeader::SIZE {
-                                if let Ok((hdr, payload)) =
-                                    core_protocol::DatagramHeader::parse(&punch_buf[..len])
-                                {
-                                    if hdr.flags & core_protocol::flags::HOLE_PUNCH != 0 {
-                                        let expected_sid =
-                                            state_punch.session_id.load(Ordering::SeqCst);
-                                        let ctrl_endpoint =
-                                            *state_punch.client_control_endpoint.read();
-                                        if should_accept_hole_punch(
-                                            expected_sid,
-                                            hdr.get_session_id(),
-                                            ctrl_endpoint,
-                                            src,
-                                        ) {
+                        let (len, src) = match video_socket_punch.recv_from(&mut punch_buf) {
+                            Ok(packet) => {
+                                err_limiter.on_ok();
+                                packet
+                            }
+                            Err(err) => {
+                                let (action, delay, suppressed) =
+                                    err_limiter.on_error(&err, Instant::now());
+                                if let Some(count) = suppressed {
+                                    match action {
+                                        RecvErrorAction::Stop => {
+                                            tracing::error!(
+                                                %err,
+                                                suppressed = count,
+                                                "Критический сбой видеосокета, остановка потока hole-punch"
+                                            );
+                                            break;
+                                        }
+                                        RecvErrorAction::Backoff => {
+                                            tracing::warn!(
+                                                %err,
+                                                suppressed = count,
+                                                "Ошибка приёма на видеосокете, пауза перед повтором"
+                                            );
+                                        }
+                                        RecvErrorAction::AuthDrop => {
+                                            tracing::debug!(
+                                                %err,
+                                                suppressed = count,
+                                                "Отклонён недостоверный UDP-пакет на видеосокете"
+                                            );
+                                        }
+                                        RecvErrorAction::Continue => {}
+                                    }
+                                }
+                                if !delay.is_zero() {
+                                    std::thread::sleep(delay);
+                                }
+                                continue;
+                            }
+                        };
+                        if len >= core_protocol::DatagramHeader::SIZE {
+                            if let Ok((hdr, payload)) =
+                                core_protocol::DatagramHeader::parse(&punch_buf[..len])
+                            {
+                                if hdr.flags & core_protocol::flags::HOLE_PUNCH != 0 {
+                                    let expected_sid =
+                                        state_punch.session_id.load(Ordering::SeqCst);
+                                    let ctrl_endpoint =
+                                        *state_punch.client_control_endpoint.read();
+                                    if should_accept_hole_punch(
+                                        expected_sid,
+                                        hdr.get_session_id(),
+                                        ctrl_endpoint,
+                                        src,
+                                    ) {
+                                        let paired = {
                                             let mut endpoint = state_punch.client_endpoint.write();
                                             // Повторная проверка под write-локом защищает от гонки с Disconnect/Watchdog
                                             if state_punch.session_id.load(Ordering::SeqCst)
                                                 == expected_sid
                                                 && endpoint.as_ref() != Some(&src)
                                             {
-                                                tracing::info!(
-                                                    "Видеосокет хоста успешно сопряжен с клиентом: {} (получен HOLE_PUNCH session: {})!",
-                                                    src,
-                                                    hdr.get_session_id()
-                                                );
                                                 *endpoint = Some(src);
                                                 state_punch
                                                     .force_keyframe
                                                     .store(true, Ordering::SeqCst);
+                                                true
+                                            } else {
+                                                false
                                             }
+                                        };
+                                        if paired {
+                                            state_punch.keyframe_notify.notify_one();
+                                            tracing::info!(
+                                                "Видеосокет хоста успешно сопряжен с клиентом: {} (получен HOLE_PUNCH session: {})!",
+                                                src,
+                                                hdr.get_session_id()
+                                            );
                                         }
-                                    } else if matches!(
-                                        hdr.get_channel(),
-                                        Ok(core_protocol::ChannelId::AudioClientToHost)
-                                    ) {
-                                        let expected_sid =
-                                            state_punch.session_id.load(Ordering::Acquire);
-                                        if expected_sid != 0
-                                            && hdr.get_session_id() == expected_sid
+                                    }
+                                } else if matches!(
+                                    hdr.get_channel(),
+                                    Ok(core_protocol::ChannelId::AudioClientToHost)
+                                ) {
+                                    let expected_sid =
+                                        state_punch.session_id.load(Ordering::Acquire);
+                                    if expected_sid != 0 && hdr.get_session_id() == expected_sid {
+                                        let media_ep = *state_punch.client_endpoint.read();
+                                        let ctrl_ep = *state_punch.client_control_endpoint.read();
+                                        if is_exact_endpoint(media_ep, src)
+                                            || should_accept_hole_punch(
+                                                expected_sid,
+                                                hdr.get_session_id(),
+                                                ctrl_ep,
+                                                src,
+                                            )
                                         {
-                                            let media_ep = *state_punch.client_endpoint.read();
-                                            let ctrl_ep =
-                                                *state_punch.client_control_endpoint.read();
-                                            if is_exact_endpoint(media_ep, src)
-                                                || should_accept_hole_punch(
-                                                    expected_sid,
-                                                    hdr.get_session_id(),
-                                                    ctrl_ep,
-                                                    src,
-                                                )
-                                            {
-                                                if let Some(mic)=state_punch.virtual_mic.lock().as_ref(){
-                                                    audio_rx.receive(hdr,payload,|pcm|mic.queue_pcm(pcm));
+                                            let writer = {
+                                                let mic = state_punch.virtual_mic.lock();
+                                                if state_punch.session_id.load(Ordering::Acquire)
+                                                    == expected_sid
+                                                {
+                                                    mic.as_ref().map(|m| m.writer())
+                                                } else {
+                                                    None
                                                 }
+                                            };
+                                            if let Some(writer) = writer {
+                                                audio_rx.receive(hdr, payload, |pcm| {
+                                                    writer.queue_pcm(pcm)
+                                                });
                                             }
                                         }
                                     }
@@ -496,6 +710,7 @@ impl RemoteWardHost {
                     }
                 })?
         };
+        startup_guard.threads.push(hole_punch_thread);
 
         let bounded = std::env::var("REMOTE_WARD_PACING").as_deref() != Ok("legacy");
         let paced_sender = Arc::new(
@@ -546,6 +761,12 @@ impl RemoteWardHost {
                     }
                 })?
         };
+        startup_guard.threads.push(nack_thread);
+        let (mut tasks, mut threads) = startup_guard.take_parts();
+        let discovery_task = tasks.pop().expect("discovery task");
+        let stun_task = tasks.pop().expect("stun task");
+        let nack_thread = threads.pop().expect("nack thread");
+        let hole_punch_thread = threads.pop().expect("hole punch thread");
 
         let video = Arc::new(Mutex::new(Pipeline::default()));
         let (control_task, watchdog_task) = self.start_control(
@@ -1013,13 +1234,21 @@ mod tests {
         )
         .is_err());
 
-        // После таймаута (>2000 мс) — допуск нового клиента с валидным токеном
+        // После таймаута перехвата (> HOST_SESSION_EXPIRE_MS) — допуск нового клиента с валидным токеном
         assert!(should_accept_client_hello(
             token,
             token,
             Some(client_a),
             client_b,
-            Duration::from_millis(2500)
+            SESSION_TAKEOVER_TIMEOUT
+        )
+        .is_err());
+        assert!(should_accept_client_hello(
+            token,
+            token,
+            Some(client_a),
+            client_b,
+            SESSION_TAKEOVER_TIMEOUT + Duration::from_millis(500)
         )
         .is_ok());
 
@@ -1103,6 +1332,73 @@ mod tests {
         assert_eq!(negotiate_client_fps(0, 10), 15);
         assert_eq!(clamp_target_fps(144), 144);
         assert_eq!(clamp_target_fps(10), 15);
+    }
+
+    #[test]
+    fn recv_error_classifier_backs_off_and_stops_on_dead_socket() {
+        use std::io::{Error, ErrorKind};
+        let mut limiter = RecvErrorLimiter::default();
+        let now = Instant::now();
+        assert_eq!(
+            classify_recv_error(&Error::from(ErrorKind::WouldBlock)),
+            RecvErrorAction::Continue
+        );
+        assert_eq!(
+            classify_recv_error(&Error::from(ErrorKind::TimedOut)),
+            RecvErrorAction::Continue
+        );
+        assert_eq!(
+            classify_recv_error(&Error::from(ErrorKind::Interrupted)),
+            RecvErrorAction::Continue
+        );
+        assert_eq!(
+            classify_recv_error(&Error::from_raw_os_error(10038)),
+            RecvErrorAction::Stop
+        );
+        assert_eq!(
+            classify_recv_error(&Error::from_raw_os_error(10058)),
+            RecvErrorAction::Stop
+        );
+        assert_eq!(
+            classify_recv_error(&Error::from_raw_os_error(10022)),
+            RecvErrorAction::Stop
+        );
+        let auth = Error::from(ErrorKind::InvalidData);
+        let (a0, d0, l0) = limiter.on_error(&auth, now);
+        assert_eq!(
+            (a0, d0, l0),
+            (RecvErrorAction::AuthDrop, Duration::ZERO, Some(0))
+        );
+        let mut last_delay = Duration::ZERO;
+        let mut logged = 0;
+        for i in 1..10 {
+            let (_, d, l) = limiter.on_error(&auth, now + Duration::from_millis(i));
+            last_delay = d;
+            if l.is_some() {
+                logged += 1;
+            }
+        }
+        assert_eq!(last_delay, Duration::from_millis(1));
+        assert_eq!(logged, 0);
+        limiter.on_ok();
+        let (_, d_reset, _) = limiter.on_error(&auth, now + Duration::from_secs(6));
+        assert_eq!(d_reset, Duration::ZERO);
+        let (b, bd, _) = limiter.on_error(
+            &Error::from_raw_os_error(10050),
+            now + Duration::from_secs(12),
+        );
+        assert_eq!(b, RecvErrorAction::Backoff);
+        assert!(bd >= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn resolve_auth_token_uses_provided_config_text_without_rereading() {
+        if HostConfig::env_auth_token().is_none() {
+            assert_eq!(
+                HostConfig::resolve_auth_token_from(Some(r#"{"host_auth_token": 987654}"#)),
+                987_654
+            );
+        }
     }
 
     #[test]

@@ -178,6 +178,18 @@ pub(super) fn prepare_session(
     Ok(plan(sid, codec, Some(candidate)))
 }
 
+pub(super) const SESSION_TAKEOVER_TIMEOUT: Duration =
+    Duration::from_millis(core_protocol::HOST_SESSION_EXPIRE_MS);
+
+fn drop_mic_off_thread(mic: Option<crate::mic_output::VirtualMicPlayer>) {
+    let Some(mic) = mic else { return };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        drop(handle.spawn_blocking(move || drop(mic)));
+    } else {
+        drop(mic);
+    }
+}
+
 impl PreparedSession {
     pub(super) async fn commit(
         &mut self,
@@ -216,19 +228,22 @@ impl PreparedSession {
             .ok_or(ErrorKind::WouldBlock)?;
         if !state.is_running.load(Ordering::Acquire)
             || state.session_id.load(Ordering::Acquire) != self.previous
-            || (state
-                .client_control_endpoint
-                .read()
-                .is_some_and(|p| p != self.src)
-                && state.last_client_activity.lock().elapsed() <= Duration::from_secs(2))
+            || (self.previous != 0
+                && state
+                    .client_control_endpoint
+                    .read()
+                    .is_some_and(|p| p != self.src)
+                && state.last_client_activity.lock().elapsed() <= SESSION_TAKEOVER_TIMEOUT)
         {
             return Err(ErrorKind::ConnectionAborted.into());
         }
+        let mut retired_mic = None;
         if let Some(candidate) = self.candidate.as_mut() {
             if !slot.install_after(candidate, reply)? {
                 return Err(ErrorKind::ConnectionAborted.into());
             }
-            self.configure(state);
+            state.session_id.store(0, Ordering::SeqCst);
+            retired_mic = self.configure(state);
         } else {
             if slot.codec() != Some(self.codec)
                 || slot.limit() != self.size
@@ -243,12 +258,18 @@ impl PreparedSession {
         state.force_keyframe.store(true, Ordering::Release);
         state.session_id.store(self.sid, Ordering::Release);
         state.keyframe_notify.notify_one();
+        drop(_guard);
+        drop(slot);
+        drop_mic_off_thread(retired_mic);
         Ok(())
     }
 
-    fn configure(&self, state: &ServerState) {
+    fn configure(&self, state: &ServerState) -> Option<crate::mic_output::VirtualMicPlayer> {
         // A replacement session needs its own explicit microphone request.
-        *state.virtual_mic.lock() = None;
+        let retired_mic = state.virtual_mic.lock().take();
+        if let Some(mic) = &retired_mic {
+            mic.clear();
+        }
         *state.last_held_input.lock() = None;
         *state.stream_ceiling.write() = self.size;
         state.capture_us.store(0, Ordering::Relaxed);
@@ -259,9 +280,12 @@ impl PreparedSession {
         *state.selected_codec.write() = self.codec;
         start_congestion(state, self.bitrate_kbps);
         state.target_fps.store(self.fps, Ordering::Relaxed);
+        state.local_cursor_enabled.store(false, Ordering::Release);
+        state.session_lost.store(false, Ordering::Release);
         state
             .host_audio_enabled
             .store(INITIAL_HOST_AUDIO_ENABLED, Ordering::Release);
+        retired_mic
     }
 }
 
@@ -334,9 +358,14 @@ pub(super) fn parse_auth_token_from_json(content: &str) -> Option<u64> {
         .get("host_auth_token")
         .or_else(|| obj.get("auth_token"))?;
     if token.is_object() {
-        return crate::credentials::decode::<u64>(token.clone())
-            .ok()
-            .filter(|v| *v != 0);
+        return match crate::credentials::decode::<u64>(token.clone()) {
+            Ok(v) if v != 0 => Some(v),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(%error, "failed to decode stored host credential");
+                None
+            }
+        };
     }
     token
         .as_u64()
@@ -364,11 +393,18 @@ pub(super) fn active_pong(
 }
 
 pub(super) fn retire_for_shutdown(state: &ServerState) -> Option<(u64, SocketAddr)> {
-    let _guard = state.session_lifecycle_lock.lock();
-    let sid = state.session_id.swap(0, Ordering::AcqRel);
-    let addr = state.client_control_endpoint.write().take();
-    *state.client_endpoint.write() = None;
-    *state.virtual_mic.lock() = None;
+    let (sid, addr, retired_mic) = {
+        let _guard = state.session_lifecycle_lock.lock();
+        let sid = state.session_id.swap(0, Ordering::AcqRel);
+        let addr = state.client_control_endpoint.write().take();
+        *state.client_endpoint.write() = None;
+        let retired_mic = state.virtual_mic.lock().take();
+        if let Some(mic) = &retired_mic {
+            mic.clear();
+        }
+        (sid, addr, retired_mic)
+    };
+    drop_mic_off_thread(retired_mic);
     addr.filter(|_| sid != 0).map(|addr| (sid, addr))
 }
 
@@ -409,7 +445,7 @@ pub(super) fn should_accept_client_hello(
     let can_accept = match existing_ctrl {
         None => true,
         Some(existing) if existing == src => true,
-        Some(_) => last_activity_elapsed > Duration::from_millis(2000),
+        Some(_) => last_activity_elapsed > SESSION_TAKEOVER_TIMEOUT,
     };
     if !can_accept {
         return Err("уже есть активная сессия");
@@ -424,32 +460,39 @@ pub(super) fn retire_session(
     timeout: Option<Duration>,
     release: impl FnOnce(),
 ) -> bool {
-    let _session_guard = state.session_lifecycle_lock.lock();
-    if timeout.is_some_and(|limit| state.last_client_activity.lock().elapsed() <= limit) {
-        return false;
-    }
-
-    if expected_sid != 0 {
-        if state
-            .session_id
-            .compare_exchange(expected_sid, 0, Ordering::SeqCst, Ordering::Acquire)
-            .is_err()
-        {
+    let retired_mic = {
+        let _session_guard = state.session_lifecycle_lock.lock();
+        if timeout.is_some_and(|limit| state.last_client_activity.lock().elapsed() <= limit) {
             return false;
         }
-    } else if state.session_id.load(Ordering::Acquire) != 0 {
-        return false;
-    }
 
-    *state.client_endpoint.write() = None;
-    *state.client_control_endpoint.write() = None;
-    if timeout.is_some() {
-        state.session_lost.store(true, Ordering::Release);
-    }
-    *state.virtual_mic.lock() = None;
-    reset_session_congestion(state);
-    *state.last_held_input.lock() = None;
-    release();
+        if expected_sid != 0 {
+            if state
+                .session_id
+                .compare_exchange(expected_sid, 0, Ordering::SeqCst, Ordering::Acquire)
+                .is_err()
+            {
+                return false;
+            }
+        } else if state.session_id.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+
+        *state.client_endpoint.write() = None;
+        *state.client_control_endpoint.write() = None;
+        if timeout.is_some() {
+            state.session_lost.store(true, Ordering::Release);
+        }
+        let retired_mic = state.virtual_mic.lock().take();
+        if let Some(mic) = &retired_mic {
+            mic.clear();
+        }
+        reset_session_congestion(state);
+        *state.last_held_input.lock() = None;
+        release();
+        retired_mic
+    };
+    drop_mic_off_thread(retired_mic);
     true
 }
 
@@ -484,4 +527,63 @@ pub(super) fn start_congestion(state: &ServerState, initial_bitrate: u32) {
     state
         .target_bitrate_kbps
         .store(initial_bitrate, Ordering::SeqCst);
+}
+
+#[test]
+fn replacement_session_aborts_if_previous_client_was_active_during_probe() {
+    use std::io::ErrorKind;
+    let state = RemoteWardHost::new(HostConfig::default()).state();
+    let video = Mutex::new(Pipeline::default());
+    let client_a: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+    let client_b: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+    state.session_id.store(7, Ordering::Release);
+    *state.client_control_endpoint.write() = Some(client_a);
+    *state.last_client_activity.lock() = Instant::now() - Duration::from_secs(3);
+    let mut plan = PreparedSession {
+        sid: 8,
+        previous: 7,
+        candidate: Some(Pipeline::default()),
+        src: client_b,
+        video_addr: client_b,
+        size: StreamSize::Native,
+        codec: VideoCodec::H264,
+        dimensions: (1280, 720),
+        bitrate_kbps: 10_000,
+        fps: 60,
+    };
+    let result = plan.try_commit(
+        &state,
+        &video,
+        || panic!("stale reply"),
+        |_| panic!("stale activation"),
+    );
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::ConnectionAborted);
+    assert_eq!(state.session_id.load(Ordering::Acquire), 7);
+    assert_eq!(*state.client_control_endpoint.read(), Some(client_a));
+}
+
+#[test]
+fn configure_resets_cursor_and_session_lost_flags() {
+    let state = RemoteWardHost::new(HostConfig::default()).state();
+    let src: SocketAddr = "127.0.0.1:41003".parse().unwrap();
+    state.local_cursor_enabled.store(true, Ordering::Release);
+    state.session_lost.store(true, Ordering::Release);
+    let plan = PreparedSession {
+        sid: 12,
+        previous: 11,
+        candidate: None,
+        src,
+        video_addr: src,
+        size: StreamSize::P720,
+        codec: VideoCodec::H264,
+        dimensions: (1280, 720),
+        bitrate_kbps: 15_000,
+        fps: 60,
+    };
+    let _ = plan.configure(&state);
+    assert!(!state.local_cursor_enabled.load(Ordering::Acquire));
+    assert!(!state.session_lost.load(Ordering::Acquire));
+    assert_eq!(*state.client_control_endpoint.read(), Some(src));
+    assert_eq!(*state.client_endpoint.read(), Some(src));
+    assert_eq!(*state.stream_size.read(), StreamSize::P720);
 }

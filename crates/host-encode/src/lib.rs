@@ -10,7 +10,7 @@ mod pipeline;
 mod processor;
 mod session;
 mod worker;
-pub use pipeline::{CaptureFrame, Pipeline};
+pub use pipeline::{CaptureFrame, Pipeline, RetiredEncoder};
 pub use session::{
     AccessUnit, Encoder, EncoderFactory, FrameInfo, Generation, InputFormat, Output, Settings,
 };

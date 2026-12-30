@@ -1673,15 +1673,20 @@ async fn await_refresh(task: &mut Option<tokio::task::JoinHandle<Option<Duration
 }
 
 async fn idle_video(video: &Arc<Mutex<Pipeline>>, state: &Arc<ServerState>) {
-    let video = Arc::clone(video);
-    let state = Arc::clone(state);
-    if let Err(e) = tokio::task::spawn_blocking(move || {
+    let retired = {
         let Some(mut slot) = video.try_lock() else {
             return;
         };
-        if state.session_id.load(Ordering::Acquire) == 0 && slot.codec().is_some() {
-            slot.idle();
+        if state.session_id.load(Ordering::Acquire) != 0 || slot.codec().is_none() {
+            return;
         }
+        slot.idle_take()
+    };
+    let Some(retired) = retired else {
+        return;
+    };
+    if let Err(e) = tokio::task::spawn_blocking(move || {
+        drop(retired);
     })
     .await
     {

@@ -1,8 +1,8 @@
 //! # Windows WASAPI Low-Latency Audio Player
 //!
 //! Воспроизводит аудиопоток с хоста через WASAPI Shared mode
-//! напрямую в стандартные динамики/наушники клиента с ультранизкой задержкой (<15 мс)
-//! и защитой от опустошения буфера (underflow concealment).
+//! напрямую в стандартные динамики/наушники клиента (буфер 60 мс и очередь до 100 мс)
+//! с защитой от опустошения буфера (underflow concealment).
 
 mod packets;
 use packets::{AudioInbox, AudioSender};
@@ -183,12 +183,23 @@ fn push_pcm_to_queue(queue: &mut VecDeque<u8>, pcm_bytes: &[u8]) {
     if usable_len == 0 {
         return;
     }
-    if queue.len() > MAX_QUEUE_BYTES {
-        let raw_drain = queue.len().saturating_sub(MAX_QUEUE_BYTES / 2);
-        let to_drain = (raw_drain.saturating_add(3) & !3).min(queue.len() & !3);
+    let slice = if usable_len > MAX_QUEUE_BYTES {
+        let start = usable_len - MAX_QUEUE_BYTES;
+        &pcm_bytes[start..usable_len]
+    } else {
+        &pcm_bytes[..usable_len]
+    };
+    if queue.len().saturating_add(slice.len()) > MAX_QUEUE_BYTES {
+        let target = if slice.len() > MAX_QUEUE_BYTES / 2 {
+            MAX_QUEUE_BYTES.saturating_sub(slice.len()) & !3
+        } else {
+            MAX_QUEUE_BYTES / 2
+        };
+        let to_drain = queue.len().saturating_sub(target).saturating_add(3) & !3;
+        let to_drain = to_drain.min(queue.len() & !3);
         queue.drain(..to_drain);
     }
-    queue.extend(&pcm_bytes[..usable_len]);
+    queue.extend(slice);
 }
 
 /// Копирует до `max_bytes` (выровненных по 4 байтам) из `queue` в переиспользуемый `scratch` без аллокаций.
@@ -367,6 +378,7 @@ pub struct Sound {
     pub discontinuities: AtomicU32,
     generation: AtomicU32,
     pub ready: AtomicBool,
+    player_thread: Mutex<Option<std::thread::Thread>>,
 }
 
 impl Sound {
@@ -375,6 +387,9 @@ impl Sound {
         if !enabled {
             self.generation.fetch_add(1, Ordering::Release);
         }
+        if let Some(thread) = self.player_thread.lock().as_ref() {
+            thread.unpark();
+        }
         enabled
     }
 }
@@ -382,6 +397,7 @@ impl Sound {
 pub struct WasapiAudioPlayer {
     pub(crate) packets: AudioSender,
     is_running: Arc<AtomicBool>,
+    sound: Arc<Sound>,
     audio_queue: Arc<Mutex<VecDeque<u8>>>,
     thread_handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -393,6 +409,7 @@ impl WasapiAudioPlayer {
         let is_running_clone = Arc::clone(&is_running);
         let audio_queue = Arc::new(Mutex::new(VecDeque::with_capacity(32768)));
         let audio_queue_clone = Arc::clone(&audio_queue);
+        let sound_clone = Arc::clone(&sound);
         let (packets, inbox) = packets::channel(sound.clone());
 
         let thread_handle = std::thread::Builder::new()
@@ -405,31 +422,51 @@ impl WasapiAudioPlayer {
                         return;
                     }
                 };
+                let mut retry_delay = Duration::from_millis(250);
+                let mut last_selected = sound_clone.output.lock().clone();
 
                 while is_running_clone.load(Ordering::Acquire) {
-                    if !sound.enabled.load(Ordering::Acquire) {
+                    if !sound_clone.enabled.load(Ordering::Acquire) {
+                        sound_clone.ready.store(false, Ordering::Release);
+                        sound_clone.queue_ms.store(0, Ordering::Relaxed);
+                        audio_queue_clone.lock().clear();
                         std::thread::park_timeout(Duration::from_millis(50));
                         continue;
                     }
+                    let current_selected = sound_clone.output.lock().clone();
+                    if current_selected != last_selected {
+                        last_selected = current_selected;
+                        retry_delay = Duration::from_millis(250);
+                    }
+                    let started = Instant::now();
                     let result = Self::run_playback_loop(
                         &is_running_clone,
                         &audio_queue_clone,
-                        &sound,
+                        &sound_clone,
                         &inbox,
                     );
-                    sound.ready.store(false, Ordering::Release);
-                    sound.queue_ms.store(0, Ordering::Relaxed);
+                    sound_clone.ready.store(false, Ordering::Release);
+                    sound_clone.queue_ms.store(0, Ordering::Relaxed);
                     audio_queue_clone.lock().clear();
-                    if let Err(e) = result {
-                        tracing::warn!(%e,"Retrying WASAPI playback");
-                        std::thread::park_timeout(Duration::from_millis(250));
+                    match result {
+                        Ok(()) => retry_delay = Duration::from_millis(250),
+                        Err(e) => {
+                            if started.elapsed() >= Duration::from_secs(2) {
+                                retry_delay = Duration::from_millis(250);
+                            }
+                            tracing::warn!(%e, retry_ms = retry_delay.as_millis(), "Retrying WASAPI playback");
+                            std::thread::park_timeout(retry_delay);
+                            retry_delay = (retry_delay * 2).min(Duration::from_secs(4));
+                        }
                     }
                 }
             })?;
+        *sound.player_thread.lock() = Some(thread_handle.thread().clone());
 
         Ok(Self {
             packets,
             is_running,
+            sound,
             audio_queue,
             thread_handle: Some(thread_handle),
         })
@@ -518,27 +555,31 @@ impl WasapiAudioPlayer {
                             drop(queue);
                             if n > 0 {
                                 let volume = sound.volume.load(Ordering::Relaxed).min(100) as i32;
-                                if volume != 100 {
-                                    for sample in
-                                        playback.samples.make_contiguous().chunks_exact_mut(2)
-                                    {
-                                        let value =
-                                            i16::from_le_bytes([sample[0], sample[1]]) as i32;
-                                        sample.copy_from_slice(
-                                            &((value * volume / 100) as i16).to_le_bytes(),
-                                        );
+                                need_reinit = if volume == 0 {
+                                    active.stream.write(n, |dst| dst.fill(0)).is_err()
+                                } else {
+                                    if volume != 100 {
+                                        for sample in
+                                            playback.samples.make_contiguous().chunks_exact_mut(2)
+                                        {
+                                            let value =
+                                                i16::from_le_bytes([sample[0], sample[1]]) as i32;
+                                            sample.copy_from_slice(
+                                                &((value * volume / 100) as i16).to_le_bytes(),
+                                            );
+                                        }
                                     }
-                                }
-                                need_reinit = active
-                                    .stream
-                                    .write(n, |dst| {
-                                        write_pcm_frames_from_slice(
-                                            playback.samples.make_contiguous(),
-                                            dst,
-                                            active.format,
-                                        );
-                                    })
-                                    .is_err();
+                                    active
+                                        .stream
+                                        .write(n, |dst| {
+                                            write_pcm_frames_from_slice(
+                                                playback.samples.make_contiguous(),
+                                                dst,
+                                                active.format,
+                                            );
+                                        })
+                                        .is_err()
+                                };
                             }
                         }
                         Err(e) => {
@@ -572,6 +613,7 @@ impl WasapiAudioPlayer {
 impl Drop for WasapiAudioPlayer {
     fn drop(&mut self) {
         self.is_running.store(false, Ordering::Relaxed);
+        self.sound.player_thread.lock().take();
         if let Some(handle) = self.thread_handle.take() {
             handle.thread().unpark();
             let _ = handle.join();
@@ -754,7 +796,7 @@ mod tests {
 
         // Заполняем выше MAX_QUEUE_BYTES, чтобы вызвать drain переполнения
         let mut frame_id = 1i16;
-        while queue.len() <= MAX_QUEUE_BYTES {
+        for _ in 0..20 {
             let mut pkt = Vec::with_capacity(1203);
             for _ in 0..300 {
                 pkt.extend_from_slice(&frame_id.to_le_bytes());
@@ -765,9 +807,9 @@ mod tests {
             pkt.extend_from_slice(&[0xDE, 0xAD, 0xBE]);
             push_pcm_to_queue(&mut queue, &pkt);
             assert_eq!(queue.len() % CANONICAL_BLOCK_ALIGN, 0);
+            assert!(queue.len() <= MAX_QUEUE_BYTES);
         }
 
-        // Еще один push при queue.len() > MAX_QUEUE_BYTES должен сбросить кратное 4 количество байт
         let mut last_pkt = Vec::new();
         last_pkt.extend_from_slice(&frame_id.to_le_bytes());
         last_pkt.extend_from_slice(&(-frame_id).to_le_bytes());
@@ -775,7 +817,7 @@ mod tests {
         push_pcm_to_queue(&mut queue, &last_pkt);
 
         assert_eq!(queue.len() % CANONICAL_BLOCK_ALIGN, 0);
-        assert!(queue.len() <= MAX_QUEUE_BYTES / 2 + 4);
+        assert!(queue.len() <= MAX_QUEUE_BYTES);
 
         // Проверяем, что все L/R сэмплы в очереди остались выровнены и инвариант l == -r сохранен
         let mut scratch = Vec::with_capacity(queue.len());
@@ -788,5 +830,9 @@ mod tests {
             let r = i16::from_le_bytes([frame[2], frame[3]]);
             assert_eq!(l, -r);
         }
+
+        let oversized = vec![0x5Au8; MAX_QUEUE_BYTES + 1024];
+        push_pcm_to_queue(&mut queue, &oversized);
+        assert_eq!(queue.len(), MAX_QUEUE_BYTES);
     }
 }

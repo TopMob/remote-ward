@@ -80,6 +80,7 @@ struct VideoMetrics {
     startup_us: AtomicU64,
     network: parking_lot::Mutex<crate::launcher::NetworkSample>,
     details: parking_lot::Mutex<crate::launcher::HostDetails>,
+    last_idr_request: parking_lot::Mutex<Option<Instant>>,
     kbps: AtomicU32,
     presented: AtomicU32,
     decode_us: AtomicU32,
@@ -203,6 +204,26 @@ fn keyframe_request_cooldown(rtt_us: u32) -> Duration {
     Duration::from_millis((rtt_ms.saturating_mul(2).saturating_add(30)).clamp(60, 200))
 }
 
+fn try_send_keyframe_request(
+    last_sent: &parking_lot::Mutex<Option<Instant>>,
+    control_tx: &mpsc::UnboundedSender<ControlMessage>,
+    session_id: u64,
+    rtt_us: u32,
+    reason: core_protocol::KeyframeReason,
+    now: Instant,
+) -> bool {
+    let cooldown = keyframe_request_cooldown(rtt_us);
+    let mut guard = last_sent.lock();
+    if guard.is_some_and(|at| now.saturating_duration_since(at) < cooldown) {
+        return false;
+    }
+    *guard = Some(now);
+    drop(guard);
+    control_tx
+        .send(ControlMessage::RequestKeyframe { session_id, reason })
+        .is_ok()
+}
+
 #[derive(Default)]
 struct DecodeOrder {
     last: Option<u32>,
@@ -247,6 +268,9 @@ impl DecodeOrder {
             .is_some_and(|last| !core_transport::is_newer_frame(frame.frame_id, last))
         {
             return false;
+        }
+        if !frame.is_keyframe && self.last.is_none() {
+            return true;
         }
         if frame.is_keyframe {
             self.pending
@@ -464,10 +488,14 @@ pub struct StreamingSession {
 
 impl StreamingSession {
     fn request_refresh(&self) {
-        let _ = self.control_tx.send(ControlMessage::RequestKeyframe {
-            session_id: self.session_id,
-            reason: core_protocol::KeyframeReason::DecoderReset,
-        });
+        try_send_keyframe_request(
+            &self.metrics.last_idr_request,
+            &self.control_tx,
+            self.session_id,
+            self.current_rtt_us.load(Ordering::Relaxed),
+            core_protocol::KeyframeReason::DecoderReset,
+            Instant::now(),
+        );
     }
 
     fn accepts_input(&self) -> bool {
@@ -479,6 +507,7 @@ impl StreamingSession {
     fn reset_decoder(&self, probe: &Arc<DecoderProbe>) {
         let _ = self.device_reset_tx.send(probe.clone());
         self.recovery_epoch.fetch_add(1, Ordering::AcqRel);
+        *self.metrics.last_idr_request.lock() = Some(Instant::now());
         let _ = self.control_tx.send(ControlMessage::RequestKeyframe {
             session_id: self.session_id,
             reason: core_protocol::KeyframeReason::DecoderReset,
@@ -579,15 +608,15 @@ impl Drop for StreamingSession {
 
 fn finish_tasks(tasks: Vec<tokio::task::JoinHandle<()>>) {
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
-        rt.spawn(async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-            for mut task in tasks {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        for mut task in tasks {
+            rt.spawn(async move {
                 if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
                     task.abort();
                     let _ = task.await;
                 }
-            }
-        });
+            });
+        }
     } else {
         for task in tasks {
             task.abort();
@@ -621,6 +650,7 @@ pub struct RemoteWardClientApp {
     last_connection_target: Option<String>,
     auto_reconnect: Option<(String, health::AutoReconnect)>,
     closing: bool,
+    exit_deadline: Option<Instant>,
     tray: Option<Tray>,
     tray_proxy: Option<EventLoopProxy<tray::Event>>,
     window_hidden: bool,
@@ -628,6 +658,7 @@ pub struct RemoteWardClientApp {
     last_startup_refresh: Option<Instant>,
     launcher_next_draw: Option<Instant>,
     clear_stream_notice: bool,
+    needs_redraw: bool,
     hud_dirty: bool,
     pub host_handle: Option<HostHandle>,
     pub renderer: Option<crate::renderer::D3D11Renderer>,
@@ -638,6 +669,8 @@ pub struct RemoteWardClientApp {
     shortcut_error: Option<String>,
     mouse_captured: bool,
     cursor_in_bar: bool,
+    last_cursor_pixel: Option<(u32, u32)>,
+    drained_frames: Vec<StreamFrame>,
     held_mouse: HeldMouseButtons,
     modifiers: winit::keyboard::ModifiersState,
     pub last_monitor_switch: Instant,
@@ -694,6 +727,7 @@ impl RemoteWardClientApp {
             last_connection_target: None,
             auto_reconnect: None,
             closing: false,
+            exit_deadline: None,
             tray: None,
             tray_proxy: None,
             window_hidden: false,
@@ -701,6 +735,7 @@ impl RemoteWardClientApp {
             last_startup_refresh: None,
             launcher_next_draw: None,
             clear_stream_notice: false,
+            needs_redraw: false,
             hud_dirty: false,
             host_handle: None,
             renderer: None,
@@ -711,6 +746,8 @@ impl RemoteWardClientApp {
             shortcut_error: None,
             mouse_captured: false,
             cursor_in_bar: false,
+            last_cursor_pixel: None,
+            drained_frames: Vec::new(),
             held_mouse: HeldMouseButtons::default(),
             modifiers: Default::default(),
             last_monitor_switch: now - Duration::from_secs(1),
@@ -899,6 +936,7 @@ impl RemoteWardClientApp {
     fn toggle_hud_overlay(&mut self) {
         let opening = !self.launcher_ui.show_overlay;
         self.modifiers = Default::default();
+        self.last_cursor_pixel = None;
         self.launcher_ui.show_overlay = opening;
         self.launcher_ui.hud.close_panel();
         self.hud_dirty = opening;
@@ -949,6 +987,9 @@ impl RemoteWardClientApp {
         }
         self.session = None;
         self.clear_stream_notice = false;
+        self.needs_redraw = false;
+        self.last_cursor_pixel = None;
+        self.drained_frames.clear();
         self.connecting_target = None;
         self.session_rx = None;
         self.launcher_ui.connecting_addr = None;
@@ -1011,6 +1052,9 @@ impl RemoteWardClientApp {
             window.focus_window();
             self.last_startup_refresh = None;
         }
+        if self.renderer.is_none() {
+            self.try_recreate_renderer(true);
+        }
     }
 
     fn tray_failed(&mut self) {
@@ -1057,6 +1101,7 @@ impl RemoteWardClientApp {
             return;
         }
         tracing::info!("Закрытие окна приложения Remote-Ward...");
+        let had_session = self.session.is_some();
         self.disconnect_to_launcher();
         self.closing = true;
         if let Some(h) = self.host_handle.as_ref() {
@@ -1064,6 +1109,12 @@ impl RemoteWardClientApp {
             if let Some(window) = self.window.as_ref() {
                 window.set_title("Remote-Ward — остановка хоста…");
             }
+        } else if had_session {
+            // Allow the detached control task a brief window to flush Disconnect over UDP.
+            self.exit_deadline = Some(Instant::now() + Duration::from_millis(60));
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(60),
+            ));
         } else {
             event_loop.exit();
         }
@@ -1237,13 +1288,24 @@ impl RemoteWardClientApp {
             );
             return;
         }
+        if self.host_handle.is_some() {
+            self.launcher_ui.error_message = Some("Сначала остановите встроенный хост.".into());
+            return;
+        }
 
         let Some(monitor) = self
             .window
             .as_ref()
             .and_then(|w| w.current_monitor().or_else(|| w.primary_monitor()))
         else {
-            self.failed_session("Не удалось определить монитор".into());
+            let err = "Не удалось определить монитор".to_string();
+            if let Some((_, ref mut ar)) = self.auto_reconnect {
+                if !ar.on_failure(Instant::now(), err.clone()) {
+                    self.failed_session(err);
+                }
+            } else {
+                self.failed_session(err);
+            }
             return;
         };
         let size = monitor.size();
@@ -1569,6 +1631,55 @@ mod tests {
     }
 
     // Query only this process's registrations. No hook, visible window or synthetic input.
+    #[test]
+    fn decode_order_drops_orphan_p_frames_without_buffering() {
+        let now = Instant::now();
+        let mut order = DecodeOrder::default();
+        let orphan = core_transport::ReassembledFrame {
+            frame_id: 5,
+            is_keyframe: false,
+            ..Default::default()
+        };
+        assert!(order.receive(orphan, now, |_| panic!("orphan P must not decode")));
+        assert!(order.pending.is_empty());
+        assert!(order.gap_since.is_none());
+        assert!(order.last.is_none());
+    }
+
+    #[test]
+    fn shared_keyframe_cooldown_blocks_duplicate_requests() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let last = parking_lot::Mutex::new(None);
+        let t = Instant::now();
+        assert!(try_send_keyframe_request(
+            &last,
+            &tx,
+            7,
+            20_000,
+            core_protocol::KeyframeReason::PacketLoss,
+            t
+        ));
+        assert!(!try_send_keyframe_request(
+            &last,
+            &tx,
+            7,
+            20_000,
+            core_protocol::KeyframeReason::DecoderReset,
+            t + Duration::from_millis(10)
+        ));
+        assert!(try_send_keyframe_request(
+            &last,
+            &tx,
+            7,
+            20_000,
+            core_protocol::KeyframeReason::DecoderReset,
+            t + keyframe_request_cooldown(20_000)
+        ));
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn client_keeps_raw_mouse_without_raw_keyboard() {
         let _event_loop = client_event_loop(EventLoop::builder().with_any_thread(true)).unwrap();

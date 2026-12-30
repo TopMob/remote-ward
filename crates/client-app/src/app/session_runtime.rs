@@ -1,5 +1,210 @@
 use super::*;
 
+const MOUSE_MOVE_INTERVAL: Duration = Duration::from_millis(4);
+
+#[inline]
+fn is_move_event(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::MouseMoveRelative { .. } | InputEvent::MouseMoveAbsolute { .. }
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingMove {
+    Relative { dx: i32, dy: i32 },
+    Absolute { x: u32, y: u32 },
+}
+
+impl PendingMove {
+    fn from_event(event: InputEvent) -> Option<Self> {
+        match event {
+            InputEvent::MouseMoveRelative { dx, dy } if dx != 0 || dy != 0 => {
+                Some(Self::Relative { dx, dy })
+            }
+            InputEvent::MouseMoveAbsolute { x, y } => Some(Self::Absolute { x, y }),
+            _ => None,
+        }
+    }
+
+    fn into_event(self) -> InputEvent {
+        match self {
+            Self::Relative { dx, dy } => InputEvent::MouseMoveRelative { dx, dy },
+            Self::Absolute { x, y } => InputEvent::MouseMoveAbsolute { x, y },
+        }
+    }
+}
+
+struct MoveCoalescer {
+    interval: Duration,
+    last_sent: Option<Instant>,
+    pending: Option<(Option<Instant>, PendingMove)>,
+}
+
+impl MoveCoalescer {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_sent: None,
+            pending: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.pending = None;
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.pending.as_ref().map(|_| {
+            self.last_sent
+                .map_or_else(Instant::now, |t| t + self.interval)
+        })
+    }
+
+    fn push_move(
+        &mut self,
+        queued: Option<Instant>,
+        event: InputEvent,
+        now: Instant,
+    ) -> Option<TimedInput> {
+        let next = PendingMove::from_event(event)?;
+        let flushed = match (self.pending.take(), next) {
+            (
+                Some((first_at, PendingMove::Relative { dx: cx, dy: cy })),
+                PendingMove::Relative { dx, dy },
+            ) => {
+                let sum_x = cx.saturating_add(dx);
+                let sum_y = cy.saturating_add(dy);
+                if sum_x != 0 || sum_y != 0 {
+                    self.pending = Some((
+                        first_at.or(queued),
+                        PendingMove::Relative {
+                            dx: sum_x,
+                            dy: sum_y,
+                        },
+                    ));
+                }
+                None
+            }
+            (Some((first_at, PendingMove::Absolute { .. })), PendingMove::Absolute { x, y }) => {
+                self.pending = Some((first_at.or(queued), PendingMove::Absolute { x, y }));
+                None
+            }
+            (Some(prev), new_move) => {
+                self.pending = Some((queued, new_move));
+                self.last_sent = Some(now);
+                Some((prev.0, prev.1.into_event()))
+            }
+            (None, new_move) => {
+                self.pending = Some((queued, new_move));
+                None
+            }
+        };
+        flushed.or_else(|| self.take_if_due(now))
+    }
+
+    fn take_if_due(&mut self, now: Instant) -> Option<TimedInput> {
+        if self.pending.is_some()
+            && self
+                .last_sent
+                .is_none_or(|t| now.saturating_duration_since(t) >= self.interval)
+        {
+            self.last_sent = Some(now);
+            self.pending.take().map(|(q, m)| (q, m.into_event()))
+        } else {
+            None
+        }
+    }
+
+    fn flush(&mut self, now: Instant) -> Option<TimedInput> {
+        if self.pending.is_some() {
+            self.last_sent = Some(now);
+            self.pending.take().map(|(q, m)| (q, m.into_event()))
+        } else {
+            None
+        }
+    }
+}
+
+#[test]
+fn move_coalescer_sums_1khz_relative_and_flushes_before_discrete() {
+    let base = Instant::now();
+    let mut coalescer = MoveCoalescer::new(Duration::from_millis(4));
+    let mut sent = Vec::new();
+    for i in 0..1000u64 {
+        let now = base + Duration::from_millis(i);
+        if let Some(ev) = coalescer.push_move(
+            Some(now),
+            InputEvent::MouseMoveRelative { dx: 1, dy: -2 },
+            now,
+        ) {
+            sent.push(ev.1);
+        }
+    }
+    if let Some(ev) = coalescer.flush(base + Duration::from_secs(1)) {
+        sent.push(ev.1);
+    }
+    assert!(sent.len() <= 251);
+    let total = sent.iter().fold((0i32, 0i32), |(sx, sy), ev| match ev {
+        InputEvent::MouseMoveRelative { dx, dy } => (sx + dx, sy + dy),
+        _ => panic!("unexpected event"),
+    });
+    assert_eq!(total, (1000, -2000));
+
+    let t = base + Duration::from_secs(2);
+    assert!(matches!(
+        coalescer.push_move(None, InputEvent::MouseMoveAbsolute { x: 10, y: 20 }, t),
+        Some((_, InputEvent::MouseMoveAbsolute { x: 10, y: 20 }))
+    ));
+    assert!(coalescer
+        .push_move(
+            None,
+            InputEvent::MouseMoveAbsolute { x: 15, y: 25 },
+            t + Duration::from_millis(1)
+        )
+        .is_none());
+    assert!(coalescer
+        .push_move(
+            None,
+            InputEvent::MouseMoveAbsolute { x: 30, y: 40 },
+            t + Duration::from_millis(2)
+        )
+        .is_none());
+    assert_eq!(
+        coalescer.flush(t + Duration::from_millis(3)).unwrap().1,
+        InputEvent::MouseMoveAbsolute { x: 30, y: 40 }
+    );
+}
+
+#[test]
+fn move_coalescer_preserves_order_across_kind_switches_and_cancels_zero_sum() {
+    let base = Instant::now();
+    let mut coalescer = MoveCoalescer::new(Duration::from_millis(4));
+    assert!(matches!(
+        coalescer.push_move(None, InputEvent::MouseMoveRelative { dx: 5, dy: 0 }, base),
+        Some((_, InputEvent::MouseMoveRelative { dx: 5, dy: 0 }))
+    ));
+    let t1 = base + Duration::from_millis(1);
+    assert!(coalescer
+        .push_move(None, InputEvent::MouseMoveRelative { dx: 3, dy: -1 }, t1)
+        .is_none());
+    assert!(coalescer
+        .push_move(None, InputEvent::MouseMoveRelative { dx: -3, dy: 1 }, t1)
+        .is_none());
+    assert!(coalescer.deadline().is_none());
+    assert!(coalescer
+        .push_move(None, InputEvent::MouseMoveRelative { dx: 7, dy: 2 }, t1)
+        .is_none());
+    let switched = coalescer
+        .push_move(None, InputEvent::MouseMoveAbsolute { x: 99, y: 88 }, t1)
+        .unwrap();
+    assert_eq!(switched.1, InputEvent::MouseMoveRelative { dx: 7, dy: 2 });
+    assert_eq!(
+        coalescer.flush(t1 + Duration::from_millis(1)).unwrap().1,
+        InputEvent::MouseMoveAbsolute { x: 99, y: 88 }
+    );
+}
+
 #[derive(Default)]
 struct SentNacks {
     requests: u32,
@@ -323,14 +528,16 @@ pub(super) fn start_decoder(
     let (initial_width, initial_height) = (reply.width, reply.height);
     let (device_reset_tx, mut device_reset_rx) = mpsc::unbounded_channel::<Arc<DecoderProbe>>();
     let (monitor_resize_tx, mut monitor_resize_rx) = mpsc::unbounded_channel::<(u32, u32)>();
-    // Пул буферов кадров (Zero-Allocation Buffer Pool) с предварительным выделением
+    // Пул буферов кадров (Zero-Allocation Buffer Pool); в GPU zero-copy режиме память выделяется лениво.
     let (buf_pool_tx, buf_pool_rx) = crossbeam_channel::bounded::<Vec<u8>>(8);
     let initial_prealloc_size = (initial_width as usize)
         .saturating_mul(initial_height as usize)
         .saturating_mul(3)
         / 2;
-    for _ in 0..4 {
-        let _ = buf_pool_tx.try_send(Vec::with_capacity(initial_prealloc_size));
+    if d3d11_device.is_none() {
+        for _ in 0..2 {
+            let _ = buf_pool_tx.try_send(Vec::with_capacity(initial_prealloc_size));
+        }
     }
     let buf_pool_tx_session = buf_pool_tx.clone();
     let frame_queue = Arc::new(DecodedFrameQueue::new(2, buf_pool_tx.clone()));
@@ -364,7 +571,9 @@ pub(super) fn start_decoder(
             let mut last_decode_warn = Instant::now() - Duration::from_secs(5);
             let mut suppressed_decode_warns = 0u32;
             const DECODER_RESET_COOLDOWN: Duration = Duration::from_millis(400);
+            const DECODER_RECREATE_COOLDOWN: Duration = Duration::from_millis(500);
             let mut last_decoder_idr_request = Instant::now() - DECODER_RESET_COOLDOWN;
+            let mut last_decoder_recreate = Instant::now() - DECODER_RECREATE_COOLDOWN;
             let mut request_decoder_reset = |epoch: u64| {
                 if last_decoder_idr_request.elapsed() >= DECODER_RESET_COOLDOWN
                     && raw_frame_queue_dec.generation.compare_exchange(
@@ -406,7 +615,7 @@ pub(super) fn start_decoder(
                         }
                         let mut monitor_switched = false;
                         while let Ok((new_w, new_h)) = monitor_resize_rx.try_recv() {
-                            if new_w > 0 && new_h > 0 {
+                            if new_w > 0 && new_h > 0 && (new_w != active_width || new_h != active_height) {
                                 active_width = new_w;
                                 active_height = new_h;
                                 prealloc_size = (active_width as usize)
@@ -463,30 +672,50 @@ pub(super) fn start_decoder(
                                             suppressed_decode_warns.saturating_add(1);
                                     }
                                     if assembled_frame.is_keyframe {
-                                        decoder_opt = None;
-                                        if let Some(mut new_dec) = create_mft_decoder(
-                                            active_width,
-                                            active_height,
-                                            negotiated_codec,
-                                            negotiated_fps,
-                                            active_d3d11_device.as_ref(),
-                                        ) {
-                                            if let Ok(Some(output)) = new_dec.decode_into_output(
-                                                &assembled_frame.data,
-                                                &mut buffer,
-                                            ) {
-                                                dispatch_decoded_output(
-                                                    output,
-                                                    buffer,
-                                                    &frame_queue_dec,
-                                                    &buf_pool_tx,
-                                                    recovery_epoch,
-                                                );
+                                        if last_decoder_recreate.elapsed()
+                                            >= DECODER_RECREATE_COOLDOWN
+                                        {
+                                            last_decoder_recreate = Instant::now();
+                                            decoder_opt = None;
+                                            let recreated = create_mft_decoder(
+                                                active_width,
+                                                active_height,
+                                                negotiated_codec,
+                                                negotiated_fps,
+                                                active_d3d11_device.as_ref(),
+                                            );
+                                            if let Some(mut new_dec) = recreated {
+                                                match new_dec.decode_into_output(
+                                                    &assembled_frame.data,
+                                                    &mut buffer,
+                                                ) {
+                                                    Ok(Some(output)) => {
+                                                        dispatch_decoded_output(
+                                                            output,
+                                                            buffer,
+                                                            &frame_queue_dec,
+                                                            &buf_pool_tx,
+                                                            recovery_epoch,
+                                                        );
+                                                        decoder_opt = Some(new_dec);
+                                                    }
+                                                    Ok(None) => {
+                                                        let _ = buf_pool_tx.try_send(buffer);
+                                                        decoder_opt = Some(new_dec);
+                                                    }
+                                                    Err(_) => {
+                                                        active_d3d11_device = None;
+                                                        request_decoder_reset(recovery_epoch);
+                                                        let _ = buf_pool_tx.try_send(buffer);
+                                                    }
+                                                }
                                             } else {
+                                                active_d3d11_device = None;
+                                                request_decoder_reset(recovery_epoch);
                                                 let _ = buf_pool_tx.try_send(buffer);
                                             }
-                                            decoder_opt = Some(new_dec);
                                         } else {
+                                            request_decoder_reset(recovery_epoch);
                                             let _ = buf_pool_tx.try_send(buffer);
                                         }
                                     } else {
@@ -495,7 +724,10 @@ pub(super) fn start_decoder(
                                     }
                                 }
                             }
-                        } else if assembled_frame.is_keyframe {
+                        } else if assembled_frame.is_keyframe
+                            && last_decoder_recreate.elapsed() >= DECODER_RECREATE_COOLDOWN
+                        {
+                            last_decoder_recreate = Instant::now();
                             if let Some(mut new_dec) = create_mft_decoder(
                                 active_width,
                                 active_height,
@@ -503,21 +735,32 @@ pub(super) fn start_decoder(
                                 negotiated_fps,
                                 active_d3d11_device.as_ref(),
                             ) {
-                                if let Ok(Some(output)) =
-                                    new_dec.decode_into_output(&assembled_frame.data, &mut buffer)
+                                match new_dec
+                                    .decode_into_output(&assembled_frame.data, &mut buffer)
                                 {
-                                    dispatch_decoded_output(
-                                        output,
-                                        buffer,
-                                        &frame_queue_dec,
-                                        &buf_pool_tx,
-                                        recovery_epoch,
-                                    );
-                                } else {
-                                    let _ = buf_pool_tx.try_send(buffer);
+                                    Ok(Some(output)) => {
+                                        dispatch_decoded_output(
+                                            output,
+                                            buffer,
+                                            &frame_queue_dec,
+                                            &buf_pool_tx,
+                                            recovery_epoch,
+                                        );
+                                        decoder_opt = Some(new_dec);
+                                    }
+                                    Ok(None) => {
+                                        let _ = buf_pool_tx.try_send(buffer);
+                                        decoder_opt = Some(new_dec);
+                                    }
+                                    Err(_) => {
+                                        active_d3d11_device = None;
+                                        request_decoder_reset(recovery_epoch);
+                                        let _ = buf_pool_tx.try_send(buffer);
+                                    }
                                 }
-                                decoder_opt = Some(new_dec);
                             } else {
+                                active_d3d11_device = None;
+                                request_decoder_reset(recovery_epoch);
                                 let _ = buf_pool_tx.try_send(buffer);
                             }
                         } else {
@@ -792,7 +1035,7 @@ pub(super) async fn spawn_streaming_pipeline(
     let current_rtt_rx = Arc::clone(&current_rtt_us);
     let feedback_heartbeat = heartbeat.clone();
     tasks.push(tokio::spawn(async move {
-        let mut buf = [0u8; 2048];
+        let mut buf = [0u8; core_protocol::MAX_CONTROL_PACKET_SIZE as usize + 1];
         loop {
             let stopped = cancel_ctrl_rx.notified();
             if !is_running_ctrl_rx.load(Ordering::Acquire) {
@@ -808,6 +1051,10 @@ pub(super) async fn spawn_streaming_pipeline(
                         continue;
                     }
                     if let Ok(msg) = ControlMessage::from_packet(&buf[..len]) {
+                        if let Err(reason) = msg.validate() {
+                            tracing::debug!(reason, "rejected invalid control message");
+                            continue;
+                        }
                         if msg.session_id() != Some(session_id) {
                             continue;
                         }
@@ -971,10 +1218,12 @@ pub(super) async fn spawn_streaming_pipeline(
                                         enabled: false,
                                     });
                                 } else if enabled {
+                                    let mic_gen = mic.generation;
                                     if mic.capture.is_some() {
                                         mic.host_ready = true;
                                         continue;
                                     }
+                                    drop(mic);
                                     let sock = Arc::clone(&mic_video_socket);
                                     let is_run = Arc::clone(&is_running_ctrl_rx);
                                     let audio_tx = mic_sender.clone();
@@ -1010,6 +1259,16 @@ pub(super) async fn spawn_streaming_pipeline(
                                                 );
                                             },
                                         );
+                                    let mut mic = mic_ctrl.lock();
+                                    let still_active = is_running_ctrl_rx.load(Ordering::Acquire)
+                                        && mic.generation == mic_gen
+                                        && mic.capture.is_none()
+                                        && mic.error.is_none();
+                                    if !still_active {
+                                        drop(mic);
+                                        drop(capture);
+                                        continue;
+                                    }
                                     match capture {
                                         Ok(cap) => {
                                             mic.capture = Some(cap);
@@ -1041,7 +1300,13 @@ pub(super) async fn spawn_streaming_pipeline(
                                     send_timestamp_us,
                                     Instant::now(),
                                 ) {
-                                    current_rtt_rx.store(rtt, Ordering::Relaxed);
+                                    let prev = current_rtt_rx.load(Ordering::Relaxed);
+                                    let smoothed = if prev == 0 {
+                                        rtt
+                                    } else {
+                                        (u64::from(prev) * 3 + u64::from(rtt)) as u32 / 4
+                                    };
+                                    current_rtt_rx.store(smoothed, Ordering::Relaxed);
                                 }
                             }
                             ControlMessage::Disconnect { reason, .. } => {
@@ -1123,33 +1388,21 @@ pub(super) async fn spawn_streaming_pipeline(
         let mut input_buf = [0u8; 96];
         let mut input_seq = 0u32;
         let mut held = core_protocol::HeldInput::default();
+        let mut coalescer = MoveCoalescer::new(MOUSE_MOVE_INTERVAL);
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut controls = [false; 2];
         let mut skip_paste = false;
-        loop {
-            let (queued, event) = if !is_running_input.load(Ordering::Acquire) {
-                // Releases were queued before cancellation. Drain them without
-                // replaying pending key presses after the session ends.
-                match input_rx.try_recv() {
-                    Ok(ev) => ev,
-                    Err(_) => break,
-                }
-            } else {
-                tokio::select! {
-                    _ = cancel_input.notified() => continue,
-                    _ = tick.tick() => (None, InputEvent::Snapshot(if input_suspended_task.load(Ordering::Acquire) { Default::default() } else { held.clone() })),
-                    opt = input_rx.recv() => match opt {
-                        Some(ev) => ev,
-                        None => break,
-                    },
-                }
-            };
+        let mut send_one = async |queued: Option<Instant>,
+                                  event: InputEvent,
+                                  controls: &mut [bool; 2],
+                                  skip_paste: &mut bool,
+                                  held: &mut core_protocol::HeldInput| {
             if (input_suspended_task.load(Ordering::Acquire)
                 || !is_running_input.load(Ordering::Acquire))
                 && !release_event(&event)
             {
-                continue;
+                return;
             }
             if let InputEvent::Keyboard {
                 scan_code,
@@ -1165,17 +1418,17 @@ pub(super) async fn spawn_streaming_pipeline(
                         && controls.contains(&true)
                         && input_clip.as_ref().is_some_and(|p| p.pending_copy())
                     {
-                        skip_paste = true;
+                        *skip_paste = true;
                     }
-                    if skip_paste {
-                        skip_paste = *is_down;
-                        continue;
+                    if *skip_paste {
+                        *skip_paste = *is_down;
+                        return;
                     }
                 }
             }
             if matches!(&event, InputEvent::Snapshot(state) if *state == Default::default()) {
-                controls = [false; 2];
-                skip_paste = false;
+                *controls = [false; 2];
+                *skip_paste = false;
             }
             held.apply(&event);
             input_seq = input_seq.wrapping_add(1);
@@ -1187,6 +1440,91 @@ pub(super) async fn spawn_streaming_pipeline(
                 if let Some(at) = queued.filter(|_| sent.is_ok()) {
                     input_metrics.input_wait.lock().record(at.elapsed());
                 }
+            }
+        };
+        let mut pending_discrete: Option<TimedInput> = None;
+        loop {
+            if !is_running_input.load(Ordering::Acquire) {
+                coalescer.clear();
+                // Releases were queued before cancellation. Drain them without
+                // replaying pending key presses after the session ends.
+                let Some((queued, ev)) =
+                    pending_discrete.take().or_else(|| input_rx.try_recv().ok())
+                else {
+                    break;
+                };
+                if release_event(&ev) {
+                    send_one(queued, ev, &mut controls, &mut skip_paste, &mut held).await;
+                }
+                continue;
+            }
+            if input_suspended_task.load(Ordering::Acquire) {
+                coalescer.clear();
+            }
+            if let Some((queued, ev)) = pending_discrete.take() {
+                if let Some((m_q, m_ev)) = coalescer.flush(Instant::now()) {
+                    send_one(m_q, m_ev, &mut controls, &mut skip_paste, &mut held).await;
+                }
+                send_one(queued, ev, &mut controls, &mut skip_paste, &mut held).await;
+                continue;
+            }
+            let next_flush = coalescer.deadline();
+            let first = tokio::select! {
+                _ = cancel_input.notified() => continue,
+                _ = async {
+                    if let Some(deadline) = next_flush {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if let Some((m_q, m_ev)) = coalescer.take_if_due(Instant::now()) {
+                        send_one(m_q, m_ev, &mut controls, &mut skip_paste, &mut held).await;
+                    }
+                    continue;
+                }
+                _ = tick.tick() => {
+                    let snapshot = if input_suspended_task.load(Ordering::Acquire) {
+                        Default::default()
+                    } else {
+                        held.clone()
+                    };
+                    (None, InputEvent::Snapshot(snapshot))
+                }
+                opt = input_rx.recv() => match opt {
+                    Some(ev) => ev,
+                    None => break,
+                },
+            };
+            if is_move_event(&first.1) {
+                if input_suspended_task.load(Ordering::Acquire) {
+                    coalescer.clear();
+                    continue;
+                }
+                let now = Instant::now();
+                if let Some((m_q, m_ev)) = coalescer.push_move(first.0, first.1, now) {
+                    send_one(m_q, m_ev, &mut controls, &mut skip_paste, &mut held).await;
+                }
+                for _ in 0..256 {
+                    let Ok(extra) = input_rx.try_recv() else {
+                        break;
+                    };
+                    if is_move_event(&extra.1) {
+                        if let Some((m_q, m_ev)) =
+                            coalescer.push_move(extra.0, extra.1, Instant::now())
+                        {
+                            send_one(m_q, m_ev, &mut controls, &mut skip_paste, &mut held).await;
+                        }
+                    } else {
+                        pending_discrete = Some(extra);
+                        break;
+                    }
+                }
+            } else {
+                if let Some((m_q, m_ev)) = coalescer.flush(Instant::now()) {
+                    send_one(m_q, m_ev, &mut controls, &mut skip_paste, &mut held).await;
+                }
+                send_one(first.0, first.1, &mut controls, &mut skip_paste, &mut held).await;
             }
         }
     }));
@@ -1271,7 +1609,6 @@ pub(super) async fn spawn_streaming_pipeline(
             let mut audio_intervals = bench::Timings::default();
             let mut nack_sent_window = 0u32;
             let mut last_stats_sent = Instant::now();
-            let mut last_idr_request = Instant::now() - Duration::from_secs(1);
 
             while is_running_rx.load(Ordering::Acquire) {
                 let epoch = recovery_epoch_rx.load(Ordering::Acquire);
@@ -1279,7 +1616,7 @@ pub(super) async fn spawn_streaming_pipeline(
                     active_epoch = epoch;
                     reassembler.reset_chain(latest_rx_frame_id);
                     repair.reset();
-                    last_idr_request = Instant::now();
+                    *rx_metrics.last_idr_request.lock() = Some(Instant::now());
                     decoded_queue.clear();
                     raw_frame_queue_rx.state.lock().0.clear();
                     order = DecodeOrder::default();
@@ -1317,12 +1654,15 @@ pub(super) async fn spawn_streaming_pipeline(
                         },
                     );
                 }
-                if need_idr && last_idr_request.elapsed() >= keyframe_request_cooldown(rtt_us) {
-                    let _ = control_cmd_tx_rx.send(ControlMessage::RequestKeyframe {
+                if need_idr {
+                    try_send_keyframe_request(
+                        &rx_metrics.last_idr_request,
+                        &control_cmd_tx_rx,
                         session_id,
-                        reason: core_protocol::KeyframeReason::PacketLoss,
-                    });
-                    last_idr_request = Instant::now();
+                        rtt_us,
+                        core_protocol::KeyframeReason::PacketLoss,
+                        now,
+                    );
                 }
                 if last_punch_sent.elapsed() >= Duration::from_millis(500) {
                     let _ = video_socket_task.send_to(punch_bytes, host_video_addr);
@@ -1440,7 +1780,7 @@ pub(super) async fn spawn_streaming_pipeline(
                         jitter_us = window.jitter_us,
                         "video receive"
                     );
-                    let loss_rate = if total_pkts >= 50 {
+                    let loss_rate = if total_pkts >= 20 {
                         (packets_lost_window as f32 / total_pkts as f32).clamp(0.0, 1.0)
                     } else {
                         0.0

@@ -61,7 +61,7 @@ impl<S: Channel> Handshake<'_, S> {
         retired: Option<u64>,
     ) -> Result<ServerHello, String> {
         let bytes = request.to_packet().map_err(|e| e.to_string())?;
-        let mut buf = [0u8; 2048];
+        let mut buf = [0u8; core_protocol::MAX_CONTROL_PACKET_SIZE as usize + 1];
         for wait_ms in core_protocol::HELLO_RESPONSE_WAITS_MS {
             if !self.running.load(Ordering::Acquire) {
                 return Err("Подключение отменено".into());
@@ -80,26 +80,41 @@ impl<S: Channel> Handshake<'_, S> {
                     _=cancelled=>return Err("Подключение отменено".into()),
                     packet=timeout_at(deadline,self.socket.recv_from(&mut buf))=>packet,
                 };
-                let Ok(Ok((len, src))) = packet else { break };
+                let (len, src) = match packet {
+                    Ok(Ok(received)) => received,
+                    Ok(Err(error)) => {
+                        tracing::debug!(%error, "transient handshake socket error");
+                        tokio::select! {
+                            _ = self.cancel.notified() => return Err("Подключение отменено".into()),
+                            _ = timeout_at(deadline, tokio::time::sleep(Duration::from_millis(25))) => {}
+                        }
+                        continue;
+                    }
+                    Err(_) => break,
+                };
                 if src != self.host {
                     continue;
                 }
-                match ControlMessage::from_packet(&buf[..len]) {
-                    Ok(ControlMessage::ServerHello(h))
+                let msg = match ControlMessage::from_packet(&buf[..len]) {
+                    Ok(msg) if msg.validate().is_ok() => msg,
+                    _ => continue,
+                };
+                match msg {
+                    ControlMessage::ServerHello(h)
                         if h.session_id != 0 && Some(h.session_id) != retired =>
                     {
                         return Ok(h)
                     }
-                    Ok(ControlMessage::Disconnect {
+                    ControlMessage::Disconnect {
                         session_id: 0,
                         reason,
-                    }) if reason == "incompatible_protocol" => {
+                    } if reason == "incompatible_protocol" => {
                         return Err("Несовместимая версия протокола. Обновите оба ПК до v3.".into())
                     }
-                    Ok(ControlMessage::Disconnect {
+                    ControlMessage::Disconnect {
                         session_id: 0,
                         reason,
-                    }) if reason == "no_common_codec" => {
+                    } if reason == "no_common_codec" => {
                         return Err(if self.size != StreamSize::Native {
                             "Хост не смог подготовить видеопоток в выбранном разрешении. Сверьте диагностику хоста; можно сравнить с исходным разрешением."
                         } else {
@@ -178,24 +193,43 @@ impl<S: Channel> Handshake<'_, S> {
                     }
                     return Ok((reply, worker));
                 }
-                Some(Ok(Ok(false))) => {
+                Some(Ok(Ok(false))) | Some(Err(_)) | Some(Ok(Err(_))) => {
+                    let timed_out = matches!(result, Some(Err(_)));
                     drop(worker);
-                    self.release(sid, "decoder_init_failed").await;
+                    self.release(
+                        sid,
+                        if timed_out {
+                            "decoder_unavailable"
+                        } else {
+                            "decoder_init_failed"
+                        },
+                    )
+                    .await;
                     retired = Some(sid);
                     offer
                         .supported_codecs
                         .retain(|c| *c != reply.selected_codec);
-                    tracing::warn!(codec=?reply.selected_codec,?dimensions,remaining=?offer.supported_codecs,"decoder rejected negotiated format");
+                    tracing::warn!(
+                        codec = ?reply.selected_codec,
+                        ?dimensions,
+                        timed_out,
+                        remaining = ?offer.supported_codecs,
+                        "decoder rejected or failed to start for negotiated format"
+                    );
                     if offer.supported_codecs.is_empty() {
-                        return Err(format!(
-                            "Не удалось открыть декодер {:?} для {}×{}",
-                            reply.selected_codec, reply.width, reply.height
-                        ));
+                        return Err(if timed_out {
+                            "Декодер не ответил при запуске".into()
+                        } else {
+                            format!(
+                                "Не удалось открыть декодер {:?} для {}×{}",
+                                reply.selected_codec, reply.width, reply.height
+                            )
+                        });
                     }
                 }
-                _ => {
-                    self.release(sid, "decoder_unavailable").await;
-                    return Err("Декодер не ответил при запуске".into());
+                None => {
+                    self.release(sid, "cancelled").await;
+                    return Err("Подключение отменено".into());
                 }
             }
         }
@@ -388,6 +422,74 @@ mod tests {
             server
         );
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn decoder_startup_timeout_falls_back_to_next_codec() {
+        let (client, host) = pair().await;
+        let handshake = Handshake {
+            socket: &client,
+            host: host.local_addr().unwrap(),
+            running: &AtomicBool::new(true),
+            cancel: &Notify::new(),
+            rate: 2000,
+            size: StreamSize::P540,
+        };
+        let server = async {
+            let _ = receive(&host).await;
+            reply(&host, 31, HEVC).await;
+            assert!(matches!(
+                receive(&host).await,
+                ControlMessage::Disconnect { session_id: 31, .. }
+            ));
+            let _ = receive(&host).await;
+            reply(&host, 32, H264).await;
+        };
+        let mut attempts = Vec::new();
+        let connect = handshake.negotiate(offer(), |h| {
+            attempts.push(h.selected_codec);
+            if h.selected_codec == HEVC {
+                let (_tx, rx) = oneshot::channel();
+                Ok((h.session_id, rx))
+            } else {
+                Ok((h.session_id, ready(true)))
+            }
+        });
+        let (result, ()) = tokio::join!(connect, server);
+        let (h, worker) = result.unwrap();
+        assert_eq!((h.session_id, worker), (32, 32));
+        assert_eq!(attempts, [HEVC, H264]);
+    }
+
+    #[tokio::test]
+    async fn exchange_ignores_invalid_server_hello_with_zero_port() {
+        let (client, host) = pair().await;
+        let handshake = Handshake {
+            socket: &client,
+            host: host.local_addr().unwrap(),
+            running: &AtomicBool::new(true),
+            cancel: &Notify::new(),
+            rate: 2000,
+            size: StreamSize::P540,
+        };
+        let server = async {
+            let _ = receive(&host).await;
+            let invalid = ControlMessage::ServerHello(ServerHello {
+                session_id: 41,
+                selected_codec: H264,
+                video_port: 0,
+                width: 960,
+                height: 540,
+                ..Default::default()
+            });
+            host.send(&invalid.to_packet().unwrap()).await.unwrap();
+            reply(&host, 42, H264).await;
+        };
+        let (result, ()) = tokio::join!(
+            handshake.negotiate(offer(), |_| Ok(((), ready(true)))),
+            server
+        );
+        assert_eq!(result.unwrap().0.session_id, 42);
     }
 
     #[tokio::test]

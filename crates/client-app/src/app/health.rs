@@ -194,7 +194,10 @@ impl Recovery {
         if self.state == Status::Expired {
             return self.state;
         }
-        if now.duration_since(last_pong) >= SUSPECT_AFTER {
+        let pong_age = now.duration_since(last_pong);
+        let video_fresh = self.state == Status::Live
+            && now.saturating_duration_since(self.last_present) < SUSPECT_AFTER;
+        if pong_age >= SUSPECT_AFTER && (!video_fresh || pong_age >= EXPIRE_AFTER) {
             let link = last_pong + EXPIRE_AFTER;
             self.deadline = Some(self.deadline.map_or(link, |d| d.min(link)));
             self.set_status(Status::Unreachable);
@@ -215,7 +218,9 @@ impl Recovery {
     }
 
     pub fn wants_snapshot(&self, now: Instant) -> bool {
-        matches!(self.state, Status::Starting | Status::Refreshing)
+        (self.state == Status::Starting
+            && now.saturating_duration_since(self.last_present) >= PING_INTERVAL)
+            || self.state == Status::Refreshing
             || (self.state == Status::Live && now.duration_since(self.last_present) >= PROBE_AFTER)
     }
 
@@ -260,14 +265,18 @@ impl Recovery {
             return Action::None;
         }
         let resumed = if let Some(at) = self.paused.take() {
-            let pause = now.saturating_duration_since(at);
-            self.last_present += pause;
-            if let Some(deadline) = &mut self.deadline {
-                *deadline += pause;
+            if now.duration_since(last_pong) < SUSPECT_AFTER {
+                let pause = now.saturating_duration_since(at);
+                self.last_present += pause;
+                if let Some(deadline) = &mut self.deadline {
+                    *deadline += pause;
+                }
+                self.next_request = now;
+                self.fresh_since = Some(now);
+                true
+            } else {
+                false
             }
-            self.next_request = now;
-            self.fresh_since = Some(now);
-            true
         } else {
             false
         };
@@ -580,6 +589,28 @@ mod tests {
             EXPIRE_AFTER,
             Duration::from_millis(core_protocol::CLIENT_SESSION_EXPIRE_MS)
         );
+    }
+
+    #[test]
+    fn live_video_survives_delayed_pong_within_expire_window() {
+        let t = Instant::now();
+        let mut r = Recovery::new(t);
+        r.present(0, t);
+        let during = t + Duration::from_secs(4);
+        r.present(0, t + Duration::from_secs(3));
+        assert_eq!(r.tick(during, t), Status::Live);
+        assert!(r.accepts_frame(during, 0, 0));
+        let expired = t + EXPIRE_AFTER;
+        r.present(0, expired - Duration::from_millis(500));
+        assert_eq!(r.tick(expired, t), Status::Expired);
+    }
+
+    #[test]
+    fn starting_defers_initial_snapshot_request() {
+        let t = Instant::now();
+        let r = Recovery::new(t);
+        assert!(!r.wants_snapshot(t));
+        assert!(r.wants_snapshot(t + PING_INTERVAL));
     }
 
     #[test]

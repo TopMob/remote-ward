@@ -91,35 +91,45 @@ impl RemoteWardClientApp {
                 }
             }
         } else {
-            tracing::info!("Возврат окна в режим компактного лаунчера (1080x700)...");
+            tracing::info!("Возврат окна в режим компактного лаунчера (1080x700 logical)...");
             window.set_fullscreen(None);
+            let scale = window.scale_factor().max(0.5);
+            let desired_w = (1080.0 * scale).round() as i32;
+            let desired_h = (700.0 * scale).round() as i32;
 
             if let Some(hwnd) = self.get_hwnd() {
                 unsafe {
                     let style = GetWindowLongW(hwnd, GWL_STYLE);
-                    let windowed_style = (style & !(WS_POPUP.0 as i32))
-                        | (WS_OVERLAPPED.0 as i32
-                            | WS_CAPTION.0 as i32
-                            | WS_SYSMENU.0 as i32
-                            | WS_MINIMIZEBOX.0 as i32
-                            | WS_THICKFRAME.0 as i32
-                            | WS_MAXIMIZEBOX.0 as i32);
-                    SetWindowLongW(hwnd, GWL_STYLE, windowed_style);
+                    if style & WS_POPUP.0 as i32 != 0 {
+                        let windowed_style = (style & !(WS_POPUP.0 as i32))
+                            | (WS_OVERLAPPED.0 as i32
+                                | WS_CAPTION.0 as i32
+                                | WS_SYSMENU.0 as i32
+                                | WS_MINIMIZEBOX.0 as i32
+                                | WS_THICKFRAME.0 as i32
+                                | WS_MAXIMIZEBOX.0 as i32);
+                        SetWindowLongW(hwnd, GWL_STYLE, windowed_style);
+                    }
 
                     let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                     let mut mi = MONITORINFO {
                         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                         ..Default::default()
                     };
-                    let (x, y) = if GetMonitorInfoW(monitor, &mut mi).as_bool() {
-                        let mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
-                        let mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+                    let (x, y, win_w, win_h) = if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                        let work = mi.rcWork;
+                        let work_w = (work.right - work.left).max(1);
+                        let work_h = (work.bottom - work.top).max(1);
+                        let w = desired_w.min(work_w);
+                        let h = desired_h.min(work_h);
                         (
-                            mi.rcMonitor.left + (mon_w - 1080) / 2,
-                            mi.rcMonitor.top + (mon_h - 700) / 2,
+                            work.left + (work_w - w) / 2,
+                            work.top + (work_h - h) / 2,
+                            w,
+                            h,
                         )
                     } else {
-                        (100, 100)
+                        (100, 100, desired_w, desired_h)
                     };
 
                     let _ = SetWindowPos(
@@ -127,15 +137,20 @@ impl RemoteWardClientApp {
                         HWND_NOTOPMOST,
                         x,
                         y,
-                        1080,
-                        700,
+                        win_w,
+                        win_h,
                         SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                     );
-
-                    let resize_res = self.renderer.as_mut().map(|r| r.resize(1080, 700));
-                    if let Some(Err(e)) = resize_res {
-                        let _ = self.handle_renderer_error("windowed resize", &e);
-                    }
+                }
+            }
+            let inner = window.inner_size();
+            if inner.width > 0 && inner.height > 0 {
+                let resize_res = self
+                    .renderer
+                    .as_mut()
+                    .map(|r| r.resize(inner.width, inner.height));
+                if let Some(Err(e)) = resize_res {
+                    let _ = self.handle_renderer_error("windowed resize", &e);
                 }
             }
         }
@@ -249,7 +264,7 @@ impl RemoteWardClientApp {
             self.recreate_stream_renderer();
             true
         } else {
-            tracing::debug!("Ошибка D3D11 ({}): {:?}", context, err);
+            tracing::warn!("Ошибка D3D11 ({}): {:?}", context, err);
             false
         }
     }
@@ -335,33 +350,41 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                     window.set_cursor_visible(true);
                     let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
 
-                    if let Ok(handle) = window.window_handle() {
-                        if let RawWindowHandle::Win32(win32_handle) = handle.as_raw() {
-                            let hwnd = HWND(win32_handle.hwnd.get() as *mut _);
+                    if !self.windows_launch {
+                        if let Ok(handle) = window.window_handle() {
+                            if let RawWindowHandle::Win32(win32_handle) = handle.as_raw() {
+                                let hwnd = HWND(win32_handle.hwnd.get() as *mut _);
 
-                            let inner_size = window.inner_size();
-                            let render_w = if inner_size.width > 0 {
-                                inner_size.width
-                            } else {
-                                1080
-                            };
-                            let render_h = if inner_size.height > 0 {
-                                inner_size.height
-                            } else {
-                                700
-                            };
-                            match crate::renderer::D3D11Renderer::new(hwnd, render_w, render_h) {
-                                Ok(mut d3d11) => {
-                                    tracing::info!("Аппаратный рендерер Direct3D 11 для лаунчера и стрима готов!");
-                                    self.launcher_ui.tearing_supported = d3d11.tearing_supported;
-                                    d3d11.set_cas_strength(self.app_config.cas_sharpening);
-                                    d3d11.set_fastsync_enabled(self.app_config.fastsync_tearing);
-                                    self.probe_decoders(d3d11.device());
-                                    self.renderer = Some(d3d11);
-                                }
-                                Err(e) => {
-                                    tracing::warn!("Не удалось инициализировать D3D11: {:?}", e);
-                                    self.last_renderer_retry = Instant::now();
+                                let inner_size = window.inner_size();
+                                let render_w = if inner_size.width > 0 {
+                                    inner_size.width
+                                } else {
+                                    1080
+                                };
+                                let render_h = if inner_size.height > 0 {
+                                    inner_size.height
+                                } else {
+                                    700
+                                };
+                                match crate::renderer::D3D11Renderer::new(hwnd, render_w, render_h)
+                                {
+                                    Ok(mut d3d11) => {
+                                        tracing::info!("Аппаратный рендерер Direct3D 11 для лаунчера и стрима готов!");
+                                        self.launcher_ui.tearing_supported =
+                                            d3d11.tearing_supported;
+                                        d3d11.set_cas_strength(self.app_config.cas_sharpening);
+                                        d3d11
+                                            .set_fastsync_enabled(self.app_config.fastsync_tearing);
+                                        self.probe_decoders(d3d11.device());
+                                        self.renderer = Some(d3d11);
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            "Не удалось инициализировать D3D11: {:?}",
+                                            e
+                                        );
+                                        self.last_renderer_retry = Instant::now();
+                                    }
                                 }
                             }
                         }
@@ -451,6 +474,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
     ) {
         if !self.mouse_captured
             || self.launcher_ui.show_overlay
+            || !self.window.as_ref().is_some_and(Window::has_focus)
             || !self
                 .session
                 .as_ref()
@@ -528,11 +552,18 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
         // чтобы виджеты egui не могли поглотить системные хоткеи HUD или оставить залипшие клавиши.
         match &event {
             WindowEvent::Occluded(hidden) => self.visibility.occluded = *hidden,
-            WindowEvent::Resized(_) => self.visibility.resized = Some(Instant::now()),
+            WindowEvent::Resized(_) => {
+                self.visibility.resized = Some(Instant::now());
+                self.needs_redraw = true;
+            }
             WindowEvent::ModifiersChanged(mods) => self.modifiers = mods.state(),
-            WindowEvent::Focused(true) => self.sync_stream_input(),
+            WindowEvent::Focused(true) => {
+                self.last_cursor_pixel = None;
+                self.sync_stream_input();
+            }
             WindowEvent::Focused(false) => {
                 self.modifiers = Default::default();
+                self.last_cursor_pixel = None;
                 self.launcher_ui.recording = None;
                 self.release_held_inputs();
             }
@@ -620,8 +651,8 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
             _ => {}
         }
 
-        // Если активен лаунчер или открыт оверлей, события окна передаются в egui
-        if !is_streaming {
+        // Feed window events to egui only when the launcher or an overlay/notice consumes them.
+        if self.session.is_none() || is_overlay {
             if let Some(ref window) = self.window {
                 if let Some(ref mut state) = self.egui_winit_state {
                     let response = state.on_window_event(window, &event);
@@ -659,10 +690,15 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                         );
                         self.cursor_in_bar = pixel.is_none();
                         if let Some((host_x, host_y)) = pixel {
-                            let _ = session.input_tx.send(InputEvent::MouseMoveAbsolute {
-                                x: host_x,
-                                y: host_y,
-                            });
+                            if self.last_cursor_pixel != Some((host_x, host_y)) {
+                                self.last_cursor_pixel = Some((host_x, host_y));
+                                let _ = session.input_tx.send(InputEvent::MouseMoveAbsolute {
+                                    x: host_x,
+                                    y: host_y,
+                                });
+                            }
+                        } else {
+                            self.last_cursor_pixel = None;
                         }
                     }
                 }
@@ -673,6 +709,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                 button,
                 ..
             } => {
+                self.last_cursor_pixel = None;
                 if let Some(ref session) = self.session {
                     if forward_input
                         && (self.mouse_captured
@@ -699,6 +736,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
             }
 
             WindowEvent::MouseWheel { delta, .. } => {
+                self.last_cursor_pixel = None;
                 if let Some(ref session) = self.session {
                     if forward_input && (self.mouse_captured || !self.cursor_in_bar) {
                         let (delta_x, delta_y) = match delta {
@@ -717,6 +755,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
             }
 
             WindowEvent::RedrawRequested => {
+                self.needs_redraw = true;
                 if let Some(ref window) = self.window {
                     window.pre_present_notify();
                 }
@@ -729,7 +768,13 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.update_host_status();
         if self.closing {
-            if self.host_handle.is_none() {
+            if let Some(deadline) = self.exit_deadline {
+                if self.host_handle.is_none() && Instant::now() >= deadline {
+                    event_loop.exit();
+                } else {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                }
+            } else if self.host_handle.is_none() {
                 event_loop.exit();
             } else {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(
@@ -749,7 +794,12 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
         if self.visibility.dxgi_occluded && !self.visibility.occluded {
             if let Some(renderer) = &self.renderer {
                 match renderer.still_occluded() {
-                    Ok(hidden) => self.visibility.dxgi_occluded = hidden,
+                    Ok(hidden) => {
+                        if !hidden {
+                            self.needs_redraw = true;
+                        }
+                        self.visibility.dxgi_occluded = hidden;
+                    }
                     Err(error) => {
                         self.visibility.dxgi_occluded = false;
                         self.handle_renderer_error("occlusion check", &error);
@@ -828,6 +878,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                         }
                         self.keyboard.reset();
                         self.keyboard.configure(&self.app_config);
+                        self.last_cursor_pixel = None;
                         self.frames_rendered = 0;
                         self.last_fps = 0;
                         self.last_stats_instant = Instant::now();
@@ -909,9 +960,9 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
             // Режим СТРИМИНГА (или полноэкранного переподключения)
             let mut latest_frame: Option<StreamFrame> = None;
             if let Some(ref mut session) = self.session {
-                let mut drained = Vec::new();
+                let mut drained = std::mem::take(&mut self.drained_frames);
                 session.frame_queue.drain_into(&mut drained);
-                for frame in drained {
+                for frame in drained.drain(..) {
                     if !session.recovery.accepts_frame(
                         frame.queued_at,
                         frame.recovery_epoch,
@@ -930,6 +981,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                         }
                     }
                 }
+                self.drained_frames = drained;
             }
 
             let handle_hud_action = |app: &mut Self, action: LauncherAction| -> bool {
@@ -1071,6 +1123,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                         "HUD over video",
                     )
                 {
+                    self.needs_redraw = false;
                     self.last_hud_present = Instant::now();
                     if drew_frame {
                         if let Some(session) = &mut self.session {
@@ -1127,10 +1180,11 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                             );
                         }
                     }
-                } else {
+                } else if !self.visibility.dxgi_occluded {
                     self.suspend_video_input();
                 }
             } else if self.clear_stream_notice
+                || self.needs_redraw
                 || ((self.launcher_ui.show_overlay || self.stream_notice().is_some())
                     && self.last_hud_present.elapsed()
                         >= Duration::from_millis(
@@ -1176,6 +1230,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                     )
                 {
                     self.clear_stream_notice = false;
+                    self.needs_redraw = false;
                     self.last_hud_present = Instant::now();
                 }
             }
@@ -1273,9 +1328,9 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
             if self.paint_egui_and_present(screen_w, screen_h, launcher_draw_data, "launcher")
                 && self.egui_ctx.input(launcher_scrolling)
             {
-                // Present(1) уже ждёт VSync, дополнительная пауза в 33 мс пропускает кадры.
-                self.launcher_next_draw = None;
-                event_loop.set_control_flow(ControlFlow::Poll);
+                let deadline = draw_started + Duration::from_millis(8);
+                self.launcher_next_draw = Some(deadline);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
             } else {
                 let delay = launcher_wait(self.connecting_target.is_some(), repaint_after);
                 let deadline = draw_started + delay;

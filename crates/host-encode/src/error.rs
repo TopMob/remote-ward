@@ -4,6 +4,8 @@ use thiserror::Error;
 pub enum EncodeError {
     #[error("unsupported encode configuration: {0}")]
     Unsupported(&'static str),
+    #[error("Ошибка преобразования кадра в NV12: {0}")]
+    Conversion(#[source] Box<EncodeError>),
     #[error("encoder busy")]
     Busy,
     #[error("encoder timed out: {0}")]

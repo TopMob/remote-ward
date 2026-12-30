@@ -204,6 +204,7 @@ pub struct Pipeline {
     last_frame: Option<(ID3D11Texture2D, ID3D11DeviceContext, bool)>,
     source: Option<(ID3D11Device, (u32, u32), bool)>,
     retry: Option<(VideoCodec, Instant)>,
+    conversion_failures: u8,
     threaded: bool,
     native_nv12: bool,
 }
@@ -255,6 +256,7 @@ impl Pipeline {
             last_frame: None,
             source: None,
             retry: None,
+            conversion_failures: 0,
             threaded,
             native_nv12: false,
         }
@@ -284,6 +286,7 @@ impl Pipeline {
         self.selected_factory = None;
         self.cadence = Cadence::default();
         self.retry = None;
+        self.conversion_failures = 0;
         self.active
             .take()
             .map(|(_, execution)| RetiredEncoder::from_execution(execution))
@@ -319,6 +322,7 @@ impl Pipeline {
             active: None,
             last_frame: None,
             retry: None,
+            conversion_failures: 0,
             threaded: self.threaded,
             native_nv12: self.native_nv12,
         }
@@ -351,6 +355,7 @@ impl Pipeline {
         std::mem::swap(&mut self.selected_factory, &mut candidate.selected_factory);
         self.breaker.merge_from(&candidate.breaker, Instant::now());
         self.limit = candidate.limit;
+        self.conversion_failures = 0;
         self.retry = None;
         self.cadence = Cadence::default();
         Ok(true)
@@ -473,6 +478,7 @@ impl Pipeline {
         self.active = None;
         self.selected = None;
         self.selected_factory = None;
+        self.conversion_failures = 0;
         let dst = self.limit.fit(*size);
         let processor = if self.native_nv12 || dst != *size {
             match Processor::new(device, *size, dst, settings.fps) {
@@ -652,11 +658,26 @@ impl Pipeline {
     fn handle_submit_result(&mut self, codec: VideoCodec, result: &Result<(), EncodeError>) {
         match result {
             Ok(()) => {
+                self.conversion_failures = 0;
                 if let Some(key) = self.selected_factory {
                     self.breaker.record_success(key, Instant::now());
                 }
             }
             Err(EncodeError::Busy) => {}
+            Err(EncodeError::Conversion(_)) => {
+                if let Some((device, _, _)) = &self.source {
+                    // SAFETY: The bound device remains alive while checking its removal status.
+                    if unsafe { device.GetDeviceRemovedReason() }.is_err() {
+                        self.reset();
+                        return;
+                    }
+                }
+                self.conversion_failures += 1;
+                if self.conversion_failures >= 3 {
+                    self.idle();
+                    self.retry = Some((codec, Instant::now() + Duration::from_millis(250)));
+                }
+            }
             Err(EncodeError::DeviceLost) => {
                 self.reset();
             }
@@ -682,38 +703,63 @@ impl Pipeline {
     ) -> Result<(), EncodeError> {
         self.ensure_source(frame)?;
         self.retain(frame);
+        self.submit_frame(Some(frame), info, output)
+    }
+
+    /// Re-encode the most recently captured GPU frame when the desktop is static
+    /// so startup and recovery refresh requests complete without waiting for DWM updates.
+    pub fn resubmit_last(&mut self, info: FrameInfo, output: &Output) -> Result<(), EncodeError> {
+        if !self.has_last_frame() {
+            return Err(EncodeError::Busy);
+        }
+        self.submit_frame(None, info, output)
+    }
+
+    fn submit_frame(
+        &mut self,
+        live: Option<&CaptureFrame<'_>>,
+        info: FrameInfo,
+        output: &Output,
+    ) -> Result<(), EncodeError> {
         self.prepare(info.settings)?;
         let Some((_, execution)) = self.active.as_mut() else {
             return Err(EncodeError::DeviceLost);
         };
+        let snapshot = self
+            .last_frame
+            .as_ref()
+            .and_then(|(tex, _, ready)| ready.then_some(tex));
+        let (input, reusable) = match live {
+            Some(frame) => (frame.texture, frame.reusable),
+            None => (
+                snapshot.ok_or(EncodeError::DeviceLost)?,
+                self.source.as_ref().ok_or(EncodeError::DeviceLost)?.2,
+            ),
+        };
+        let convert = |processor: &Processor, target: &ID3D11Texture2D| {
+            let result = match snapshot {
+                Some(texture) => processor.convert_into_cached(texture, target),
+                None if reusable => processor.convert_into_cached(input, target),
+                None => processor.convert_into(input, target),
+            };
+            result.map_err(conversion_error)
+        };
         let result = match execution {
             Execution::ScaledWorker(worker, processor) => {
                 worker.submit(info, output.clone(), |owned| {
-                    if frame.reusable {
-                        processor.convert_into_cached(frame.texture, owned)?;
-                    } else {
-                        processor.convert_into(frame.texture, owned)?;
-                    }
+                    convert(processor, owned)?;
                     processor.flush();
                     Ok(())
                 })
             }
-            Execution::Scaled(session, processor) => {
-                let convert = if frame.reusable {
-                    processor.convert_into_cached(frame.texture, processor.output())
-                } else {
-                    processor.convert_into(frame.texture, processor.output())
-                };
-                convert.and_then(|()| session.process(processor.output(), true, info, output))
-            }
-            Execution::Direct(session) => {
-                session.process(frame.texture, frame.reusable, info, output)
-            }
+            Execution::Scaled(session, processor) => convert(processor, processor.output())
+                .and_then(|()| session.process(processor.output(), true, info, output)),
+            Execution::Direct(session) => session.process(input, reusable, info, output),
             Execution::Worker(worker, context) => worker.submit(info, output.clone(), |owned| {
                 // SAFETY: Same protected immediate context, device, dimensions and BGRA format.
                 // Copy and flush before handing the owned slot to the worker thread.
                 unsafe {
-                    context.CopyResource(owned, frame.texture);
+                    context.CopyResource(owned, input);
                     context.Flush();
                 }
                 Ok(())
@@ -722,46 +768,12 @@ impl Pipeline {
         self.handle_submit_result(info.settings.codec, &result);
         result
     }
+}
 
-    /// Re-encode the most recently captured GPU frame when the desktop is static
-    /// so startup and recovery refresh requests complete without waiting for DWM updates.
-    pub fn resubmit_last(&mut self, info: FrameInfo, output: &Output) -> Result<(), EncodeError> {
-        let Some((snapshot, _, true)) = self.last_frame.as_ref() else {
-            return Err(EncodeError::Busy);
-        };
-        let snapshot = snapshot.clone();
-        let reusable_source = self
-            .source
-            .as_ref()
-            .map(|(_, _, reusable)| *reusable)
-            .ok_or(EncodeError::DeviceLost)?;
-        self.prepare(info.settings)?;
-        let Some((_, execution)) = self.active.as_mut() else {
-            return Err(EncodeError::DeviceLost);
-        };
-        let result = match execution {
-            Execution::ScaledWorker(worker, processor) => {
-                worker.submit(info, output.clone(), |owned| {
-                    processor.convert_into_cached(&snapshot, owned)?;
-                    processor.flush();
-                    Ok(())
-                })
-            }
-            Execution::Scaled(session, processor) => processor
-                .convert_into_cached(&snapshot, processor.output())
-                .and_then(|()| session.process(processor.output(), true, info, output)),
-            Execution::Direct(session) => session.process(&snapshot, reusable_source, info, output),
-            Execution::Worker(worker, context) => worker.submit(info, output.clone(), |owned| {
-                // SAFETY: `snapshot` is an owned BGRA texture on the same protected device.
-                unsafe {
-                    context.CopyResource(owned, &snapshot);
-                    context.Flush();
-                }
-                Ok(())
-            }),
-        };
-        self.handle_submit_result(info.settings.codec, &result);
-        result
+fn conversion_error(error: EncodeError) -> EncodeError {
+    match error {
+        EncodeError::DeviceLost | EncodeError::Busy => error,
+        _ => EncodeError::Conversion(Box::new(error)),
     }
 }
 
@@ -1274,6 +1286,40 @@ mod cadence_tests {
         pipeline.submit(&frame, info, &output).unwrap();
         assert_eq!(primary_opens.load(Ordering::Relaxed), 1);
         assert_eq!(fallback_opens.load(Ordering::Relaxed), 1);
+
+        let key = pipeline.selected_factory.unwrap();
+        let invalid = windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG);
+        let failure = super::conversion_error(EncodeError::Windows(invalid));
+        assert!(matches!(failure, EncodeError::Conversion(_)));
+        pipeline.handle_submit_result(settings.codec, &Err(failure));
+        assert_eq!(pipeline.selected_factory, Some(key));
+        assert!(pipeline.retry.is_none());
+        assert!(pipeline
+            .breaker
+            .ready_at(key, std::time::Instant::now())
+            .is_none());
+        pipeline.resubmit_last(info, &output).unwrap();
+        assert_eq!(fallback_opens.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            super::conversion_error(EncodeError::DeviceLost),
+            EncodeError::DeviceLost
+        ));
+
+        assert_eq!(pipeline.conversion_failures, 0);
+        for _ in 0..3 {
+            let failure = super::conversion_error(EncodeError::Unsupported("conversion failed"));
+            pipeline.handle_submit_result(settings.codec, &Err(failure));
+        }
+        assert!(pipeline.codec().is_none());
+        assert!(pipeline.retry.is_some());
+        assert!(pipeline.has_last_frame());
+        assert!(pipeline
+            .breaker
+            .ready_at(key, std::time::Instant::now())
+            .is_none());
+        pipeline.retry = None;
+        pipeline.resubmit_last(info, &output).unwrap();
+        assert_eq!(fallback_opens.load(Ordering::Relaxed), 2);
 
         // Single-factory runtime failure stays backed off instead of reopening at 250ms.
         let solo_opens = Arc::new(AtomicUsize::new(0));

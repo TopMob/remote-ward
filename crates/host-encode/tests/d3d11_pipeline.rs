@@ -123,6 +123,15 @@ fn source(level: u8) -> (ID3D11Device, ID3D11Texture2D) {
 }
 
 fn sized_source(level: u8, w: u32, h: u32) -> (ID3D11Device, ID3D11Texture2D) {
+    source_with_bind_flags(level, w, h, 0)
+}
+
+fn source_with_bind_flags(
+    level: u8,
+    w: u32,
+    h: u32,
+    flags: u32,
+) -> (ID3D11Device, ID3D11Texture2D) {
     let mut device = None;
     let mut texture = None;
     let pixels = vec![level; (w * h * 4) as usize];
@@ -157,6 +166,7 @@ fn sized_source(level: u8, w: u32, h: u32) -> (ID3D11Device, ID3D11Texture2D) {
                 &D3D11_TEXTURE2D_DESC {
                     Width: w,
                     Height: h,
+                    BindFlags: flags,
                     ..desc()
                 },
                 Some(&init),
@@ -355,6 +365,60 @@ fn scaled_pipeline_reuses_output_and_discards_probe() {
             handles.insert(handle);
         }
         assert_eq!(handles.len(), if reusable { 2 } else { 1 });
+    }
+}
+
+#[test]
+#[ignore = "requires D3D11 video processing"]
+fn shader_only_capture_converts_live_and_retained_frames() {
+    let (device, texture) =
+        source_with_bind_flags(255, 1280, 720, D3D11_BIND_SHADER_RESOURCE.0 as u32);
+    for reusable in [true, false] {
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut pipeline = Pipeline::new(Box::new(ReadbackFactory(active.clone())), true);
+        pipeline.set_limit(core_protocol::StreamSize::P540);
+        let frame = CaptureFrame {
+            texture: &texture,
+            device: &device,
+            size: (1280, 720),
+            reusable,
+        };
+        let (tx, rx) = mpsc::channel();
+        let output: Output = Arc::new(move |u| tx.send(u.bytes[0]).is_ok());
+        let info = FrameInfo {
+            session_id: 1,
+            refresh: true,
+            timestamp_us: 0,
+            settings: Settings {
+                codec: VideoCodec::H264,
+                bitrate_kbps: 2000,
+                fps: 60,
+            },
+        };
+        pipeline.submit(&frame, info, &output).unwrap();
+        assert_eq!(pipeline.uses_worker(), reusable);
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .abs_diff(235)
+                <= 2
+        );
+        pipeline
+            .resubmit_last(
+                FrameInfo {
+                    timestamp_us: 20000,
+                    ..info
+                },
+                &output,
+            )
+            .unwrap();
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .abs_diff(235)
+                <= 2
+        );
+        assert_eq!(active.load(Ordering::Acquire), 1);
     }
 }
 

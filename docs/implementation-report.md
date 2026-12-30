@@ -2,6 +2,69 @@
 
 Нумерация соответствует заданию из 18 пунктов. Строки указаны для итоговой версии после разделения модулей. Решения по архитектуре записаны в [roadmap.md](../roadmap.md#итоги-аудита-windows), инструкции по запуску и настройке находятся в [readme.md](../readme.md).
 
+<a id="wave-4-6-audit"></a>
+
+## Оптимизации, отдельный курсор v3 и контрольные замеры · волны 4–6 (`8ff3108..6edd74d`)
+
+Windows x64 MSVC, `rustc 1.100.0 (0ef1bc386 2026-11-09)`, Ryzen 7 5700X, NVIDIA GeForce RTX 2060 SUPER (драйвер `32.0.16.2147`). Диапазон `8ff3108..6edd74d` включает **12** коммитов на ветке `main` (`8ff3108..df01559` — 8 коммитов волны 4; `df01559..6edd74d` — 4 коммита волны 5; не отправлено в `origin`). Формат протокола v3 и MSRV `1.87` сохранены: существующие дискриминанты `ControlMessage` `0..=28` не менялись, новые варианты `[29]` и `[30]` добавлены строго в конец. Единственное изменение `Cargo.lock` (`0d0412f`) связано с включением `ring-accelerated` у `snow`: 0 добавленных или обновлённых крейтов, удалены 12 неиспользуемых крейтов pure-Rust AEAD. Физический `SendInput`, захват рабочего стола, установка драйверов, переключение дисплеев и запись в системный буфер обмена не выполнялись.
+
+### Изменения по подсистемам
+
+| Волна и коммиты | Подсистема | Ключевые изменения |
+|---|---|---|
+| Волна 4 · `0d0412f` | `core-transport`, `Cargo.lock` | `snow = { version = "0.10.3", default-features = false, features = ["ring-accelerated", "std"] }`; подтверждена связь `ring v0.17.14 -> snow v0.10.3 -> core-transport`. Удалены 12 неиспользуемых крейтов (`aead`, `aes`, `aes-gcm`, `chacha20`, `chacha20poly1305`, `cipher`, `ctr`, `ghash`, `inout`, `poly1305`, `polyval`, `universal-hash`), `tempfile 3.27.0` переразрешён с `getrandom 0.4.3` на уже зафиксированный `0.3.4` (`0.4.3` остался только для build-dep `jobserver`). Добавлена проба `noise_seal_open_throughput_probe` (`#[ignore]`). |
+| Волна 4 · `d97f8da` | `core-protocol`, `client-app` | `ControlMessage::stream_request` всегда отправляет `ClientHelloWithRate` (дискриминант `13`, точный `video_kbps`) для `Native` и `ClientHelloWithSize` (`14`) для масштабированных потоков; `ClientHello` (`0`) и его тесты совместимости сохранены. Удалена недостижимая досылка `ChangeStreamSettings` из `handshake.rs::negotiate`. |
+| Волна 4 · `789daef`, `df01559` | `host-encode`, `host-server` | Проверка `ID3D11Multithread::GetMultithreadProtected()` (возврат `EncodeError::Unsupported`), `context.Flush()` перед `MFCreateDXGISurfaceBuffer`, `DxgiSurfacePool` (емкость 4, потолок live 8 с `Busy`, `MFCreateTrackedSample` + `is_uniquely_owned`) при `MFT_INPUT_STREAM_DOES_NOT_ADDREF == 0`, 2-слотовый `StagingRing` с `D3D11_MAP_FLAG_DO_NOT_WAIT` и откатом к блокирующему `Map` только при `DXGI_ERROR_WAS_STILL_DRAWING`. `MftFactory::Dxgi` оставлен за `REMOTE_WARD_MFT_D3D11=1`. Добавлены `RetiredEncoder` (`Send + 'static`), реэкспорт в `host-encode/src/lib.rs` и `Pipeline::idle_take()`, чтобы `supervisor.rs::idle_video` сбрасывал кодировщик в `spawn_blocking` вне `video.lock()`. |
+| Волна 4 · `198c7c9` | `host-server` (управление) | Посеансовый `CLIENT_KEYFRAME_COOLDOWN` (`250 мс`) для клиентских `RequestKeyframe` (не продлевает окно и не сбрасывает `automatic_refresh` при троттлинге, сбрасывается при смене сессии, отклоняет `sid == 0`). В `apply_local_cursor` вызов `keyframe_notify.notify_one()` выполняется вне `session_lifecycle_lock` при `updated == true`. |
+| Волна 4 · `982d24d` | `client-app` (рендер, ввод, трей) | `PresentOutcome { Presented, Occluded, StillDrawing }` и `DXGI_PRESENT_DO_NOT_WAIT` (откат `ALLOW_TEARING | DO_NOT_WAIT -> ALLOW_TEARING` на `DXGI_ERROR_INVALID_CALL`; на `StillDrawing` без `suspend_video_input()`, повтор через `4 мс`). Ограниченный `InputSender` (`mpsc::channel(512)` + `try_send`, сброс движений мыши при глубине ≥ 256, все 512 слотов для дискретных событий и отпусканий; обновлена аннотация типа в тесте `shortcuts.rs`). Вынос `TrackPopupMenu` в поток `tray-menu` со скрытым окном-владельцем, `MenuOpenGuard` и доставкой `Event::Action(MenuAction)`. |
+| Волна 4 · `049b0f5` | `client-app` (HUD, RTT) | Исправлен признак `video_stale` на здоровом статичном экране (`recovery.is_none()`, свежий `received_at < 2 с`, `fps == 0`, `video_kbps == 0`) — сохраняются последние корректные метрики `decode`/`render`; сбой и восстановление по-прежнему их скрывают. В `smooth_rtt_us` деление выполняется в `u64` до приведения к `u32`. Добавлены изолированные тесты раскладки HUD (320@2.0, 360@1.5, 480@1.25, длинные русские строки). |
+| Волна 4 · `41967b4` | Скрипты и ресурсы | Добавлен `scripts/app.manifest` (`asInvoker`, Windows 10/11 `supportedOS`, `<ws2:longPathAware>true</ws2:longPathAware>`), подключён через `1 24 "app.manifest"` в `scripts/windows-resource.rc` и `scripts/windows-resource.rs` (`/i ../../scripts`, `rerun-if-changed`). Валидация `mt.exe` пройдена для исходника и встроенных манифестов `client-app.exe`, `host-server.exe` и `remote-ward-service.exe`. |
+| Волна 5a · `ebe1774` | `core-protocol`, `host-capture` | `CAP_CURSOR = 1 << 1`, `MAX_CURSOR_DIM = 128`, `MAX_CURSOR_COMPRESSED_BYTES = 3584`; добавлены варианты `ControlMessage` `[29]` `CursorShape` и `[30]` `CursorState` с проверками в `validate()`/`validate_extension()` и маскированием байтов в `Debug` (`rgba_zstd_len`). В `host-capture`: `AcquiredFrame::pointer_shape` (`GetFramePointerShape`, лимит 1 МиБ, `MONOCHROME`/`COLOR`/`MASKED_COLOR` -> RGBA8, FNV-1a 64-бит `shape_id`) и `ScreenCaptureSession::start_timed_with_cursor` (при `separate_cursor = true` подавляются GDI `GetDC`/`DrawIconEx` и cursor-only видеокадры; впечённый путь без изменений). |
+| Волна 5b · `c806413` | `host-server` (курсор) | Побитовое монотонное объединение `Capabilities` (чтобы `CAP_FILES` из `transfer.rs` не перекрывал `CAP_CURSOR`), активация только для DXGI и `!fallback_baked`. Асинхронный `spawn_cursor_sender` (zstd уровень 1 вне callback захвата, кэш `shape_id`, коалесценция движений 8 мс, немедленные фронты видимости, `CursorState` только после ненулевого `shape_id`, `pending_hide` и откат к впечённому курсору при ошибке/превышении 3584 Б или переходе DXGI -> WGC). Подключены все 7 точек запуска/перезапуска захвата; сброс кэша в `configure`/`retire_session`/`retire_for_shutdown`. |
+| Волна 5b · `b7474dc`, `6edd74d` | `client-app`, `host-server/src/lib.rs` | Добавлен `decompress_bounded_zstd` (`window_log_max(20)` до 1 МиБ, `.take(exact_len + 1)`, защита от zip-bomb и несовпадения длины без новых зависимостей). Клиент рекламирует `CAP_CURSOR` независимо от opt-in `CAP_FILES`, сбрасывает состояние при разрыве. Общий `compute_letterbox_viewport`, ленивый `CursorPipeline` (straight-alpha `SRC_ALPHA`/`INV_SRC_ALPHA`, отрисовка после видео/`redraw_last_frame` и до `egui`), кэш текстуры по `shape_id` с освобождением в `leave_stream`, скрытие/возврат курсора ОС. Коммит `6edd74d` переносит `cursor_decompress_tests` в конец `session_runtime.rs` (правка для `clippy::items-after-test-module` при `--all-targets`). |
+
+### Проверки CI на `6edd74d`
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --lib -- --skip tests::test_injector_creation
+```
+
+Все три команды и сканирование гигиены `git diff 8ff3108..HEAD -- crates scripts` завершились успешно (код 0, 0 запрещённых совпадений). Промежуточный прогон на `df01559` дал **552 прошли, 0 ошибок, 35 пропущены, 1 отфильтрован**. Итоговый прогон библиотечных тестов (на том же коде перед чистым переносом тестового модуля в `6edd74d`) — **567 прошли, 0 ошибок, 35 пропущены (`#[ignore]`), 1 отфильтрован**:
+
+| Крейт | Прошло | Пропущено | Примечание |
+|---|---:|---:|---|
+| `client-app` | 178 | 19 | Включая HUD, ввод, трей, курсор, декодер, аудиоплеер |
+| `core-protocol` | 36 | 0 | Включая `ClientHelloWithRate`, `CursorShape`/`CursorState` и границы |
+| `core-transport` | 104 | 2 | `pacing_probe` и `noise_seal_open_throughput_probe` оставлены `#[ignore]` |
+| `host-capture` | 25 | 0 | Включая преобразование указателей DXGI `MONOCHROME`/`COLOR`/`MASKED_COLOR` |
+| `host-encode` | 55 | 11 | Включая `DxgiSurfacePool`, `StagingRing` и `RetiredEncoder` |
+| `host-input` | 14 | 0 | `test_injector_creation` отфильтрован и помечен `#[ignore]` |
+| `host-server` | 151 | 3 | Включая `CAP_CURSOR`, cooldown IDR и подпроцесс `protected_file_loopback` |
+| `remote-ward-service` | 4 | 0 | Без регистрации в SCM |
+
+В одном из промежуточных запусков `host-encode` зафиксирован единичный тайм-аут в существующем тесте `mft::tests::event_bridge_delivers_events_and_cancels_immediately_without_events` (`Timeout("MFT event")`); немедленный повтор и последующие прогоны на `df01559` и `6edd74d` прошли без ошибок.
+
+### Волна 6 · безопасные локальные замеры на `6edd74d`
+
+| Команда | Профиль | Итог | Наблюдённые значения |
+|---|---|---|---|
+| `cargo test --release --locked -p core-transport --test transport_stress --test assembly_cost -- --nocapture` | **release** | 6/6 + 1/1 | `assembly_cost`: `recycle=false` calls=`100`, p95 `115,4 мкс` (`peak_extra=524288`); `recycle=true` calls=`0`, p95 `93 мкс` (`peak_extra=0`). `transport_stress`: 1000 кадров (28 430 датаграмм, 30,90 МБ) за `28,51 мс` (`1083,92 МБ/с`, `35079,6 FPS`), packetize avg/p50/p95/p99 `6/2/23/84 мкс`, reassemble `11/5/46/65 мкс`; 1% потерь `200/200 (100,0%, 66 повторов)`; 5% потерь `1664/2000`, 336 сброшено; перестановка/дубли 100% побитно и rollover `u32::MAX` — ОК. |
+| `cargo test --release --locked -p core-transport --lib -- --ignored --nocapture noise_seal_open_throughput_probe` | **release** | 1/1 | `seal+open 50000 x 1200 B` за `51,6639 мс` (`1107,6 МиБ/с`, `1033 нс/пакет`). Для справки: в test-профиле без `--release` (`opt-level = 1`) проба давала `562,7–576,4 МиБ/с` (`2033–1985 нс/пакет`). |
+| `cargo test --locked -p host-encode --test d3d11_pipeline -- --ignored --test-threads=1` | **debug** | 9/9 (`3,50 с`) | Все 9 GPU-сценариев без захвата экрана, включая проверку отклонения незащищённого контекста `dxgi_mft_rejects_unprotected_hardware_context` и отложенное освобождение `idle_take`. |
+| `cargo test --locked -p host-encode --lib mft::tests:: -- --ignored --test-threads=1 --nocapture` | **debug** | 2/2 (`0,54 с`) | `hardware_refresh` и `software_refresh` пройдены. |
+| `cargo test --locked -p client-app --lib hevc_roundtrip -- --ignored --test-threads=1 --nocapture` | **debug** | 2/2 (`17,75 с`) | `Dxgi`: 1080p first `131 мс` / p95 `11,91 мс`, 720p `71 / 6,03`, 540p `59 / 6,21`, 1080p повтор `76 / 23,10`. `Hardware memory`: 1080p `134 / 16,99`, 720p `171 / 26,11`, 540p `104 / 31,75`, 1080p повтор `159 / 29,77`. |
+
+> [!NOTE]
+> `d3d11_pipeline`, `mft::tests::` и `hevc_roundtrip` запускались в профиле **debug** (без `--release`). Их времена нельзя напрямую сопоставлять с замерами в профиле `--release`. На той же конфигурации в волне 3 (`d947073`, также **debug**) `hevc_roundtrip` завершался за `21,77 с`.
+
+### Оставшиеся пробелы
+
+- **Два ПК и сеть:** разница CPU после перевода `snow` на `ring-accelerated`, фактический битрейт первого кадра и пара старый/новый клиент (`PROTO-04`), мышь 1000 Гц при ограниченном `InputSender`, задержка `Present` с `DXGI_PRESENT_DO_NOT_WAIT`, влияние вынесенного меню трея на видео, живой D3D11 HUD на статичном экране и при восстановлении, задержка `video.lock()` при переходе в простой, визуальный отдельный курсор DXGI и переподключения/Wi-Fi/VPN/звук/буфер обмена 100 МиБ.
+- **Intel / AMD и аппаратные режимы:** проверка `MftFactory::Dxgi` (остаётся opt-in за `REMOTE_WARD_MFT_D3D11=1`), `DxgiSurfacePool` и 2-слотового `StagingRing` на Intel/AMD iGPU, отдельный курсор для WGC, сравнение качества MFT vs NVENC, 120–240 Гц WGC и Optimus.
+- **Изолированный рабочий стол и VM:** физические тесты `SendInput`/UIPI (`#[ignore]`), установка и восстановление SudoVDA/VB-CABLE, служба Windows в SCM, Bluetooth HFP/5.1/7.1, `CF_HDROP > MAX_PATH` в Проводнике и сторонних программах (с новым манифестом `longPathAware`), проверка `KeePass`/`Bitwarden`/`1Password`, `cargo-audit`/дубли крейтов (`BUILD-03`) и полный прогон GitHub Actions.
+
 <a id="wave-1-3-audit"></a>
 
 ## Комплексный аудит и исправления · волны 1–3 (`8fa1644..d947073`)

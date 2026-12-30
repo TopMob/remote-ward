@@ -3,6 +3,7 @@ use std::{env, fs, path::PathBuf, process::Command};
 fn main() {
     println!("cargo:rerun-if-changed=../client-app/app.ico");
     println!("cargo:rerun-if-changed=../../scripts/windows-resource.rc");
+    println!("cargo:rerun-if-changed=../../scripts/app.manifest");
     let bin = env!("CARGO_PKG_NAME");
     let description = match bin {
         "client-app" => "Remote Ward",
@@ -39,7 +40,14 @@ fn main() {
         .max()
         .unwrap_or_else(|| "rc.exe".into());
     let status = Command::new(rc)
-        .args(["/nologo", "/i", "../client-app", "/fo"])
+        .args([
+            "/nologo",
+            "/i",
+            "../client-app",
+            "/i",
+            "../../scripts",
+            "/fo",
+        ])
         .arg(&res)
         .arg(source)
         .status()

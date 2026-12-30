@@ -80,18 +80,52 @@ impl DecoderProbe {
         *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
+    fn device_lost(&self) -> bool {
+        self.device
+            .as_ref()
+            // SAFETY: GetDeviceRemovedReason queries the live COM device without mutating state.
+            .is_some_and(|dev| unsafe { dev.GetDeviceRemovedReason().is_err() })
+    }
+
     pub fn snapshot(&self) -> Option<Vec<Route>> {
+        if self.device_lost() {
+            if let Ok(mut cache) = self.cache.try_lock() {
+                *cache = None;
+            }
+            return None;
+        }
         let cache = self.cache.try_lock().ok()?;
         cache.as_ref().map(|(_, routes)| routes.clone())
     }
 
     pub fn routes(&self) -> Vec<Route> {
+        if self.device_lost() {
+            self.invalidate();
+            return Vec::new();
+        }
         self.cached(|| {
+            // Probe GPU zero-copy on a private device on the same adapter so trial
+            // readbacks never stall the renderer's live immediate context.
+            let probe_device = self.device.as_ref().and_then(|renderer_device| {
+                if !is_multithread_protected(renderer_device) {
+                    tracing::warn!(
+                        "Контекст рендерера не защищен ID3D11Multithread; проба zero-copy пропущена"
+                    );
+                    return None;
+                }
+                match create_video_d3d11_device_on_adapter(renderer_device) {
+                    Ok(dev) => Some(dev),
+                    Err(error) => {
+                        tracing::debug!(%error, "не удалось создать изолированное устройство для пробы декодера");
+                        None
+                    }
+                }
+            });
             [VideoCodec::H264, VideoCodec::HEVC]
                 .into_iter()
                 .filter_map(|codec| {
-                    select(codec, self.device.is_some(), |shared| {
-                        let device = if shared { self.device.clone() } else { None };
+                    select(codec, probe_device.is_some(), |shared| {
+                        let device = if shared { probe_device.clone() } else { None };
                         match MftVideoDecoder::trial_decode(codec, device) {
                             Ok(result) => result,
                             Err(error) => {
@@ -119,10 +153,52 @@ impl DecoderProbe {
     }
 
     pub fn device_for(&self, route: Route) -> Option<ID3D11Device> {
-        self.device
-            .clone()
-            .filter(|_| route.delivery == Delivery::RenderTexture)
+        if self.device_lost() {
+            return None;
+        }
+        self.device.clone().filter(|dev| {
+            route.delivery == Delivery::RenderTexture && is_multithread_protected(dev)
+        })
     }
+}
+
+pub(super) fn uniform_luma_level(
+    data: &[u8],
+    pitch: usize,
+    width: usize,
+    height: usize,
+) -> Option<u8> {
+    if width == 0 || height == 0 || pitch < width {
+        return None;
+    }
+    let min_len = (height - 1).checked_mul(pitch)?.checked_add(width)?;
+    if data.len() < min_len {
+        return None;
+    }
+    let samples = [
+        (0, 0),
+        (width - 1, 0),
+        (0, height - 1),
+        (width - 1, height - 1),
+        (width / 2, height / 2),
+    ];
+    let mut first = None;
+    let mut bright = None;
+    for (x, y) in samples {
+        let luma = data[y * pitch + x];
+        if (40..=210).contains(&luma) {
+            return None;
+        }
+        let is_bright = luma > 210;
+        if bright
+            .replace(is_bright)
+            .is_some_and(|prev| prev != is_bright)
+        {
+            return None;
+        }
+        first.get_or_insert(luma);
+    }
+    first
 }
 
 pub(super) fn texture_level(
@@ -132,10 +208,10 @@ pub(super) fn texture_level(
     crop: (u32, u32),
 ) -> Result<u8, DecodeError> {
     // Exercise the same NV12 allocation, plane views, crop and copy as playback.
-    // A small synchronous readback is confined to the startup fixture.
+    // A small synchronous readback is confined to the startup fixture on the probe device.
     let (target, _y, _uv) = crate::renderer::nv12_target(device, 320, 240)?;
     // SAFETY: All resources are owned during submission. Map blocks until the
-    // copy completes and the first visible luma byte is read before Unmap.
+    // copy completes and sampled luma bytes are validated before Unmap.
     unsafe {
         let context = device.GetImmediateContext()?;
         crate::renderer::copy_nv12(
@@ -155,11 +231,28 @@ pub(super) fn texture_level(
         let mut staging = None;
         device.CreateTexture2D(&desc, None, Some(&mut staging))?;
         let staging = staging.ok_or(windows::core::Error::from(
-            windows::Win32::Foundation::E_FAIL,
+            windows::Win32::Foundation::E_POINTER,
         ))?;
         context.CopyResource(&staging, &target);
         let mapped = crate::renderer::Mapping::new(&context, &staging, D3D11_MAP_READ)?;
-        Ok(mapped.data.as_ptr().read())
+        let pitch = mapped.pitch();
+        if pitch < 320 {
+            return Err(DecodeError::ProcessOutputFailed(format!(
+                "Некорректный шаг строк staging-текстуры: {pitch}"
+            )));
+        }
+        let len = (240usize - 1)
+            .checked_mul(pitch)
+            .and_then(|rows| rows.checked_add(320))
+            .ok_or_else(|| {
+                DecodeError::ProcessOutputFailed(format!(
+                    "Переполнение размера staging-текстуры при шаге строк: {pitch}"
+                ))
+            })?;
+        let slice = std::slice::from_raw_parts(mapped.data.as_ptr(), len);
+        uniform_luma_level(slice, pitch, 320, 240).ok_or_else(|| {
+            DecodeError::ProcessOutputFailed("Неоднородная яркость тестового кадра".into())
+        })
     }
 }
 
@@ -267,5 +360,19 @@ mod tests {
         assert_eq!(probe.cached(|| vec![route]), vec![route]);
         probe.invalidate();
         assert_eq!(probe.snapshot(), None);
+    }
+
+    #[test]
+    fn uniform_luma_checks_corners_and_center() {
+        let mut black = vec![16u8; 8 * 4];
+        assert_eq!(uniform_luma_level(&black, 8, 6, 4), Some(16));
+        black[2 * 8 + 3] = 235;
+        assert_eq!(uniform_luma_level(&black, 8, 6, 4), None);
+        let mut mid = vec![128u8; 8 * 4];
+        assert_eq!(uniform_luma_level(&mid, 8, 6, 4), None);
+        mid.fill(235);
+        assert_eq!(uniform_luma_level(&mid, 8, 6, 4), Some(235));
+        assert_eq!(uniform_luma_level(&mid[..10], 8, 6, 4), None);
+        assert_eq!(uniform_luma_level(&mid, 4, 6, 4), None);
     }
 }

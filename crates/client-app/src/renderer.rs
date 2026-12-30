@@ -10,30 +10,33 @@
 use windows::core::{s, Interface};
 use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, HWND};
 use windows::Win32::Graphics::Direct3D::{
-    D3D11_SRV_DIMENSION_TEXTURE2D, D3D_DRIVER_TYPE_HARDWARE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+    D3D11_SRV_DIMENSION_TEXTURE2D, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN,
+    D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
-    ID3D11PixelShader, ID3D11RenderTargetView, ID3D11Resource, ID3D11SamplerState,
-    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE,
-    D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-    D3D11_MAP, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD, D3D11_SAMPLER_DESC,
-    D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
-    D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+    D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
+    ID3D11RenderTargetView, ID3D11Resource, ID3D11SamplerState, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BOX, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_FLAG,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV,
+    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
+    D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM,
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, IDXGIFactory2, IDXGIFactory5, IDXGISwapChain1, DXGI_CREATE_FACTORY_FLAGS,
+    CreateDXGIFactory2, IDXGIAdapter, IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGIFactory5,
+    IDXGISwapChain1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
     DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
     DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PresentResult {
@@ -69,7 +72,7 @@ VSOutput main(uint id : SV_VertexID) {
 }
 "#;
 
-// Пиксельный шейдер для аппаратного преобразования NV12 -> RGB с адаптивной резкостью текста (CAS)
+// Пиксельный шейдер для аппаратного преобразования NV12 -> RGB с повышением резкости яркости (unsharp mask)
 const PS_NV12_HLSL: &str = r#"
 cbuffer CasConstants : register(b0) {
     float u_cas_strength;
@@ -98,18 +101,18 @@ float4 main(VSOutput input) : SV_Target {
         float yLeft   = texY.Sample(samp, input.uv + float2(-px.x, 0.0));
         float yRight  = texY.Sample(samp, input.uv + float2( px.x, 0.0));
 
-        // Адаптивная резкость (Contrast Adaptive Sharpening) для кристально четкого текста при даунскейле
         float yAvg = (yUp + yDown + yLeft + yRight) * 0.25;
         float yDelta = yCenter - yAvg;
         y = clamp(yCenter + yDelta * u_cas_strength, 0.0, 1.0);
     }
 
     float2 uv = texUV.Sample(samp, input.uv);
-    float u = uv.x - 0.5;
-    float v = uv.y - 0.5;
+    float neutral = 128.0 / 255.0;
+    float u = uv.x - neutral;
+    float v = uv.y - neutral;
 
-    // Калиброванная матрица BT.709 Limited Range (NVENC Studio Swing) — естественные цвета без искажений
-    float c = 1.16438356 * (y - 0.0627451);
+    // Калиброванная матрица BT.709 Limited Range (Studio Swing)
+    float c = 1.16438356 * (y - (16.0 / 255.0));
     float r = c + 1.79274107 * v;
     float g = c - 0.21324861 * u - 0.53290933 * v;
     float b = c + 2.11240179 * u;
@@ -187,19 +190,30 @@ pub(crate) fn copy_nv12(
     (frame_w, frame_h): (u32, u32),
 ) -> windows::core::Result<()> {
     let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-    // SAFETY: src_tex — валидный ID3D11Texture2D.
+    let mut dst_desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: src_tex and dst_tex are valid ID3D11Texture2D interfaces.
     unsafe {
         src_tex.GetDesc(&mut src_desc);
+        dst_tex.GetDesc(&mut dst_desc);
     }
 
     // Для NV12 координаты D3D11_BOX должны быть кратны 2 (выравнивание 2x2 субдискретизации).
     let (left, top) = crop;
+    // SAFETY: GetDevice returns the owning ID3D11Device for each live texture.
+    let same_device = unsafe { src_tex.GetDevice()? == *device && dst_tex.GetDevice()? == *device };
     if src_desc.Format != DXGI_FORMAT_NV12
         || src_desc.MipLevels != 1
         || src_desc.SampleDesc.Count != 1
+        || dst_desc.Format != DXGI_FORMAT_NV12
+        || dst_desc.MipLevels != 1
+        || dst_desc.SampleDesc.Count != 1
         || subresource >= src_desc.ArraySize
-        || unsafe { src_tex.GetDevice()? } != *device
+        || !same_device
         || (left | top | frame_w | frame_h) & 1 != 0
+        || frame_w == 0
+        || frame_h == 0
+        || frame_w > dst_desc.Width
+        || frame_h > dst_desc.Height
         || left.checked_add(frame_w).is_none_or(|x| x > src_desc.Width)
         || top.checked_add(frame_h).is_none_or(|y| y > src_desc.Height)
     {
@@ -249,6 +263,10 @@ impl<'a> Mapping<'a> {
             data,
             pitch: mapped.RowPitch as usize,
         })
+    }
+
+    pub(crate) fn pitch(&self) -> usize {
+        self.pitch
     }
 }
 
@@ -339,7 +357,7 @@ pub(crate) fn nv12_target(
     unsafe {
         let mut tex = None;
         device.CreateTexture2D(&desc, None, Some(&mut tex))?;
-        let tex = tex.ok_or_else(windows::core::Error::from_win32)?;
+        let tex = tex.ok_or(E_POINTER)?;
 
         let srv_y_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8_UNORM,
@@ -375,66 +393,156 @@ pub(crate) fn nv12_target(
     }
 }
 
-impl D3D11Renderer {
-    pub fn new(hwnd: HWND, initial_w: u32, initial_h: u32) -> Result<Self, windows::core::Error> {
-        let mut device = None;
-        let mut context = None;
+fn sanitize_cas_strength(strength: f32) -> f32 {
+    if strength.is_finite() {
+        strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
 
-        // SAFETY: Создаём аппаратное D3D11-устройство с VIDEO_SUPPORT для D3D11VA MFT (с фолбэком при отказе).
-        let video_res = unsafe {
+fn find_adapter_for_hwnd(factory: &IDXGIFactory2, hwnd: HWND) -> Option<IDXGIAdapter> {
+    // SAFETY: MonitorFromWindow accepts any HWND value and returns HMONITOR (or null).
+    let hmonitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if hmonitor.is_invalid() {
+        return None;
+    }
+    let mut adapter_idx = 0u32;
+    // SAFETY: EnumAdapters1 and EnumOutputs iterate valid DXGI objects until DXGI_ERROR_NOT_FOUND.
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+        adapter_idx += 1;
+        // SAFETY: `adapter` is a live IDXGIAdapter1.
+        let Ok(adapter_desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if (adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+            continue;
+        }
+        let mut output_idx = 0u32;
+        // SAFETY: `adapter` is valid for enumerating attached outputs.
+        while let Ok(output) = unsafe { adapter.EnumOutputs(output_idx) } {
+            output_idx += 1;
+            // SAFETY: `output` is a live IDXGIOutput.
+            if let Ok(out_desc) = unsafe { output.GetDesc() } {
+                if out_desc.Monitor == hmonitor {
+                    return adapter.cast::<IDXGIAdapter>().ok();
+                }
+            }
+        }
+    }
+    None
+}
+
+fn create_d3d11_device_for_adapter(
+    adapter: Option<&IDXGIAdapter>,
+) -> Result<(ID3D11Device, ID3D11DeviceContext), windows::core::Error> {
+    let driver_type = if adapter.is_some() {
+        D3D_DRIVER_TYPE_UNKNOWN
+    } else {
+        D3D_DRIVER_TYPE_HARDWARE
+    };
+    let mut device = None;
+    let mut context = None;
+    // SAFETY: Creates a hardware D3D11 device with VIDEO_SUPPORT.
+    // D3D_DRIVER_TYPE_UNKNOWN is required whenever an explicit adapter is provided.
+    let video_res = unsafe {
+        D3D11CreateDevice(
+            adapter,
+            driver_type,
+            None,
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+    };
+    if let Err(err) = video_res {
+        tracing::warn!(
+            "D3D11CreateDevice с D3D11_CREATE_DEVICE_VIDEO_SUPPORT не удался ({:?}), повтор без VIDEO_SUPPORT",
+            err
+        );
+        device = None;
+        context = None;
+        // SAFETY: Fallback creation without VIDEO_SUPPORT.
+        unsafe {
             D3D11CreateDevice(
+                adapter,
+                driver_type,
                 None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                None,
-                D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                Some(&[windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0]),
+                D3D11_CREATE_DEVICE_FLAG(0),
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
                 None,
                 Some(&mut context),
-            )
-        };
-        if let Err(err) = video_res {
+            )?;
+        }
+    }
+    Ok((device.ok_or(E_POINTER)?, context.ok_or(E_POINTER)?))
+}
+
+fn create_device_and_factory_for_hwnd(
+    hwnd: HWND,
+) -> Result<(ID3D11Device, ID3D11DeviceContext, IDXGIFactory2), windows::core::Error> {
+    // SAFETY: CreateDXGIFactory2 has no caller pointer preconditions.
+    let enum_factory: IDXGIFactory2 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))? };
+    let matched_adapter = find_adapter_for_hwnd(&enum_factory, hwnd);
+    let (device, context) = match matched_adapter {
+        Some(ref adapter) => create_d3d11_device_for_adapter(Some(adapter))
+            .or_else(|err| {
+                tracing::warn!(
+                    "D3D11CreateDevice на адаптере монитора окна не удался ({:?}), повтор с адаптером по умолчанию",
+                    err
+                );
+                create_d3d11_device_for_adapter(None)
+            })?,
+        None => create_d3d11_device_for_adapter(None)?,
+    };
+    let dxgi_device = device.cast::<IDXGIDevice>()?;
+    // SAFETY: `dxgi_device` is a live COM interface on the created device.
+    let adapter = unsafe { dxgi_device.GetAdapter()? };
+    // SAFETY: `adapter` belongs to the DXGI factory that owns the device.
+    let dxgi_factory: IDXGIFactory2 = unsafe { adapter.GetParent()? };
+    // SAFETY: `adapter` is a live IDXGIAdapter returned by GetAdapter above.
+    if let Ok(desc) = unsafe { adapter.GetDesc() } {
+        let end = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        tracing::info!(
+            adapter = %name,
+            matched_monitor = matched_adapter.is_some(),
+            "Выбран D3D11 адаптер рендерера"
+        );
+    }
+    Ok((device, context, dxgi_factory))
+}
+
+impl D3D11Renderer {
+    pub fn new(hwnd: HWND, initial_w: u32, initial_h: u32) -> Result<Self, windows::core::Error> {
+        let (device, context, dxgi_factory) = create_device_and_factory_for_hwnd(hwnd)?;
+
+        if !crate::decoder::enable_multithread_protection_ctx(&context) {
             tracing::warn!(
-                "D3D11CreateDevice с D3D11_CREATE_DEVICE_VIDEO_SUPPORT не удался ({:?}), повтор без VIDEO_SUPPORT",
-                err
+                "Не удалось подтвердить ID3D11Multithread на immediate context; zero-copy DXVA будет отключён"
             );
-            device = None;
-            context = None;
-            // SAFETY: Резервное создание D3D11-устройства без флага VIDEO_SUPPORT.
+        }
+        if let Ok(dxgi_dev1) = device.cast::<IDXGIDevice1>() {
+            // SAFETY: Bounds queued swap-chain frames to reduce presentation latency.
             unsafe {
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    None,
-                    D3D11_CREATE_DEVICE_FLAG(0),
-                    Some(&[windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0]),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut context),
-                )?;
+                let _ = dxgi_dev1.SetMaximumFrameLatency(1);
             }
         }
-
-        let device = device.ok_or_else(windows::core::Error::from_win32)?;
-        let context = context.ok_or_else(windows::core::Error::from_win32)?;
-
-        if let Ok(multithread) = device.cast::<ID3D11Multithread>() {
-            // SAFETY: Включаем многопоточную защиту D3D11-устройства для безопасного шаринга с потоком MFT-декодера.
-            unsafe {
-                let _ = multithread.SetMultithreadProtected(true);
-            }
-        }
-
-        // 2. Создаем DXGI Factory2 и проверяем поддержку FastSync / Tearing
-        let dxgi_factory: IDXGIFactory2 =
-            unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))? };
 
         let mut allow_tearing = false;
-        let swap_chain_flags = match dxgi_factory.cast::<IDXGIFactory5>() {
+        let mut swap_chain_flags = match dxgi_factory.cast::<IDXGIFactory5>() {
             Ok(factory5) => {
                 let mut feature_support = windows::Win32::Foundation::BOOL(0);
+                // SAFETY: feature_support matches the documented BOOL output size for ALLOW_TEARING.
                 let res = unsafe {
                     factory5.CheckFeatureSupport(
                         DXGI_FEATURE_PRESENT_ALLOW_TEARING,
@@ -453,7 +561,7 @@ impl D3D11Renderer {
             Err(_) => 0,
         };
 
-        let swap_chain_desc = DXGI_SWAP_CHAIN_DESC1 {
+        let mut swap_chain_desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: initial_w,
             Height: initial_h,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -470,16 +578,46 @@ impl D3D11Renderer {
             Flags: swap_chain_flags,
         };
 
-        let swap_chain = unsafe {
-            dxgi_factory.CreateSwapChainForHwnd(&device, hwnd, &swap_chain_desc, None, None)?
+        // SAFETY: `dxgi_factory`, `device`, and `hwnd` are valid for creating a flip-model swap chain.
+        let swap_chain = match unsafe {
+            dxgi_factory.CreateSwapChainForHwnd(&device, hwnd, &swap_chain_desc, None, None)
+        } {
+            Ok(sc) => sc,
+            Err(err) if allow_tearing => {
+                tracing::warn!(
+                    "CreateSwapChainForHwnd с ALLOW_TEARING не удался ({:?}), повтор без ALLOW_TEARING",
+                    err
+                );
+                allow_tearing = false;
+                swap_chain_flags = 0;
+                swap_chain_desc.Flags = swap_chain_flags;
+                // SAFETY: Retry without tearing flag on the same live factory/device/HWND.
+                unsafe {
+                    dxgi_factory.CreateSwapChainForHwnd(
+                        &device,
+                        hwnd,
+                        &swap_chain_desc,
+                        None,
+                        None,
+                    )?
+                }
+            }
+            Err(err) => return Err(err),
         };
         // SAFETY: Отключаем перехват Alt+Enter DXGI, чтобы не ломать DXGI_PRESENT_ALLOW_TEARING.
         unsafe {
             dxgi_factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
         }
 
-        // 3. Создаем Render Target View
+        // 3. Создаем Render Target View и читаем фактические размеры back buffer
+        // SAFETY: Swap chain was created with BufferCount >= 1.
         let back_buffer: ID3D11Texture2D = unsafe { swap_chain.GetBuffer(0)? };
+        let mut bb_desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `back_buffer` is a valid ID3D11Texture2D.
+        unsafe { back_buffer.GetDesc(&mut bb_desc) };
+        let actual_w = bb_desc.Width;
+        let actual_h = bb_desc.Height;
+        // SAFETY: `back_buffer` is a valid render-target output texture on `device`.
         let render_target = unsafe {
             let mut rtv = None;
             device.CreateRenderTargetView(&back_buffer, None, Some(&mut rtv))?;
@@ -502,10 +640,11 @@ impl D3D11Renderer {
             ..Default::default()
         };
         let mut sampler = None;
+        // SAFETY: `sampler_desc` is fully initialized with valid D3D11 enum values.
         unsafe {
             device.CreateSamplerState(&sampler_desc, Some(&mut sampler))?;
         }
-        let sampler = sampler.ok_or_else(windows::core::Error::from_win32)?;
+        let sampler = sampler.ok_or(E_POINTER)?;
 
         let cb_desc = D3D11_BUFFER_DESC {
             ByteWidth: 16,
@@ -519,15 +658,15 @@ impl D3D11Renderer {
         unsafe {
             device.CreateBuffer(&cb_desc, None, Some(&mut cas_cb))?;
         }
-        let cas_cb = cas_cb.ok_or_else(windows::core::Error::from_win32)?;
+        let cas_cb = cas_cb.ok_or(E_POINTER)?;
 
         // 6. Инициализация D3D11 Egui Painter для лаунчера и внутриигрового оверлея
         let egui_painter = crate::egui_painter::D3D11EguiPainter::new(&device, &context)?;
 
         tracing::info!(
             "Аппаратный D3D11 SwapChain (FLIP_DISCARD) успешно инициализирован: {}x{}",
-            initial_w,
-            initial_h
+            actual_w,
+            actual_h
         );
 
         Ok(Self {
@@ -553,8 +692,8 @@ impl D3D11Renderer {
             last_frame_source: LastFrameSource::None,
             egui_painter,
             tearing_supported: allow_tearing,
-            width: initial_w,
-            height: initial_h,
+            width: actual_w,
+            height: actual_h,
             tex_w: 0,
             tex_h: 0,
         })
@@ -567,9 +706,23 @@ impl D3D11Renderer {
     /// Обновление размеров SwapChain при изменении размера окна
     pub fn leave_stream(&mut self, reconnect: bool) {
         self.last_frame_source.leave_stream(reconnect);
+        if !reconnect {
+            self.tex_y = None;
+            self.tex_uv = None;
+            self.srv_y = None;
+            self.srv_uv = None;
+            self.tex_w = 0;
+            self.tex_h = 0;
+            self.gpu_nv12_tex = None;
+            self.gpu_srv_y = None;
+            self.gpu_srv_uv = None;
+            self.gpu_tex_w = 0;
+            self.gpu_tex_h = 0;
+        }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), windows::core::Error> {
+        let mut actual_size = (width, height);
         rebuild_target(
             &mut self.render_target,
             (self.width, self.height),
@@ -591,18 +744,21 @@ impl D3D11Renderer {
                         },
                     )?;
                     let back_buffer: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
+                    let mut bb_desc = D3D11_TEXTURE2D_DESC::default();
+                    back_buffer.GetDesc(&mut bb_desc);
+                    actual_size = (bb_desc.Width, bb_desc.Height);
                     let mut rtv = None;
                     self.device
                         .CreateRenderTargetView(&back_buffer, None, Some(&mut rtv))?;
-                    rtv.ok_or_else(windows::core::Error::from_win32)
+                    rtv.ok_or_else(|| windows::core::Error::from(E_POINTER))
                 }
             },
         )?;
         if width == 0 || height == 0 {
             return Ok(());
         }
-        self.width = width;
-        self.height = height;
+        self.width = actual_size.0;
+        self.height = actual_size.1;
         Ok(())
     }
 
@@ -652,7 +808,7 @@ impl D3D11Renderer {
     }
 
     pub fn set_cas_strength(&mut self, strength: f32) {
-        self.cas_strength = strength.clamp(0.0, 1.0);
+        self.cas_strength = sanitize_cas_strength(strength);
     }
 
     pub fn set_fastsync_enabled(&mut self, enabled: bool) {
@@ -718,20 +874,39 @@ impl D3D11Renderer {
 
         let (y_plane, uv_plane) = nv12_data.split_at(y_size);
 
-        // Пересоздаем GPU-текстуры если разрешение изменилось
-        if self.tex_y.is_none() || self.tex_w != frame_w || self.tex_h != frame_h {
-            self.create_nv12_textures(frame_w, frame_h)?;
-        }
+        // Stage replacement textures so a failed map/copy leaves the last valid frame intact.
+        let staged = if self.tex_y.is_none()
+            || self.tex_uv.is_none()
+            || self.tex_w != frame_w
+            || self.tex_h != frame_h
+        {
+            Some(create_nv12_upload_textures(&self.device, frame_w, frame_h)?)
+        } else {
+            None
+        };
 
-        for (texture, plane) in [(&self.tex_y, y_plane), (&self.tex_uv, &uv_plane[..uv_size])] {
-            let mapped = Mapping::new(
-                &self.context,
-                texture.as_ref().ok_or(E_POINTER)?,
-                D3D11_MAP_WRITE_DISCARD,
-            )?;
+        let (tex_y, tex_uv) = match staged {
+            Some((ref ty, _, ref tuv, _)) => (ty, tuv),
+            None => (
+                self.tex_y.as_ref().ok_or(E_POINTER)?,
+                self.tex_uv.as_ref().ok_or(E_POINTER)?,
+            ),
+        };
+
+        for (texture, plane) in [(tex_y, y_plane), (tex_uv, &uv_plane[..uv_size])] {
+            let mapped = Mapping::new(&self.context, texture, D3D11_MAP_WRITE_DISCARD)?;
             // SAFETY: The dynamic R8 and R8G8 textures are created for these dimensions.
             // Each visible row has frame_w bytes, with half as many rows for chroma.
             unsafe { copy_plane(mapped.data, mapped.pitch, plane, frame_w as usize)? };
+        }
+
+        if let Some((ty, sy, tuv, suv)) = staged {
+            self.tex_y = Some(ty);
+            self.srv_y = Some(sy);
+            self.tex_uv = Some(tuv);
+            self.srv_uv = Some(suv);
+            self.tex_w = frame_w;
+            self.tex_h = frame_h;
         }
 
         // Рендерим через NV12 пиксельный шейдер
@@ -739,7 +914,7 @@ impl D3D11Renderer {
         self.draw_quad()
     }
 
-    /// Zero-Copy GPU-to-GPU копирование декодированного D3D11VA NV12-кадра и отрисовка CAS-квада.
+    /// Zero-Copy GPU-to-GPU копирование декодированного D3D11VA NV12-кадра и отрисовка квада.
     pub fn draw_nv12_texture(
         &mut self,
         src_tex: &ID3D11Texture2D,
@@ -752,14 +927,20 @@ impl D3D11Renderer {
             return Ok(false);
         }
 
-        if self.gpu_nv12_tex.is_none() || self.gpu_tex_w != frame_w || self.gpu_tex_h != frame_h {
-            self.create_gpu_nv12_texture(frame_w, frame_h)?;
-        }
+        // Stage a replacement texture so copy failures preserve the previous frame and source.
+        let staged = if self.gpu_nv12_tex.is_none()
+            || self.gpu_tex_w != frame_w
+            || self.gpu_tex_h != frame_h
+        {
+            Some(nv12_target(&self.device, frame_w, frame_h)?)
+        } else {
+            None
+        };
 
-        let dst_tex = self
-            .gpu_nv12_tex
-            .as_ref()
-            .ok_or_else(windows::core::Error::from_win32)?;
+        let dst_tex = match staged {
+            Some((ref tex, _, _)) => tex,
+            None => self.gpu_nv12_tex.as_ref().ok_or(E_POINTER)?,
+        };
 
         copy_nv12(
             &self.device,
@@ -770,6 +951,14 @@ impl D3D11Renderer {
             crop,
             (frame_w, frame_h),
         )?;
+
+        if let Some((tex, srv_y, srv_uv)) = staged {
+            self.gpu_nv12_tex = Some(tex);
+            self.gpu_srv_y = Some(srv_y);
+            self.gpu_srv_uv = Some(srv_uv);
+            self.gpu_tex_w = frame_w;
+            self.gpu_tex_h = frame_h;
+        }
 
         self.last_frame_source = LastFrameSource::Gpu;
         self.draw_quad()
@@ -819,6 +1008,7 @@ impl D3D11Renderer {
             return Ok(false);
         }
 
+        // SAFETY: All bound COM resources live on `self.device` for the duration of the draw call.
         unsafe {
             // Расчет пропорционального Viewport с сохранением соотношения сторон (Letterbox)
             let (vp_x, vp_y, vp_w, vp_h) =
@@ -882,77 +1072,70 @@ impl D3D11Renderer {
 
         Ok(true)
     }
+}
 
-    fn create_gpu_nv12_texture(&mut self, w: u32, h: u32) -> Result<(), windows::core::Error> {
-        let (tex, y, uv) = nv12_target(&self.device, w, h)?;
-        self.gpu_nv12_tex = Some(tex);
-        self.gpu_srv_y = Some(y);
-        self.gpu_srv_uv = Some(uv);
-        self.gpu_tex_w = w;
-        self.gpu_tex_h = h;
-        Ok(())
-    }
+fn create_nv12_upload_textures(
+    device: &ID3D11Device,
+    w: u32,
+    h: u32,
+) -> Result<
+    (
+        ID3D11Texture2D,
+        ID3D11ShaderResourceView,
+        ID3D11Texture2D,
+        ID3D11ShaderResourceView,
+    ),
+    windows::core::Error,
+> {
+    // SAFETY: Creates dynamic R8 (Y) and R8G8 (UV) textures and matching SRVs on `device`.
+    unsafe {
+        let desc_y = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
+        let mut tex_y = None;
+        device.CreateTexture2D(&desc_y, None, Some(&mut tex_y))?;
+        let tex_y = tex_y.ok_or(E_POINTER)?;
 
-    fn create_nv12_textures(&mut self, w: u32, h: u32) -> Result<(), windows::core::Error> {
-        unsafe {
-            // 1. Y plane: W x H, R8_UNORM
-            let desc_y = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_R8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DYNAMIC,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-                ..Default::default()
-            };
-            let mut tex_y = None;
-            self.device
-                .CreateTexture2D(&desc_y, None, Some(&mut tex_y))?;
-            let tex_y = tex_y.ok_or_else(windows::core::Error::from_win32)?;
+        let mut srv_y = None;
+        device.CreateShaderResourceView(&tex_y, None, Some(&mut srv_y))?;
+        let srv_y = srv_y.ok_or(E_POINTER)?;
 
-            let mut srv_y = None;
-            self.device
-                .CreateShaderResourceView(&tex_y, None, Some(&mut srv_y))?;
+        let desc_uv = D3D11_TEXTURE2D_DESC {
+            Width: w / 2,
+            Height: h / 2,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
+        let mut tex_uv = None;
+        device.CreateTexture2D(&desc_uv, None, Some(&mut tex_uv))?;
+        let tex_uv = tex_uv.ok_or(E_POINTER)?;
 
-            // 2. UV plane: W/2 x H/2, R8G8_UNORM
-            let desc_uv = D3D11_TEXTURE2D_DESC {
-                Width: w / 2,
-                Height: h / 2,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_R8G8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DYNAMIC,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-                ..Default::default()
-            };
-            let mut tex_uv = None;
-            self.device
-                .CreateTexture2D(&desc_uv, None, Some(&mut tex_uv))?;
-            let tex_uv = tex_uv.ok_or_else(windows::core::Error::from_win32)?;
+        let mut srv_uv = None;
+        device.CreateShaderResourceView(&tex_uv, None, Some(&mut srv_uv))?;
+        let srv_uv = srv_uv.ok_or(E_POINTER)?;
 
-            let mut srv_uv = None;
-            self.device
-                .CreateShaderResourceView(&tex_uv, None, Some(&mut srv_uv))?;
-
-            self.tex_y = Some(tex_y);
-            self.srv_y = srv_y;
-            self.tex_uv = Some(tex_uv);
-            self.srv_uv = srv_uv;
-            self.tex_w = w;
-            self.tex_h = h;
-        }
-        Ok(())
+        Ok((tex_y, srv_y, tex_uv, srv_uv))
     }
 }
 
@@ -970,7 +1153,7 @@ fn compile_vertex_shader(
             Some(&mut vs),
         )?;
     }
-    vs.ok_or_else(windows::core::Error::from_win32)
+    vs.ok_or_else(|| windows::core::Error::from(E_POINTER))
 }
 
 fn compile_pixel_shader(
@@ -987,7 +1170,7 @@ fn compile_pixel_shader(
             Some(&mut ps),
         )?;
     }
-    ps.ok_or_else(windows::core::Error::from_win32)
+    ps.ok_or_else(|| windows::core::Error::from(E_POINTER))
 }
 
 fn rebuild_target<T, E>(
@@ -1022,4 +1205,30 @@ fn failed_resize_retries_old_size_after_each_surface_error() {
         rebuild_target(&mut target, old, old, || Ok::<_, ()>(3)).unwrap();
         assert_eq!(target, Some(3));
     }
+}
+
+#[test]
+fn cas_strength_rejects_non_finite_values_and_clamps() {
+    assert_eq!(sanitize_cas_strength(f32::NAN), 0.0);
+    assert_eq!(sanitize_cas_strength(f32::INFINITY), 0.0);
+    assert_eq!(sanitize_cas_strength(f32::NEG_INFINITY), 0.0);
+    assert_eq!(sanitize_cas_strength(-0.5), 0.0);
+    assert_eq!(sanitize_cas_strength(0.45), 0.45);
+    assert_eq!(sanitize_cas_strength(2.5), 1.0);
+}
+
+#[test]
+#[ignore = "requires a D3D11 device with NV12 support"]
+fn copy_nv12_rejects_invalid_destination_and_preserves_dimensions() {
+    let device = crate::decoder::create_video_d3d11_device().unwrap();
+    // SAFETY: The newly created device stays alive for the test duration.
+    let context = unsafe { device.GetImmediateContext().unwrap() };
+    let (src, _, _) = nv12_target(&device, 320, 240).unwrap();
+    let (small_dst, _, _) = nv12_target(&device, 160, 120).unwrap();
+    assert_eq!(
+        copy_nv12(&device, &context, &small_dst, &src, 0, (0, 0), (320, 240))
+            .unwrap_err()
+            .code(),
+        E_INVALIDARG
+    );
 }

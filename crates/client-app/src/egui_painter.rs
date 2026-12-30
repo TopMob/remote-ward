@@ -16,10 +16,11 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_INDEX_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VERTEX_BUFFER,
     D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BOX,
     D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE,
-    D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_INPUT_ELEMENT_DESC,
-    D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
+    D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT,
+    D3D11_INPUT_ELEMENT_DESC, D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_WRITE_DISCARD,
     D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC,
-    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
+    D3D11_TEXTURE_ADDRESS_MIRROR, D3D11_TEXTURE_ADDRESS_WRAP, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -73,6 +74,23 @@ float4 main(PSInput input) : SV_TARGET {
 }
 "#;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SamplerKey {
+    filter: egui::TextureFilter,
+    wrap: egui::TextureWrapMode,
+}
+
+impl SamplerKey {
+    fn from_options(options: egui::TextureOptions) -> Self {
+        Self {
+            filter: options.magnification,
+            wrap: options.wrap_mode,
+        }
+    }
+}
+
+type TextureEntry = (ID3D11Texture2D, ID3D11ShaderResourceView, SamplerKey);
+
 pub struct D3D11EguiPainter {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -87,7 +105,8 @@ pub struct D3D11EguiPainter {
     blend_state: ID3D11BlendState,
     rasterizer_state: ID3D11RasterizerState,
     sampler_state: ID3D11SamplerState,
-    textures: HashMap<egui::TextureId, (ID3D11Texture2D, ID3D11ShaderResourceView)>,
+    samplers: HashMap<SamplerKey, ID3D11SamplerState>,
+    textures: HashMap<egui::TextureId, TextureEntry>,
 }
 
 impl D3D11EguiPainter {
@@ -130,6 +149,7 @@ impl D3D11EguiPainter {
         ];
 
         let mut input_layout = None;
+        // SAFETY: `input_elements` matches `egui::epaint::Vertex` and `vs_code` is validated by `shader_bytes`.
         unsafe {
             device.CreateInputLayout(
                 &input_elements,
@@ -148,6 +168,7 @@ impl D3D11EguiPainter {
             ..Default::default()
         };
         let mut constant_buffer = None;
+        // SAFETY: `cb_desc` describes a valid 16-byte dynamic constant buffer.
         unsafe {
             device.CreateBuffer(&cb_desc, None, Some(&mut constant_buffer))?;
         }
@@ -181,6 +202,7 @@ impl D3D11EguiPainter {
             RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
         };
         let mut blend_state = None;
+        // SAFETY: `blend_desc` contains valid premultiplied-alpha blend constants.
         unsafe {
             device.CreateBlendState(&blend_desc, Some(&mut blend_state))?;
         }
@@ -200,27 +222,20 @@ impl D3D11EguiPainter {
             AntialiasedLineEnable: windows::Win32::Foundation::BOOL(0),
         };
         let mut rasterizer_state = None;
+        // SAFETY: `raster_desc` is fully initialized with valid D3D11 rasterizer flags.
         unsafe {
             device.CreateRasterizerState(&raster_desc, Some(&mut rasterizer_state))?;
         }
         let rasterizer_state = rasterizer_state.ok_or(E_POINTER)?;
 
         // 6. Sampler State для шрифтов (Linear + Clamp)
-        let sampler_desc = D3D11_SAMPLER_DESC {
-            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-            ComparisonFunc: windows::Win32::Graphics::Direct3D11::D3D11_COMPARISON_NEVER,
-            MinLOD: 0.0,
-            MaxLOD: f32::MAX,
-            ..Default::default()
+        let default_key = SamplerKey {
+            filter: egui::TextureFilter::Linear,
+            wrap: egui::TextureWrapMode::ClampToEdge,
         };
-        let mut sampler_state = None;
-        unsafe {
-            device.CreateSamplerState(&sampler_desc, Some(&mut sampler_state))?;
-        }
-        let sampler_state = sampler_state.ok_or(E_POINTER)?;
+        let sampler_state = create_sampler_state(device, default_key)?;
+        let mut samplers = HashMap::new();
+        samplers.insert(default_key, sampler_state.clone());
 
         Ok(Self {
             device: device.clone(),
@@ -236,12 +251,14 @@ impl D3D11EguiPainter {
             blend_state,
             rasterizer_state,
             sampler_state,
+            samplers,
             textures: HashMap::new(),
         })
     }
 
     /// Очистить буфер кадра заданным цветом
     pub fn clear(&self, render_target: &ID3D11RenderTargetView, color_rgba: [f32; 4]) {
+        // SAFETY: `render_target` is a valid RTV owned by the caller on this device.
         unsafe {
             self.context
                 .ClearRenderTargetView(render_target, &color_rgba);
@@ -300,9 +317,14 @@ impl D3D11EguiPainter {
         {
             return Err(E_INVALIDARG.into());
         }
+        let sampler_key = SamplerKey::from_options(delta.options);
+        if !self.samplers.contains_key(&sampler_key) {
+            let sampler = create_sampler_state(&self.device, sampler_key)?;
+            self.samplers.insert(sampler_key, sampler);
+        }
         if let Some([origin_x, origin_y]) = delta.pos {
             // Частичное обновление уже существующей текстуры
-            if let Some((tex, _)) = self.textures.get(&id) {
+            if let Some((tex, _, existing_key)) = self.textures.get_mut(&id) {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 // SAFETY: tex is retained in the texture map for the entire update.
                 unsafe { tex.GetDesc(&mut desc) };
@@ -321,9 +343,10 @@ impl D3D11EguiPainter {
                     bottom: (origin_y + height) as u32,
                     back: 1,
                 };
+                // SAFETY: `rgba_data` holds `width * height * 4` bytes and `sub_box` was bounds-checked.
                 unsafe {
                     self.context.UpdateSubresource(
-                        tex,
+                        &*tex,
                         0,
                         Some(&sub_box),
                         rgba_data.as_ptr() as *const _,
@@ -331,6 +354,7 @@ impl D3D11EguiPainter {
                         0,
                     );
                 }
+                *existing_key = sampler_key;
             } else {
                 return Err(E_INVALIDARG.into());
             }
@@ -358,6 +382,7 @@ impl D3D11EguiPainter {
             };
 
             let mut tex = None;
+            // SAFETY: `init_data` covers `width * height * 4` bytes matching `desc`.
             unsafe {
                 self.device
                     .CreateTexture2D(&desc, Some(&init_data), Some(&mut tex))?;
@@ -365,13 +390,14 @@ impl D3D11EguiPainter {
             let tex = tex.ok_or(E_POINTER)?;
 
             let mut srv = None;
+            // SAFETY: `tex` is a live RGBA8 shader-resource texture created on `self.device`.
             unsafe {
                 self.device
                     .CreateShaderResourceView(&tex, None, Some(&mut srv))?;
             }
             let srv = srv.ok_or(E_POINTER)?;
 
-            self.textures.insert(id, (tex, srv));
+            self.textures.insert(id, (tex, srv, sampler_key));
         }
 
         Ok(())
@@ -389,12 +415,18 @@ impl D3D11EguiPainter {
         if screen_width == 0 || screen_height == 0 || clipped_primitives.is_empty() {
             return Ok(());
         }
+        if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
+            return Err(E_INVALIDARG.into());
+        }
 
         // Подсчет требуемого размера буферов
         let (total_vertices, total_indices) = count_drawable_mesh_elements(clipped_primitives);
 
         if total_vertices == 0 || total_indices == 0 {
             return Ok(());
+        }
+        if i32::try_from(total_vertices).is_err() || u32::try_from(total_indices).is_err() {
+            return Err(E_OUTOFMEMORY.into());
         }
 
         // Автоматическое расширение буферов при необходимости.
@@ -432,96 +464,91 @@ impl D3D11EguiPainter {
             return Err(windows::core::Error::from(E_INVALIDARG));
         }
 
-        // 1. Копирование вершин в динамический GPU буфер
-        // SAFETY: total_vertices <= self.vb_capacity проверено выше; буферы D3D11 валидны и Unmap вызывается до выхода.
-        unsafe {
-            let mut mapped_vb = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context.Map(
+        // 1. Копирование вершин в динамический GPU буфер (RAII Unmap на любом пути выхода)
+        {
+            let mapped = crate::renderer::Mapping::new(
+                &self.context,
                 &self.vertex_buffer,
-                0,
                 D3D11_MAP_WRITE_DISCARD,
-                0,
-                Some(&mut mapped_vb),
             )?;
-            if mapped_vb.pData.is_null() {
-                self.context.Unmap(&self.vertex_buffer, 0);
-                return Err(windows::core::Error::from(E_POINTER));
-            }
-            let mut vb_dst = mapped_vb.pData as *mut egui::epaint::Vertex;
+            let mut vb_byte_offset = 0usize;
             let mut vb_written = 0usize;
             for clipped in clipped_primitives {
                 if let Some(mesh) = drawable_mesh(clipped) {
                     let count = mesh.vertices.len();
                     if vb_written.saturating_add(count) > self.vb_capacity {
-                        self.context.Unmap(&self.vertex_buffer, 0);
                         return Err(windows::core::Error::from(E_INVALIDARG));
                     }
-                    // SAFETY: vb_dst указывает в отображенный буфер на >= self.vb_capacity вершин, и vb_written + count <= self.vb_capacity.
-                    std::ptr::copy_nonoverlapping(mesh.vertices.as_ptr(), vb_dst, count);
-                    vb_dst = vb_dst.add(count);
+                    let src_bytes: &[u8] = bytemuck::cast_slice(&mesh.vertices);
+                    // SAFETY: `mapped.data` covers `self.vb_capacity * size_of::<Vertex>()` bytes,
+                    // and `vb_written + count <= self.vb_capacity`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src_bytes.as_ptr(),
+                            mapped.data.as_ptr().add(vb_byte_offset),
+                            src_bytes.len(),
+                        );
+                    }
+                    vb_byte_offset += src_bytes.len();
                     vb_written += count;
                 }
             }
-            self.context.Unmap(&self.vertex_buffer, 0);
+        }
 
-            // 2. Копирование индексов в динамический GPU буфер
-            let mut mapped_ib = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context.Map(
+        // 2. Копирование индексов в динамический GPU буфер (RAII Unmap на любом пути выхода)
+        {
+            let mapped = crate::renderer::Mapping::new(
+                &self.context,
                 &self.index_buffer,
-                0,
                 D3D11_MAP_WRITE_DISCARD,
-                0,
-                Some(&mut mapped_ib),
             )?;
-            if mapped_ib.pData.is_null() {
-                self.context.Unmap(&self.index_buffer, 0);
-                return Err(windows::core::Error::from(E_POINTER));
-            }
-            let mut ib_dst = mapped_ib.pData as *mut u32;
+            let mut ib_byte_offset = 0usize;
             let mut ib_written = 0usize;
             for clipped in clipped_primitives {
                 if let Some(mesh) = drawable_mesh(clipped) {
                     let count = mesh.indices.len();
                     if ib_written.saturating_add(count) > self.ib_capacity {
-                        self.context.Unmap(&self.index_buffer, 0);
                         return Err(windows::core::Error::from(E_INVALIDARG));
                     }
-                    // SAFETY: ib_dst указывает в отображенный буфер на >= self.ib_capacity индексов, и ib_written + count <= self.ib_capacity.
-                    std::ptr::copy_nonoverlapping(mesh.indices.as_ptr(), ib_dst, count);
-                    ib_dst = ib_dst.add(count);
+                    let src_bytes: &[u8] = bytemuck::cast_slice(&mesh.indices);
+                    // SAFETY: `mapped.data` covers `self.ib_capacity * size_of::<u32>()` bytes,
+                    // and `ib_written + count <= self.ib_capacity`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src_bytes.as_ptr(),
+                            mapped.data.as_ptr().add(ib_byte_offset),
+                            src_bytes.len(),
+                        );
+                    }
+                    ib_byte_offset += src_bytes.len();
                     ib_written += count;
                 }
             }
-            self.context.Unmap(&self.index_buffer, 0);
+        }
 
-            // 3. Обновление Constant Buffer (размер экрана)
-            let mut mapped_cb = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context.Map(
+        // 3. Обновление Constant Buffer (размер экрана)
+        {
+            let mapped = crate::renderer::Mapping::new(
+                &self.context,
                 &self.constant_buffer,
-                0,
                 D3D11_MAP_WRITE_DISCARD,
-                0,
-                Some(&mut mapped_cb),
             )?;
-            if mapped_cb.pData.is_null() {
-                self.context.Unmap(&self.constant_buffer, 0);
-                return Err(windows::core::Error::from(E_POINTER));
-            }
             let screen_size_data = [
                 screen_width as f32 / pixels_per_point,
                 screen_height as f32 / pixels_per_point,
                 0.0f32,
                 0.0f32,
             ];
-            // SAFETY: constant_buffer создан размером 16 байт (4 * f32), mapped_cb.pData не-null.
-            std::ptr::copy_nonoverlapping(
-                screen_size_data.as_ptr(),
-                mapped_cb.pData as *mut f32,
-                4,
-            );
-            self.context.Unmap(&self.constant_buffer, 0);
+            let src_bytes: &[u8] = bytemuck::cast_slice(&screen_size_data);
+            // SAFETY: `constant_buffer` is 16 bytes, matching `screen_size_data`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src_bytes.as_ptr(), mapped.data.as_ptr(), 16);
+            }
+        }
 
-            // 4. Настройка конвейера отрисовки Direct3D 11
+        // 4. Настройка конвейера отрисовки Direct3D 11 и последующий сброс привязок
+        // SAFETY: All bound D3D11 resources belong to `self.device` and match checked draw counts.
+        unsafe {
             let viewport = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
@@ -569,30 +596,21 @@ impl D3D11EguiPainter {
 
             for clipped in clipped_primitives {
                 if let Some(mesh) = drawable_mesh(clipped) {
-                    // Переводим логические координаты egui в физические пиксели D3D11
-                    let min_x = (clipped.clip_rect.min.x * pixels_per_point)
-                        .round()
-                        .max(0.0) as i32;
-                    let min_y = (clipped.clip_rect.min.y * pixels_per_point)
-                        .round()
-                        .max(0.0) as i32;
-                    let max_x = (clipped.clip_rect.max.x * pixels_per_point)
-                        .round()
-                        .min(screen_width as f32) as i32;
-                    let max_y = (clipped.clip_rect.max.y * pixels_per_point)
-                        .round()
-                        .min(screen_height as f32) as i32;
-
-                    if max_x > min_x && max_y > min_y {
-                        let scissor = RECT {
-                            left: min_x,
-                            top: min_y,
-                            right: max_x,
-                            bottom: max_y,
-                        };
+                    if let Some(scissor) = clip_rect_to_scissor(
+                        clipped.clip_rect,
+                        pixels_per_point,
+                        screen_width,
+                        screen_height,
+                    ) {
                         self.context.RSSetScissorRects(Some(&[scissor]));
 
-                        if let Some((_, srv)) = self.textures.get(&mesh.texture_id) {
+                        if let Some((_, srv, sampler_key)) = self.textures.get(&mesh.texture_id) {
+                            let sampler = self
+                                .samplers
+                                .get(sampler_key)
+                                .unwrap_or(&self.sampler_state);
+                            self.context
+                                .PSSetSamplers(0, Some(&[Some(sampler.clone())]));
                             self.context
                                 .PSSetShaderResources(0, Some(&[Some(srv.clone())]));
                             self.context.DrawIndexed(
@@ -608,13 +626,91 @@ impl D3D11EguiPainter {
                 }
             }
 
-            // Сброс привязок SRV
+            // Сброс привязок конвейера, чтобы не оставлять висячие ссылки в immediate context.
             let null_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
             self.context.PSSetShaderResources(0, Some(&null_srvs));
+            let null_samplers: [Option<ID3D11SamplerState>; 1] = [None];
+            self.context.PSSetSamplers(0, Some(&null_samplers));
+            let null_cb: [Option<ID3D11Buffer>; 1] = [None];
+            self.context.VSSetConstantBuffers(0, Some(&null_cb));
+            let null_vb: [Option<ID3D11Buffer>; 1] = [None];
+            let zero = 0u32;
+            self.context
+                .IASetVertexBuffers(0, 1, Some(&null_vb[0]), Some(&zero), Some(&zero));
+            self.context.IASetIndexBuffer(None, DXGI_FORMAT_R32_UINT, 0);
+            self.context.IASetInputLayout(None);
+            self.context.OMSetBlendState(None, None, 0xFFFFFFFF);
+            self.context.RSSetState(None);
         }
 
         Ok(())
     }
+}
+
+fn clip_rect_to_scissor(
+    clip_rect: egui::Rect,
+    pixels_per_point: f32,
+    screen_width: u32,
+    screen_height: u32,
+) -> Option<RECT> {
+    if !pixels_per_point.is_finite()
+        || pixels_per_point <= 0.0
+        || !clip_rect.min.x.is_finite()
+        || !clip_rect.min.y.is_finite()
+        || !clip_rect.max.x.is_finite()
+        || !clip_rect.max.y.is_finite()
+    {
+        return None;
+    }
+    let min_x = (clip_rect.min.x * pixels_per_point)
+        .round()
+        .clamp(0.0, screen_width as f32) as i32;
+    let min_y = (clip_rect.min.y * pixels_per_point)
+        .round()
+        .clamp(0.0, screen_height as f32) as i32;
+    let max_x = (clip_rect.max.x * pixels_per_point)
+        .round()
+        .clamp(0.0, screen_width as f32) as i32;
+    let max_y = (clip_rect.max.y * pixels_per_point)
+        .round()
+        .clamp(0.0, screen_height as f32) as i32;
+    (max_x > min_x && max_y > min_y).then_some(RECT {
+        left: min_x,
+        top: min_y,
+        right: max_x,
+        bottom: max_y,
+    })
+}
+
+fn create_sampler_state(
+    device: &ID3D11Device,
+    key: SamplerKey,
+) -> Result<ID3D11SamplerState, windows::core::Error> {
+    let filter = match key.filter {
+        egui::TextureFilter::Nearest => D3D11_FILTER_MIN_MAG_MIP_POINT,
+        egui::TextureFilter::Linear => D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    };
+    let address = match key.wrap {
+        egui::TextureWrapMode::ClampToEdge => D3D11_TEXTURE_ADDRESS_CLAMP,
+        egui::TextureWrapMode::Repeat => D3D11_TEXTURE_ADDRESS_WRAP,
+        egui::TextureWrapMode::MirroredRepeat => D3D11_TEXTURE_ADDRESS_MIRROR,
+    };
+    let sampler_desc = D3D11_SAMPLER_DESC {
+        Filter: filter,
+        AddressU: address,
+        AddressV: address,
+        AddressW: address,
+        ComparisonFunc: windows::Win32::Graphics::Direct3D11::D3D11_COMPARISON_NEVER,
+        MinLOD: 0.0,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    };
+    let mut sampler = None;
+    // SAFETY: `sampler_desc` contains valid D3D11 filter and addressing enums.
+    unsafe {
+        device.CreateSamplerState(&sampler_desc, Some(&mut sampler))?;
+    }
+    sampler.ok_or_else(|| windows::core::Error::from(E_POINTER))
 }
 
 /// Единый фильтр рисуемых мешей для подсчета размера, загрузки буферов и отрисовки:
@@ -661,7 +757,7 @@ fn create_dynamic_buffer(
     unsafe {
         device.CreateBuffer(&desc, None, Some(&mut buffer))?;
     }
-    buffer.ok_or_else(windows::core::Error::from_win32)
+    buffer.ok_or_else(|| windows::core::Error::from(E_POINTER))
 }
 
 fn fits_texture(origin: [usize; 2], size: [usize; 2], bounds: [u32; 2]) -> bool {
@@ -754,7 +850,7 @@ pub(crate) fn compile_hlsl_shader(
             }
             return Err(e);
         }
-        code.ok_or_else(windows::core::Error::from_win32)
+        code.ok_or_else(|| windows::core::Error::from(E_POINTER))
     }
 }
 
@@ -774,7 +870,7 @@ fn compile_vertex_shader_with_code(
     unsafe {
         device.CreateVertexShader(shader_bytes(&code)?, None, Some(&mut vs))?;
     }
-    let vs = vs.ok_or_else(windows::core::Error::from_win32)?;
+    let vs = vs.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
     Ok((vs, code))
 }
 
@@ -788,7 +884,7 @@ fn compile_pixel_shader(
     unsafe {
         device.CreatePixelShader(shader_bytes(&code)?, None, Some(&mut ps))?;
     }
-    ps.ok_or_else(windows::core::Error::from_win32)
+    ps.ok_or_else(|| windows::core::Error::from(E_POINTER))
 }
 
 #[cfg(test)]
@@ -875,5 +971,23 @@ mod tests {
         assert_eq!(vb_written, total_v);
         assert_eq!(ib_written, total_i);
         assert_eq!(draw_offsets, vec![(0, 0, 3, 3), (3, 3, 4, 6)]);
+    }
+
+    #[test]
+    fn clip_rect_to_scissor_rejects_non_finite_and_clamps() {
+        let valid = egui::Rect::from_min_max(egui::pos2(-10.0, 2.5), egui::pos2(100.0, 200.0));
+        let scissor = clip_rect_to_scissor(valid, 1.5, 120, 200).unwrap();
+        assert_eq!(scissor.left, 0);
+        assert_eq!(scissor.top, 4);
+        assert_eq!(scissor.right, 120);
+        assert_eq!(scissor.bottom, 200);
+
+        let nan_rect = egui::Rect::from_min_max(egui::pos2(f32::NAN, 0.0), egui::pos2(10.0, 10.0));
+        assert!(clip_rect_to_scissor(nan_rect, 1.0, 100, 100).is_none());
+        let inf_rect =
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(f32::INFINITY, 10.0));
+        assert!(clip_rect_to_scissor(inf_rect, 1.0, 100, 100).is_none());
+        assert!(clip_rect_to_scissor(valid, f32::NAN, 100, 100).is_none());
+        assert!(clip_rect_to_scissor(valid, 0.0, 100, 100).is_none());
     }
 }

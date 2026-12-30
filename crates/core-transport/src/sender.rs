@@ -18,8 +18,10 @@ use crate::pacer::{BurstSchedule, PacketPacer, BURST_TIME};
 pub const MAX_NACK_INDICES_PER_REQUEST: usize = 32;
 /// Минимальный интервал между повторными NACK для одного и того же кадра
 pub const DEFAULT_NACK_PER_FRAME_COOLDOWN: Duration = Duration::from_millis(4);
-/// Максимальное число повторно отправляемых пакетов на один кадр
+/// Максимальное число повторно отправляемых пакетов на один P-кадр
 pub const DEFAULT_NACK_MAX_PACKETS_PER_FRAME: usize = 64;
+/// Максимальное число повторно отправляемых пакетов на один ключевой кадр
+pub const DEFAULT_NACK_MAX_PACKETS_PER_KEYFRAME: usize = 128;
 /// Лимит скорости повторных передач NACK (пакетов в секунду)
 pub const DEFAULT_NACK_RATE_PER_SEC: f64 = 1_200.0;
 /// Начальная/пиковая емкость bucket-а для кратковременного всплеска NACK
@@ -134,8 +136,8 @@ pub fn sleep_until(deadline: Instant) {
 
     let remaining = deadline - now;
     #[cfg(windows)]
-    if remaining >= Duration::from_micros(500) {
-        let wait_dur = remaining.saturating_sub(Duration::from_micros(350));
+    if remaining >= Duration::from_micros(160) {
+        let wait_dur = remaining.saturating_sub(Duration::from_micros(80));
         if !wait_dur.is_zero()
             && !waitable_timer::sleep_duration(wait_dur)
             && remaining >= Duration::from_millis(2)
@@ -155,7 +157,7 @@ pub fn sleep_until(deadline: Instant) {
             break;
         }
         let left = deadline - now;
-        if left > Duration::from_micros(100) {
+        if left > Duration::from_micros(250) {
             std::thread::yield_now();
         } else {
             std::hint::spin_loop();
@@ -243,6 +245,7 @@ struct NackRetransmitState {
     tokens: f64,
     last_refill: Instant,
     indices_scratch: Vec<u16>,
+    matched_scratch: Vec<(u16, Option<Instant>)>,
     packets_scratch: Vec<Vec<u8>>,
 }
 
@@ -252,6 +255,7 @@ impl NackRetransmitState {
             tokens: config.burst_capacity.max(0.0),
             last_refill: Instant::now(),
             indices_scratch: Vec::with_capacity(MAX_NACK_INDICES_PER_REQUEST),
+            matched_scratch: Vec::with_capacity(MAX_NACK_INDICES_PER_REQUEST),
             packets_scratch: Vec::with_capacity(MAX_NACK_INDICES_PER_REQUEST),
             config,
         }
@@ -371,14 +375,8 @@ impl<S: Datagram> PacedSender<S> {
         if !active() {
             return Err((0, std::io::ErrorKind::Interrupted.into()));
         }
-        {
-            let mut nb = self.nack_buffer.lock();
-            nb.begin_frame(frame_id);
-            for (idx, pkt) in packets.iter().enumerate() {
-                nb.buffer_packet_slice(frame_id, idx as u16, pkt);
-            }
-        }
-        let result = self.send_batches(frame_id, packets, target, None, active);
+        self.nack_buffer.lock().begin_frame(frame_id);
+        let result = self.send_batches(frame_id, packets, target, None, true, active);
         if result.is_err() {
             self.nack_buffer.lock().discard(frame_id);
         }
@@ -391,6 +389,7 @@ impl<S: Datagram> PacedSender<S> {
         packets: &[Vec<u8>],
         target: SocketAddr,
         repair_cap: Option<usize>,
+        record_in_nack: bool,
         active: impl Fn() -> bool,
     ) -> Result<usize, (usize, std::io::Error)> {
         let repairs = repair_cap.is_some();
@@ -412,11 +411,22 @@ impl<S: Datagram> PacedSender<S> {
         let start = Instant::now();
         let mut deadline = start;
         let mut sent = 0;
+        let mut buffered_up_to = 0;
         let mut previous = start;
         while sent < packets.len() {
             sleep_until(deadline);
             if !active() {
                 return Err((sent, std::io::ErrorKind::Interrupted.into()));
+            }
+            if record_in_nack {
+                let burst_end = (sent + schedule.burst_size).min(packets.len());
+                if burst_end > buffered_up_to {
+                    let mut nb = self.nack_buffer.lock();
+                    for (offset, packet) in packets[buffered_up_to..burst_end].iter().enumerate() {
+                        nb.buffer_packet_slice(frame_id, (buffered_up_to + offset) as u16, packet);
+                    }
+                    buffered_up_to = burst_end;
+                }
             }
             let opened = Instant::now();
             let first = sent;
@@ -505,20 +515,21 @@ impl<S: Datagram> PacedSender<S> {
 
         let mut nb = self.nack_buffer.lock();
         let now = Instant::now();
-        let Some(budget) = nb.budget(frame_id, now) else {
+        let Some((budget, is_keyframe)) = nb.budget_with_kind(frame_id, now) else {
             state.tokens -= 1.0;
             tracing::trace!(frame_id, "repair history miss");
             return 0;
         };
-        if budget.last.is_some_and(|last| {
-            now.saturating_duration_since(last) < state.config.per_frame_cooldown
-        }) {
-            return 0;
-        }
-        let remaining_frame_budget = state
-            .config
-            .max_packets_per_frame
-            .saturating_sub(budget.sent);
+        let max_packets_for_frame = if is_keyframe {
+            state
+                .config
+                .max_packets_per_frame
+                .saturating_mul(2)
+                .min(core_protocol::MAX_PACKETS_PER_FRAME)
+        } else {
+            state.config.max_packets_per_frame
+        };
+        let remaining_frame_budget = max_packets_for_frame.saturating_sub(budget.sent);
         let pressure = self.bounded && self.socket.outbound_delay() >= Duration::from_millis(60);
         let allowed_count = MAX_NACK_INDICES_PER_REQUEST
             .min(if pressure {
@@ -532,7 +543,7 @@ impl<S: Datagram> PacedSender<S> {
             return 0;
         }
 
-        // Стековый bitset для O(1) дедупликации и отсечения невалидных индексов без аллокаций
+        // Стековый bitset для O(1) дедупликации, отсечения невалидных индексов и покадрового cooldown по индексу
         let mut seen = [0u64; core_protocol::MAX_PACKETS_PER_FRAME.div_ceil(64)];
         state.indices_scratch.clear();
         for &idx in missing_indices
@@ -547,6 +558,9 @@ impl<S: Datagram> PacedSender<S> {
             let bit = 1u64 << (idx_usize & 63);
             if (seen[word] & bit) == 0 {
                 seen[word] |= bit;
+                if budget.in_cooldown(idx, now, state.config.per_frame_cooldown) {
+                    continue;
+                }
                 state.indices_scratch.push(idx);
                 if state.indices_scratch.len() >= allowed_count {
                     break;
@@ -562,32 +576,40 @@ impl<S: Datagram> PacedSender<S> {
         let copied_count = {
             let state_ref = &mut *state;
             let indices = &state_ref.indices_scratch;
+            let matched = &mut state_ref.matched_scratch;
             let scratch = &mut state_ref.packets_scratch;
+            matched.clear();
             let mut count = 0usize;
 
-            nb.visit_at(frame_id, indices, now, |pkt| {
+            nb.visit_indexed_at(frame_id, indices, now, |idx, pkt| {
                 if count == scratch.len() {
                     scratch.push(Vec::with_capacity(pkt.len().max(1440)));
                 }
                 let dst = &mut scratch[count];
                 dst.clear();
                 dst.extend_from_slice(pkt);
+                matched.push((idx, None));
                 count += 1;
             });
             count
         };
 
-        state.tokens = (state.tokens - copied_count.max(1) as f64).max(0.0);
         if copied_count == 0 {
+            state.tokens = (state.tokens - 1.0).max(0.0);
             return 0;
         }
+        state.tokens = (state.tokens - copied_count as f64).max(0.0);
         if let Some(budget) = nb.budget(frame_id, now) {
-            budget.last = Some(now);
+            for (idx, previous) in &mut state.matched_scratch[..copied_count] {
+                *previous = budget.last_for(*idx);
+                budget.mark_sent(*idx, now);
+            }
             budget.sent += copied_count;
         }
         drop(nb);
 
         let packets = std::mem::take(&mut state.packets_scratch);
+        let matched = std::mem::take(&mut state.matched_scratch);
         drop(state);
         tracing::trace!(
             frame_id,
@@ -616,13 +638,23 @@ impl<S: Datagram> PacedSender<S> {
                 &packets[..copied_count],
                 target_addr,
                 Some(cap),
+                false,
                 valid,
             )
             .unwrap_or_else(|(sent, error)| {
                 tracing::debug!(frame_id, sent, %error, "repair interrupted");
                 sent
             });
-        self.nack_state.lock().packets_scratch = packets;
+        let mut state = self.nack_state.lock();
+        if sent < copied_count {
+            let unsent = &matched[sent..copied_count];
+            if let Some(budget) = self.nack_buffer.lock().budget(frame_id, Instant::now()) {
+                budget.rollback_unsent(unsent);
+            }
+            state.tokens = (state.tokens + unsent.len() as f64).min(state.config.burst_capacity);
+        }
+        state.packets_scratch = packets;
+        state.matched_scratch = matched;
         sent
     }
 }
@@ -843,5 +875,91 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
         assert_eq!(fatal_attempts, 1);
+    }
+
+    #[test]
+    fn disjoint_nack_batch_bypasses_per_index_cooldown_and_keyframe_gets_double_budget() {
+        let target = "127.0.0.1:42".parse().unwrap();
+        let probe = Arc::new(Probe {
+            calls: AtomicU32::new(0),
+            fail_at: u32::MAX,
+            pressure: false,
+        });
+        let config = NackRateLimitConfig {
+            per_frame_cooldown: Duration::from_millis(50),
+            max_packets_per_frame: DEFAULT_NACK_MAX_PACKETS_PER_FRAME,
+            rate_per_sec: 1000.0,
+            burst_capacity: 256.0,
+        };
+        let sender = PacedSender::with_nack_rate_limit(
+            probe,
+            PacketPacer::default(),
+            Arc::new(Mutex::new(NackBuffer::new())),
+            144,
+            config,
+        );
+
+        let kf_pkts =
+            core_protocol::FramePacketizer::packetize_to_datagrams(1, 10, 100, true, &[7; 140], 1);
+        sender.send_frame_packets(10, &kf_pkts, target).unwrap();
+
+        let batch1: Vec<u16> = (0..32).collect();
+        let batch2: Vec<u16> = (32..64).collect();
+        let batch3: Vec<u16> = (64..96).collect();
+        let batch4: Vec<u16> = (96..128).collect();
+        let batch5: Vec<u16> = (128..140).collect();
+
+        assert_eq!(sender.handle_nack_retransmit(10, &batch1, target), 32);
+        // Repeating the same indices is blocked by per-index cooldown
+        assert_eq!(sender.handle_nack_retransmit(10, &[0, 1, 2], target), 0);
+        // Disjoint batches for the same keyframe succeed immediately up to 128 packets
+        assert_eq!(sender.handle_nack_retransmit(10, &batch2, target), 32);
+        assert_eq!(sender.handle_nack_retransmit(10, &batch3, target), 32);
+        assert_eq!(sender.handle_nack_retransmit(10, &batch4, target), 32);
+        assert_eq!(sender.handle_nack_retransmit(10, &batch5, target), 0);
+
+        // P-frame remains capped at 64 retransmitted packets
+        let p_pkts =
+            core_protocol::FramePacketizer::packetize_to_datagrams(1, 11, 200, false, &[8; 80], 1);
+        sender.send_frame_packets(11, &p_pkts, target).unwrap();
+        assert_eq!(sender.handle_nack_retransmit(11, &batch1, target), 32);
+        assert_eq!(sender.handle_nack_retransmit(11, &batch2, target), 32);
+        assert_eq!(sender.handle_nack_retransmit(11, &batch3, target), 0);
+    }
+
+    #[test]
+    fn failed_retransmit_refunds_unsent_tokens_and_frame_budget() {
+        let target = "127.0.0.1:42".parse().unwrap();
+        let probe = Arc::new(Probe {
+            calls: AtomicU32::new(0),
+            fail_at: 34, // fail on 3rd packet of retransmit after 32 initial sends
+            pressure: false,
+        });
+        let config = NackRateLimitConfig {
+            per_frame_cooldown: Duration::from_millis(50),
+            max_packets_per_frame: 10,
+            rate_per_sec: 0.0,
+            burst_capacity: 10.0,
+        };
+        let sender = PacedSender::with_nack_rate_limit(
+            probe,
+            PacketPacer::default(),
+            Arc::new(Mutex::new(NackBuffer::new())),
+            144,
+            config,
+        );
+        let pkts = vec![vec![0; 1240]; 32];
+        sender.send_frame_packets(5, &pkts, target).unwrap();
+
+        let sent = sender.handle_nack_retransmit(5, &[0, 1, 2, 3, 4], target);
+        assert_eq!(sent, 2);
+        let tokens = sender.nack_state.lock().tokens;
+        assert!((tokens - 8.0).abs() < f64::EPSILON);
+        let nb = sender.nack_buffer();
+        let mut guard = nb.lock();
+        let budget = guard.budget(5, Instant::now()).unwrap();
+        assert_eq!(budget.sent, 2);
+        assert!(!budget.in_cooldown(2, Instant::now(), config.per_frame_cooldown));
+        assert!(budget.in_cooldown(0, Instant::now(), config.per_frame_cooldown));
     }
 }

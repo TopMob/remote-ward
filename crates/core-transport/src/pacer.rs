@@ -202,4 +202,23 @@ mod tests {
         let nan_pacer = PacketPacer::new(f32::NAN);
         assert!(nan_pacer.pacing_window(60) > Duration::ZERO);
     }
+
+    #[test]
+    fn bounded_schedule_splits_large_idr_at_high_fps() {
+        for fps in [120u32, 144u32] {
+            let schedule = PacketPacer::default()
+                .calculate_burst_schedule(300, fps)
+                .bounded(300, 1264, usize::MAX);
+            assert!(
+                schedule.burst_count >= 16,
+                "expected >= 16 bursts at {fps} FPS, got {}",
+                schedule.burst_count
+            );
+            assert!(schedule.burst_size * 1264 <= BURST_BYTES);
+            assert_eq!(
+                schedule.next(schedule.burst_size, Duration::ZERO, true),
+                BURST_GAP.max(schedule.deadline_offset(1))
+            );
+        }
+    }
 }

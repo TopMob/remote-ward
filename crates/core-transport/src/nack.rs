@@ -35,8 +35,56 @@ pub struct BufferedPacket {
 
 #[derive(Default)]
 pub(crate) struct FrameBudget {
-    pub last: Option<Instant>,
     pub sent: usize,
+    last_sent: Vec<(u16, Instant)>,
+}
+
+impl FrameBudget {
+    pub(crate) fn clear(&mut self) {
+        self.sent = 0;
+        self.last_sent.clear();
+    }
+
+    pub(crate) fn last_for(&self, index: u16) -> Option<Instant> {
+        self.last_sent
+            .iter()
+            .find(|(idx, _)| *idx == index)
+            .map(|(_, at)| *at)
+    }
+
+    pub(crate) fn in_cooldown(&self, index: u16, now: Instant, cooldown: Duration) -> bool {
+        self.last_for(index)
+            .is_some_and(|last| now.saturating_duration_since(last) < cooldown)
+    }
+
+    pub(crate) fn mark_sent(&mut self, index: u16, now: Instant) {
+        if let Some((_, at)) = self.last_sent.iter_mut().find(|(idx, _)| *idx == index) {
+            *at = now;
+        } else {
+            self.last_sent.push((index, now));
+        }
+    }
+
+    pub(crate) fn rollback_unsent(&mut self, unsent: &[(u16, Option<Instant>)]) {
+        self.sent = self.sent.saturating_sub(unsent.len());
+        for &(index, previous) in unsent {
+            if let Some(prev) = previous {
+                if let Some((_, at)) = self.last_sent.iter_mut().find(|(idx, _)| *idx == index) {
+                    *at = prev;
+                } else {
+                    self.last_sent.push((index, prev));
+                }
+            } else if let Some(pos) = self.last_sent.iter().position(|(idx, _)| *idx == index) {
+                self.last_sent.swap_remove(pos);
+            }
+        }
+    }
+}
+
+struct PacketEntry {
+    packet_index: u16,
+    offset: usize,
+    len: usize,
 }
 
 struct NackFrameSlot {
@@ -44,9 +92,11 @@ struct NackFrameSlot {
     allocated: usize,
     budget: FrameBudget,
     frame_id: u32,
+    is_keyframe: bool,
     packet_count: usize,
     overflow_logged: bool,
-    packets: Vec<BufferedPacket>,
+    slab: Vec<u8>,
+    entries: Vec<PacketEntry>,
 }
 
 /// Кольцевой буфер отправленных пакетов на серверной стороне.
@@ -92,12 +142,20 @@ impl NackBuffer {
         }
     }
     pub(crate) fn budget(&mut self, frame_id: u32, now: Instant) -> Option<&mut FrameBudget> {
+        self.budget_with_kind(frame_id, now)
+            .map(|(budget, _)| budget)
+    }
+    pub(crate) fn budget_with_kind(
+        &mut self,
+        frame_id: u32,
+        now: Instant,
+    ) -> Option<(&mut FrameBudget, bool)> {
         self.prune(now);
         self.frames
             .iter_mut()
             .rev()
             .find(|f| f.frame_id == frame_id)
-            .map(|f| &mut f.budget)
+            .map(|f| (&mut f.budget, f.is_keyframe))
     }
     fn prune(&mut self, now: Instant) {
         while self
@@ -121,9 +179,11 @@ impl NackBuffer {
             if let Some(mut recycled) = self.frames.pop_front() {
                 recycled.frame_id = frame_id;
                 recycled.created = now;
-                recycled.budget = FrameBudget::default();
+                recycled.budget.clear();
+                recycled.is_keyframe = false;
                 recycled.packet_count = 0;
                 recycled.overflow_logged = false;
+                recycled.slab.clear();
                 self.frames.push_back(recycled);
                 return;
             }
@@ -133,13 +193,15 @@ impl NackBuffer {
             created: now,
             allocated: 0,
             budget: FrameBudget::default(),
+            is_keyframe: false,
             packet_count: 0,
             overflow_logged: false,
-            packets: Vec::with_capacity(32),
+            slab: Vec::new(),
+            entries: Vec::with_capacity(32),
         });
     }
 
-    /// Записать срез датаграммы в буфер кадра без лишних аллокаций, помечая копию флагом RETRANSMIT
+    /// Записать срез датаграммы в единый slab буфера кадра, помечая копию флагом RETRANSMIT
     pub fn buffer_packet_slice(&mut self, frame_id: u32, packet_index: u16, datagram: &[u8]) {
         if datagram.len() > MAX_DATAGRAM {
             return;
@@ -168,31 +230,41 @@ impl NackBuffer {
             return;
         }
 
-        if slot.packet_count == slot.packets.len() {
-            slot.packets.push(BufferedPacket {
-                packet_index,
-                datagram: Vec::new(),
-            });
-        }
-        let target_pkt = &mut slot.packets[slot.packet_count];
-        target_pkt.packet_index = packet_index;
-        if target_pkt.datagram.capacity() < datagram.len() {
-            let previous = target_pkt.datagram.capacity();
-            target_pkt.datagram = Vec::with_capacity(datagram.len().max(1440));
-            let growth = target_pkt.datagram.capacity() - previous;
+        let offset = slot.slab.len();
+        let needed = offset + datagram.len();
+        if needed > slot.slab.capacity() {
+            let previous = slot.slab.capacity();
+            let target = if previous < 256 * 1024 {
+                previous.saturating_mul(2).max(needed).max(1440)
+            } else {
+                needed.max(previous.saturating_add(256 * 1024))
+            };
+            slot.slab.reserve_exact(target - offset);
+            let growth = slot.slab.capacity() - previous;
             self.allocated += growth;
             slot.allocated += growth;
         }
-        target_pkt.datagram.clear();
-        target_pkt.datagram.extend_from_slice(datagram);
+        slot.slab.extend_from_slice(datagram);
 
-        if target_pkt.datagram.len() >= core_protocol::DatagramHeader::SIZE {
+        if datagram.len() >= core_protocol::DatagramHeader::SIZE {
             let hdr: &mut core_protocol::DatagramHeader = bytemuck::from_bytes_mut(
-                &mut target_pkt.datagram[..core_protocol::DatagramHeader::SIZE],
+                &mut slot.slab[offset..offset + core_protocol::DatagramHeader::SIZE],
             );
             if hdr.get_magic() == core_protocol::PROTOCOL_MAGIC {
+                slot.is_keyframe |= hdr.is_keyframe();
                 hdr.flags |= core_protocol::flags::RETRANSMIT;
             }
+        }
+
+        let entry = PacketEntry {
+            packet_index,
+            offset,
+            len: datagram.len(),
+        };
+        if slot.packet_count == slot.entries.len() {
+            slot.entries.push(entry);
+        } else {
+            slot.entries[slot.packet_count] = entry;
         }
 
         slot.packet_count += 1;
@@ -236,14 +308,24 @@ impl NackBuffer {
         now: Instant,
         mut f: impl FnMut(&[u8]),
     ) -> usize {
+        self.visit_indexed_at(frame_id, missing_indices, now, |_, pkt| f(pkt))
+    }
+
+    pub(crate) fn visit_indexed_at(
+        &self,
+        frame_id: u32,
+        missing_indices: &[u16],
+        now: Instant,
+        mut f: impl FnMut(u16, &[u8]),
+    ) -> usize {
         let mut sent = 0usize;
         if let Some(slot) = self.frames.iter().rev().find(|slot| {
             slot.frame_id == frame_id && now.saturating_duration_since(slot.created) < HISTORY_TTL
         }) {
-            let active = &slot.packets[..slot.packet_count];
+            let active = &slot.entries[..slot.packet_count];
             for &idx in missing_indices {
-                if let Some(pkt) = active.get(idx as usize).filter(|p| p.packet_index == idx) {
-                    f(&pkt.datagram);
+                if let Some(entry) = active.get(idx as usize).filter(|e| e.packet_index == idx) {
+                    f(idx, &slot.slab[entry.offset..entry.offset + entry.len]);
                     sent += 1;
                 }
             }
@@ -390,8 +472,43 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[0], vec![10u8; 8]);
         assert_eq!(found[1], vec![20u8; 8]);
-        // Слот сохранил выделенный вектор на 5 пакетов
-        assert_eq!(buffer.frames.back().unwrap().packets.len(), 5);
+        // Слот сохранил выделенные буферы slab и метаданных на 5 пакетов
+        assert_eq!(buffer.frames.back().unwrap().entries.len(), 5);
+        assert!(buffer.frames.back().unwrap().slab.capacity() >= 40);
+    }
+
+    #[test]
+    fn frame_budget_tracks_cooldown_per_index_and_rolls_back_unsent() {
+        let now = Instant::now();
+        let cooldown = Duration::from_millis(4);
+        let mut buffer = NackBuffer::new();
+        buffer.begin_frame_at(9, now);
+        let header = core_protocol::DatagramHeader::new(
+            1,
+            core_protocol::ChannelId::Video,
+            core_protocol::flags::KEYFRAME,
+            9,
+            0,
+            1,
+            100,
+            2,
+        );
+        let mut pkt = Vec::from(header.as_bytes());
+        pkt.extend_from_slice(&[7, 8]);
+        buffer.buffer_packet_slice(9, 0, &pkt);
+
+        let (budget, is_keyframe) = buffer.budget_with_kind(9, now).unwrap();
+        assert!(is_keyframe);
+        let prev0 = budget.last_for(0);
+        budget.mark_sent(0, now);
+        budget.sent += 1;
+        assert!(budget.in_cooldown(0, now + Duration::from_millis(2), cooldown));
+        assert!(!budget.in_cooldown(1, now + Duration::from_millis(2), cooldown));
+        assert!(!budget.in_cooldown(0, now + cooldown, cooldown));
+
+        budget.rollback_unsent(&[(0, prev0)]);
+        assert_eq!(budget.sent, 0);
+        assert!(!budget.in_cooldown(0, now, cooldown));
     }
 
     #[test]

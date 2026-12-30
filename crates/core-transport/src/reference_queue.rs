@@ -51,18 +51,28 @@ impl<T> ReferenceQueue<T> {
         self.frames.clear();
         self.waiting = true;
     }
+    pub fn is_waiting(&self) -> bool {
+        self.waiting
+    }
 }
 
 #[test]
 fn partial_send_discards_dependents_but_preserves_new_idr() {
     let mut q = ReferenceQueue::new(4);
     q.push(1, false, |_| {});
+    assert!(!q.is_waiting());
     assert!(q.invalidate_chain(|_| false, |x| assert_eq!(x, 1)));
+    assert!(q.is_waiting());
     assert!(!q.invalidate_chain(|_| false, |_| unreachable!()));
     q.push(2, false, |x| assert_eq!(x, 2));
+    assert!(q.is_waiting());
     q.push(3, true, |_| {});
+    assert!(!q.is_waiting());
     assert!(!q.invalidate_chain(|x| *x == 3, |_| unreachable!()));
     assert_eq!(q.pop_front(), Some(3));
+    q.clear();
+    assert!(q.is_waiting());
+    assert_eq!(q.pop_front(), None);
 }
 
 #[test]

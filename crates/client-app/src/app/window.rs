@@ -1210,6 +1210,7 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                                         return;
                                     }
                                     self.frames_rendered += 1;
+                                    session.metrics.presented_gap.record(self.last_hud_present);
                                     session.metrics.presented.fetch_add(1, Ordering::Relaxed);
                                     if !session.recovery.has_presented() {
                                         let now = Instant::now();
@@ -1258,6 +1259,12 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                             }
                         }
                         Some(crate::renderer::PresentOutcome::StillDrawing) => {
+                            if let Some(session) = self.session.as_ref().filter(|_| drew_frame) {
+                                session
+                                    .metrics
+                                    .video_present_busy
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
                             self.needs_redraw = true;
                             event_loop.set_control_flow(ControlFlow::WaitUntil(
                                 Instant::now() + Duration::from_millis(4),

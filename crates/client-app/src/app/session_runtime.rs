@@ -2038,9 +2038,11 @@ pub(super) async fn spawn_streaming_pipeline(
                                 previous_complete = Some(fid);
                             }
                             reads.assembled += 1;
+                            let assembled_at = Instant::now();
+                            rx_metrics.assembled_gap.record(assembled_at);
                             window.complete(
                                 assembled_frame.timestamp_us,
-                                Instant::now(),
+                                assembled_at,
                                 assembled_frame.data.len(),
                             );
                             tracing::trace!(

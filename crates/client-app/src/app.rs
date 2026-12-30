@@ -159,6 +159,9 @@ struct VideoMetrics {
     last_idr_request: parking_lot::Mutex<Option<Instant>>,
     kbps: AtomicU32,
     presented: AtomicU32,
+    assembled_gap: bench::FrameGap,
+    presented_gap: bench::FrameGap,
+    video_present_busy: AtomicU32,
     decode_us: AtomicU32,
     render_us: AtomicU32,
 }
@@ -194,6 +197,7 @@ fn kbps_for_bytes(bytes: u64, elapsed: Duration) -> u32 {
 }
 
 pub struct DecodedFrameQueue {
+    gap: bench::FrameGap,
     age: bench::QueueAge,
     decoded: AtomicU32,
     evicted: AtomicU32,
@@ -207,6 +211,7 @@ impl DecodedFrameQueue {
     fn new(capacity: usize, buf_pool_tx: crossbeam_channel::Sender<Vec<u8>>) -> Self {
         Self {
             age: bench::QueueAge::new(),
+            gap: bench::FrameGap::default(),
             decoded: AtomicU32::new(0),
             evicted: AtomicU32::new(0),
             proxy: Default::default(),
@@ -218,6 +223,7 @@ impl DecodedFrameQueue {
 
     fn push(&self, frame: StreamFrame) {
         let mut q = self.inner.lock();
+        self.gap.record(frame.queued_at);
         self.decoded.fetch_add(1, Ordering::Relaxed);
         while q.len() >= self.capacity {
             if let Some(evicted) = q.pop_front() {

@@ -26,6 +26,39 @@ impl Timings {
     }
 }
 
+pub(super) struct FrameGap {
+    start: Option<Instant>,
+    previous: AtomicU64,
+    max: AtomicU64,
+}
+
+impl Default for FrameGap {
+    fn default() -> Self {
+        Self {
+            start: std::env::var_os("REMOTE_WARD_BENCH_DIR").map(|_| Instant::now()),
+            previous: AtomicU64::default(),
+            max: AtomicU64::default(),
+        }
+    }
+}
+
+impl FrameGap {
+    pub fn record(&self, now: Instant) {
+        if let Some(start) = self.start {
+            let at = now.saturating_duration_since(start).as_micros() as u64 + 1;
+            let previous = self.previous.swap(at, Ordering::Relaxed);
+            if previous != 0 {
+                self.max
+                    .fetch_max(at.saturating_sub(previous) + 1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn take(&self) -> Option<u64> {
+        self.max.swap(0, Ordering::Relaxed).checked_sub(1)
+    }
+}
+
 pub(super) struct QueueAge {
     enabled: bool,
     max_us: AtomicU64,
@@ -72,6 +105,10 @@ pub(super) struct Sample {
     pub jitter_us: u32,
     pub nack_sent: u32,
     pub nack_indices_sent: u32,
+    pub assembled_gap_max_us: Option<u64>,
+    pub decoded_gap_max_us: Option<u64>,
+    pub presented_gap_max_us: Option<u64>,
+    pub video_present_busy: u32,
     pub raw_max_us: Option<u64>,
     pub decoded_max_us: Option<u64>,
     pub codec: Option<VideoCodec>,
@@ -121,6 +158,10 @@ impl Sample {
             jitter_us: (n.jitter_ms * 1000.).round() as u32,
             nack_sent: 0,
             nack_indices_sent: 0,
+            assembled_gap_max_us: metrics.assembled_gap.take(),
+            decoded_gap_max_us: decoded.gap.take(),
+            presented_gap_max_us: metrics.presented_gap.take(),
+            video_present_busy: metrics.video_present_busy.swap(0, Ordering::Relaxed),
             raw_max_us: raw.age.take(),
             decoded_max_us: decoded.age.take(),
             codec: n.codec,
@@ -192,6 +233,23 @@ pub(super) fn start() -> Option<std::sync::mpsc::SyncSender<Sample>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn benchmark_gaps_keep_the_previous_frame_across_windows() {
+        let start = Instant::now();
+        let gap = FrameGap {
+            start: Some(start),
+            ..Default::default()
+        };
+        gap.record(start);
+        assert_eq!(gap.take(), None);
+        gap.record(start + Duration::from_micros(33_333));
+        gap.record(start + Duration::from_micros(50_000));
+        assert_eq!(gap.take(), Some(33_333));
+        assert_eq!(gap.take(), None);
+        gap.record(start + Duration::from_micros(66_667));
+        assert_eq!(gap.take(), Some(16_667));
+    }
 
     #[test]
     fn benchmark_window_is_local_and_resets() {

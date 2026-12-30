@@ -467,17 +467,13 @@ fn validate_client_hello(hello: &ClientHello) -> Result<(), &'static str> {
 impl ControlMessage {
     pub fn stream_request(hello: ClientHello, video_kbps: u32, size: StreamSize) -> Self {
         if size != StreamSize::Native {
-            return Self::ClientHelloWithSize {
+            Self::ClientHelloWithSize {
                 hello,
                 video_kbps,
                 size,
-            };
-        }
-        // Keep the original handshake for rates supported by legacy peers.
-        if hello.target_fps < 30 || !(10_000..=60_000).contains(&video_kbps) {
-            Self::ClientHelloWithRate { hello, video_kbps }
+            }
         } else {
-            Self::ClientHello(hello)
+            Self::ClientHelloWithRate { hello, video_kbps }
         }
     }
 
@@ -949,31 +945,49 @@ mod tests {
     }
 
     #[test]
-    fn stream_request_preserves_legacy_wire_format_and_low_rates() {
-        for mbps in [1, 2, 5, 8, 10, 60, 100] {
+    fn stream_request_always_sends_exact_video_rate_for_native() {
+        for mbps in [1, 2, 5, 8, 10, 25, 60, 100] {
             for target_fps in [15, 30, 60, 120, 144] {
                 let hello = ClientHello {
                     target_fps,
                     ..Default::default()
                 };
                 let rate = crate::video_kbps(mbps);
-                let msg = ControlMessage::stream_request(hello.clone(), rate, StreamSize::Native);
+                let msg = ControlMessage::stream_request(hello, rate, StreamSize::Native);
                 let bytes = msg.to_packet().unwrap();
+                assert_eq!(bytes[1..5], 13u32.to_le_bytes());
                 let decoded = ControlMessage::from_packet(&bytes).unwrap();
                 assert_eq!(decoded.session_id(), None);
-                if target_fps >= 30 && (10..=60).contains(&mbps) {
-                    assert_eq!(
-                        bytes,
-                        ControlMessage::ClientHello(hello).to_packet().unwrap()
-                    );
-                } else {
-                    assert!(
-                        matches!(decoded, ControlMessage::ClientHelloWithRate {hello, video_kbps}
-                        if hello.target_fps == target_fps && video_kbps == mbps * 1000)
-                    );
-                }
+                assert!(decoded.validate().is_ok());
+                assert!(matches!(
+                    decoded,
+                    ControlMessage::ClientHelloWithRate { hello, video_kbps }
+                        if hello.target_fps == target_fps && video_kbps == rate
+                ));
             }
         }
+    }
+
+    #[test]
+    fn legacy_client_hello_discriminant_and_decode_compat() {
+        let hello = ClientHello {
+            client_token: 42,
+            target_fps: 60,
+            ..Default::default()
+        };
+        let packet = ControlMessage::ClientHello(hello).to_packet().unwrap();
+        assert_eq!(packet[0], crate::packet::MSG_TYPE_CONTROL);
+        assert_eq!(packet[1..5], 0u32.to_le_bytes());
+        let decoded = ControlMessage::from_packet(&packet).unwrap();
+        assert_eq!(decoded.session_id(), None);
+        assert!(decoded.validate().is_ok());
+        assert!(matches!(
+            decoded,
+            ControlMessage::ClientHello(h)
+                if h.client_token == 42
+                    && h.protocol_version == u32::from(crate::PROTOCOL_VERSION)
+                    && h.target_fps == 60
+        ));
     }
 
     #[test]

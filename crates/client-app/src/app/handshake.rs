@@ -181,16 +181,6 @@ impl<S: Channel> Handshake<'_, S> {
             }
             match result {
                 Some(Ok(Ok(true))) => {
-                    if matches!(request, ControlMessage::ClientHello(_)) {
-                        let settings = ControlMessage::ChangeStreamSettings {
-                            session_id: sid,
-                            target_bitrate_kbps: self.rate,
-                            target_fps: reply.target_fps,
-                        };
-                        if let Ok(bytes) = settings.to_packet() {
-                            let _ = self.socket.send_to(&bytes, self.host).await;
-                        }
-                    }
                     return Ok((reply, worker));
                 }
                 Some(Ok(Ok(false))) | Some(Err(_)) | Some(Ok(Err(_))) => {
@@ -392,7 +382,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_settings_only_follow_decoder_readiness() {
+    async fn native_mid_rate_sends_exact_bitrate_without_followup_change() {
         let (client, host) = pair().await;
         let handshake = Handshake {
             socket: &client,
@@ -405,17 +395,16 @@ mod tests {
         let server = async {
             assert!(matches!(
                 receive(&host).await,
-                ControlMessage::ClientHello(_)
-            ));
-            reply(&host, 15, H264).await;
-            assert!(matches!(
-                receive(&host).await,
-                ControlMessage::ChangeStreamSettings {
-                    session_id: 15,
-                    target_bitrate_kbps: 25000,
-                    target_fps: 60
+                ControlMessage::ClientHelloWithRate {
+                    video_kbps: 25000,
+                    ..
                 }
             ));
+            reply(&host, 15, H264).await;
+            let mut extra = [0u8; 64];
+            assert!(timeout(Duration::from_millis(100), host.recv(&mut extra))
+                .await
+                .is_err());
         };
         let (result, ()) = tokio::join!(
             handshake.negotiate(offer(), |_| Ok(((), ready(true)))),
@@ -611,7 +600,10 @@ mod tests {
         let server = async {
             assert!(matches!(
                 receive(&host).await,
-                ControlMessage::ClientHello(_)
+                ControlMessage::ClientHelloWithRate {
+                    video_kbps: 25000,
+                    ..
+                }
             ));
             reply(&host, 16, H264).await;
             assert!(matches!(

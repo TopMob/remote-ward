@@ -5,6 +5,7 @@ use core_transport::congestion::DelaySignal;
 
 const CONTROL_PLAIN_BUF: usize = 1 + core_protocol::MAX_CONTROL_PACKET_SIZE as usize;
 const CONTROL_WIRE_BUF: usize = CONTROL_PLAIN_BUF + 24;
+const CLIENT_KEYFRAME_COOLDOWN: Duration = Duration::from_millis(250);
 
 fn is_local_lan_ip(ip: std::net::IpAddr) -> bool {
     if ip.is_loopback() {
@@ -95,6 +96,173 @@ impl AutomaticRefresh {
         }
         false
     }
+}
+
+#[derive(Default)]
+struct ClientKeyframeCooldown {
+    last: Option<(u64, Instant)>,
+}
+
+impl ClientKeyframeCooldown {
+    fn allow(&mut self, sid: u64, now: Instant) -> bool {
+        if sid == 0 {
+            return false;
+        }
+        if self.last.is_some_and(|(previous, at)| {
+            previous == sid && now.saturating_duration_since(at) < CLIENT_KEYFRAME_COOLDOWN
+        }) {
+            return false;
+        }
+        self.last = Some((sid, now));
+        true
+    }
+}
+
+fn handle_client_keyframe_request(
+    cooldown: &mut ClientKeyframeCooldown,
+    automatic_refresh: &mut AutomaticRefresh,
+    state: &ServerState,
+    active_sid: u64,
+    now: Instant,
+) -> bool {
+    if !cooldown.allow(active_sid, now) {
+        return false;
+    }
+    automatic_refresh.requested(active_sid, now);
+    state.force_keyframe.store(true, Ordering::SeqCst);
+    state.keyframe_notify.notify_one();
+    true
+}
+
+fn apply_local_cursor(state: &ServerState, active_sid: u64, enabled: bool) -> bool {
+    let updated = {
+        let _guard = state.session_lifecycle_lock.lock();
+        if state.session_id.load(Ordering::Acquire) != active_sid {
+            false
+        } else {
+            state.local_cursor_enabled.store(enabled, Ordering::SeqCst);
+            true
+        }
+    };
+    if updated {
+        state.keyframe_notify.notify_one();
+    }
+    updated
+}
+
+#[cfg(test)]
+async fn take_notify_permit(notify: &tokio::sync::Notify) -> bool {
+    tokio::select! {
+        biased;
+        _ = notify.notified() => true,
+        _ = std::future::ready(()) => false,
+    }
+}
+
+#[tokio::test]
+async fn client_keyframe_request_cooldown_throttles_bursts_and_resets_per_session() {
+    let state = RemoteWardHost::new(HostConfig::default()).state();
+    state.force_keyframe.store(false, Ordering::Release);
+    let mut cooldown = ClientKeyframeCooldown::default();
+    let mut refresh = AutomaticRefresh::default();
+    let start = Instant::now();
+
+    assert!(!handle_client_keyframe_request(
+        &mut cooldown,
+        &mut refresh,
+        &state,
+        0,
+        start,
+    ));
+    assert!(!state.force_keyframe.load(Ordering::Acquire));
+    assert!(refresh.last.is_none());
+    assert!(!take_notify_permit(&state.keyframe_notify).await);
+
+    assert!(handle_client_keyframe_request(
+        &mut cooldown,
+        &mut refresh,
+        &state,
+        7,
+        start,
+    ));
+    assert!(state.force_keyframe.swap(false, Ordering::AcqRel));
+    assert_eq!(refresh.last, Some((7, start)));
+    assert_eq!(refresh.clean, 0);
+    assert!(take_notify_permit(&state.keyframe_notify).await);
+
+    assert!(!refresh.observe(7, start + Duration::from_millis(100), false, true));
+    assert!(!refresh.observe(7, start + Duration::from_millis(150), false, true));
+    assert_eq!(refresh.clean, 2);
+
+    for offset_ms in [10, 249] {
+        assert!(!handle_client_keyframe_request(
+            &mut cooldown,
+            &mut refresh,
+            &state,
+            7,
+            start + Duration::from_millis(offset_ms),
+        ));
+        assert!(!state.force_keyframe.load(Ordering::Acquire));
+        assert_eq!(refresh.last, Some((7, start)));
+        assert_eq!(refresh.clean, 2);
+        assert!(!take_notify_permit(&state.keyframe_notify).await);
+    }
+
+    let second = start + CLIENT_KEYFRAME_COOLDOWN;
+    assert!(handle_client_keyframe_request(
+        &mut cooldown,
+        &mut refresh,
+        &state,
+        7,
+        second,
+    ));
+    assert!(state.force_keyframe.swap(false, Ordering::AcqRel));
+    assert_eq!(refresh.last, Some((7, second)));
+    assert_eq!(refresh.clean, 0);
+    assert!(take_notify_permit(&state.keyframe_notify).await);
+
+    let next_session = second + Duration::from_millis(10);
+    assert!(handle_client_keyframe_request(
+        &mut cooldown,
+        &mut refresh,
+        &state,
+        8,
+        next_session,
+    ));
+    assert!(state.force_keyframe.swap(false, Ordering::AcqRel));
+    assert_eq!(refresh.last, Some((8, next_session)));
+    assert!(take_notify_permit(&state.keyframe_notify).await);
+
+    assert!(!handle_client_keyframe_request(
+        &mut cooldown,
+        &mut refresh,
+        &state,
+        8,
+        next_session + Duration::from_millis(40),
+    ));
+    assert!(!refresh.observe(8, next_session + Duration::from_millis(499), true, false));
+}
+
+#[tokio::test]
+async fn set_local_cursor_notifies_supervisor_only_when_session_matches() {
+    let state = RemoteWardHost::new(HostConfig::default()).state();
+    state.session_id.store(7, Ordering::Release);
+
+    assert!(!apply_local_cursor(&state, 6, true));
+    assert!(!state.local_cursor_enabled.load(Ordering::Acquire));
+    assert!(!take_notify_permit(&state.keyframe_notify).await);
+
+    assert!(apply_local_cursor(&state, 7, true));
+    assert!(state.local_cursor_enabled.load(Ordering::Acquire));
+    assert!(take_notify_permit(&state.keyframe_notify).await);
+
+    assert!(apply_local_cursor(&state, 7, false));
+    assert!(!state.local_cursor_enabled.load(Ordering::Acquire));
+    assert!(take_notify_permit(&state.keyframe_notify).await);
+
+    assert!(apply_local_cursor(&state, 7, false));
+    assert!(!state.local_cursor_enabled.load(Ordering::Acquire));
+    assert!(take_notify_permit(&state.keyframe_notify).await);
 }
 
 #[test]
@@ -298,6 +466,7 @@ impl RemoteWardHost {
             let mic_opening = Arc::new(AtomicU64::new(0));
             let mut mic_command = MicCommand::default();
             let mut automatic_refresh = AutomaticRefresh::default();
+            let mut client_keyframe_cooldown = ClientKeyframeCooldown::default();
             let mode = feedback::Mode::configured();
             let mut feedback = feedback::Feedback::new(mode);
             let expected_token = self.config.auth_token;
@@ -331,6 +500,7 @@ impl RemoteWardHost {
                         observed_sid = current_sid;
                         slow.store(false, Ordering::Relaxed);
                         automatic_refresh = AutomaticRefresh::default();
+                        client_keyframe_cooldown = ClientKeyframeCooldown::default();
                         report_after_setup = None;
                         desired = None;
                         pending = None;
@@ -712,13 +882,23 @@ impl RemoteWardHost {
                                     ControlMessage::RequestKeyframe { reason, .. }
                                         if is_authorized_session =>
                                     {
-                                        automatic_refresh.requested(active_sid, Instant::now());
-                                        tracing::debug!(
-                                            "Клиент запросил ключевой кадр: {}",
-                                            reason
-                                        );
-                                        state.force_keyframe.store(true, Ordering::SeqCst);
-                                        state.keyframe_notify.notify_one();
+                                        if handle_client_keyframe_request(
+                                            &mut client_keyframe_cooldown,
+                                            &mut automatic_refresh,
+                                            &state,
+                                            active_sid,
+                                            Instant::now(),
+                                        ) {
+                                            tracing::debug!(
+                                                "Клиент запросил ключевой кадр: {}",
+                                                reason
+                                            );
+                                        } else {
+                                            tracing::trace!(
+                                                "Пропуск повторного запроса ключевого кадра (cooldown): {}",
+                                                reason
+                                            );
+                                        }
                                     }
 
                                     ControlMessage::Nack {
@@ -1186,20 +1366,7 @@ impl RemoteWardHost {
                                     ControlMessage::SetLocalCursor { enabled, .. }
                                         if is_authorized_session =>
                                     {
-                                        let updated = {
-                                            let _guard = state.session_lifecycle_lock.lock();
-                                            if state.session_id.load(Ordering::Acquire)
-                                                != active_sid
-                                            {
-                                                false
-                                            } else {
-                                                state
-                                                    .local_cursor_enabled
-                                                    .store(enabled, Ordering::SeqCst);
-                                                true
-                                            }
-                                        };
-                                        if updated {
+                                        if apply_local_cursor(&state, active_sid, enabled) {
                                             tracing::info!("Клиент установил локальный аппаратный курсор (0 мс задержки): {}", enabled);
                                         }
                                     }

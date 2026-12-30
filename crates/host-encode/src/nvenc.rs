@@ -1,12 +1,19 @@
 use core_protocol::VideoCodec;
+use libloading::os::windows::{Library as WindowsLibrary, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use libloading::Library;
 use moq_nvenc::sys::nvEncodeAPI::*;
 use std::ffi::c_void;
 use std::ptr;
 use std::time::Instant;
 use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D, D3D11_TEXTURE2D_DESC};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11Multithread, ID3D11Texture2D, D3D11_TEXTURE2D_DESC,
+};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+
+const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+const MAX_BITRATE_KBPS: u32 = u32::MAX / 1000;
 
 /// GUID для пресета P1 (ultra-low latency / fastest) кодировщика NVIDIA NVENC
 pub const NV_ENC_PRESET_P1_GUID: GUID = GUID {
@@ -127,36 +134,113 @@ pub struct NvencEncoder {
     _lib: Library,
 }
 
-// SAFETY: NvencEncoder владеет эксклюзивным доступом к сессии NVENC и требует &mut self для кодирования/перенастройки.
-// COM-ссылки ID3D11Device / ID3D11Texture2D потокобезопасны для AddRef/Release и передачи между потоками.
+// SAFETY: NvencEncoder owns exclusive access to the NVENC session and requires `&mut self`
+// for encode and reconfigure operations. Construction verifies `ID3D11Multithread` protection
+// on the D3D11 immediate context, and COM references (`ID3D11Device` / `ID3D11Texture2D`)
+// are safe to transfer across threads.
 unsafe impl Send for NvencEncoder {}
 
 impl Drop for NvencEncoder {
     fn drop(&mut self) {
-        // 1. Сначала разрегистрируем все закэшированные ресурсы, пока COM-ссылки текстур и устройства живы.
+        // 1. Unregister all cached resources while COM texture and device references are alive.
         self.clear_registered_resources();
-        // SAFETY: Выходной буфер потока и сессия энкодера уничтожаются в обратном порядке;
-        // `_device_ref` и `_lib` гарантированно остаются живыми до завершения `Drop::drop`.
+        // SAFETY: Output bitstream and encoder session are destroyed in reverse order only when
+        // `encoder_ptr` is non-null; `_device_ref` and `_lib` remain alive until `Drop` finishes.
         unsafe {
-            if !self.output_bitstream.is_null() {
-                if let Some(destroy_bitstream) = self.fn_list.nvEncDestroyBitstreamBuffer {
-                    let _ = destroy_bitstream(self.encoder_ptr, self.output_bitstream);
-                }
-            }
             if !self.encoder_ptr.is_null() {
+                if !self.output_bitstream.is_null() {
+                    if let Some(destroy_bitstream) = self.fn_list.nvEncDestroyBitstreamBuffer {
+                        let _ = destroy_bitstream(self.encoder_ptr, self.output_bitstream);
+                    }
+                    self.output_bitstream = ptr::null_mut();
+                }
                 if let Some(destroy_encoder) = self.fn_list.nvEncDestroyEncoder {
                     let _ = destroy_encoder(self.encoder_ptr);
                 }
+                self.encoder_ptr = ptr::null_mut();
             }
         }
     }
+}
+
+fn is_device_lost_status(status: NVENCSTATUS) -> bool {
+    matches!(
+        status,
+        NVENCSTATUS::NV_ENC_ERR_DEVICE_NOT_EXIST
+            | NVENCSTATUS::NV_ENC_ERR_INVALID_DEVICE
+            | NVENCSTATUS::NV_ENC_ERR_INVALID_ENCODERDEVICE
+    )
+}
+
+fn classify_nvenc_error(
+    status: NVENCSTATUS,
+    fallback: impl FnOnce() -> EncodeError,
+) -> EncodeError {
+    if is_device_lost_status(status) {
+        EncodeError::DeviceLost
+    } else {
+        fallback()
+    }
+}
+
+fn validate_bitrate_kbps(bitrate_kbps: u32) -> Result<(), EncodeError> {
+    if !(1..=MAX_BITRATE_KBPS).contains(&bitrate_kbps) {
+        return Err(EncodeError::Unsupported("NVENC bitrate out of range"));
+    }
+    Ok(())
+}
+
+fn validate_dimensions(
+    width: u32,
+    height: u32,
+    format: crate::InputFormat,
+) -> Result<(), EncodeError> {
+    if width == 0 || height == 0 {
+        return Err(EncodeError::Unsupported(
+            "NVENC dimensions must be positive",
+        ));
+    }
+    if format == crate::InputFormat::Nv12 && (!width.is_multiple_of(2) || !height.is_multiple_of(2))
+    {
+        return Err(EncodeError::Unsupported(
+            "NVENC NV12 dimensions must be even",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_nvidia_adapter(device: &ID3D11Device) -> Result<(), EncodeError> {
+    // SAFETY: `device` is a live COM `ID3D11Device` reference.
+    if let Err(err) = unsafe { device.GetDeviceRemovedReason() } {
+        tracing::debug!(%err, "D3D11 device already removed before NVENC initialization");
+        return Err(EncodeError::DeviceLost);
+    }
+    if let Ok(dxgi) = device.cast::<IDXGIDevice>() {
+        // SAFETY: `dxgi` is a live COM `IDXGIDevice` queried from `device`.
+        let desc = unsafe { dxgi.GetAdapter().and_then(|adapter| adapter.GetDesc()) }?;
+        if desc.VendorId != NVIDIA_VENDOR_ID {
+            return Err(EncodeError::Unsupported("non-NVIDIA D3D11 adapter"));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_multithread_protected(device: &ID3D11Device) -> Result<(), EncodeError> {
+    // SAFETY: `device` is a live COM `ID3D11Device` reference.
+    let immediate = unsafe { device.GetImmediateContext()? };
+    let protection = immediate.cast::<ID3D11Multithread>()?;
+    // SAFETY: `protection` is a live COM `ID3D11Multithread` interface on the immediate context.
+    if !unsafe { protection.GetMultithreadProtected() }.as_bool() {
+        return Err(EncodeError::Unsupported("unprotected D3D11 context"));
+    }
+    Ok(())
 }
 
 /// Применяет строгий CBR rate control с 1-кадровым VBV-буфером без maxQP-всплесков.
 fn apply_cbr_rc_params(rc: &mut NV_ENC_RC_PARAMS, bitrate_kbps: u32, fps: u32) {
     let effective_fps = fps.max(1);
     let avg_bitrate = bitrate_kbps.saturating_mul(1000);
-    let vbv_size = avg_bitrate / effective_fps;
+    let vbv_size = (avg_bitrate / effective_fps).max(1);
 
     rc.rateControlMode = NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR;
     rc.averageBitRate = avg_bitrate;
@@ -168,6 +252,23 @@ fn apply_cbr_rc_params(rc: &mut NV_ENC_RC_PARAMS, bitrate_kbps: u32, fps: u32) {
     rc.lowDelayKeyFrameScale = 1;
     // Отключаем maxQP, чтобы при резкой смене сцены кодировщик не нарушал бюджет VBV/CBR.
     rc.set_enableMaxQP(0);
+}
+
+fn apply_low_latency_rc_params(rc: &mut NV_ENC_RC_PARAMS, bitrate_kbps: u32, fps: u32) {
+    apply_cbr_rc_params(rc, bitrate_kbps, fps);
+    // Keep ultra-low-latency encoding single-pass with no lookahead or temporal AQ delay.
+    rc.multiPass = NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED;
+    rc.set_enableAQ(1);
+    rc.set_aqStrength(1);
+    rc.set_enableTemporalAQ(0);
+    rc.set_enableLookahead(0);
+    rc.lookaheadDepth = 0;
+    rc.minQP = NV_ENC_QP {
+        qpInterP: 10,
+        qpInterB: 10,
+        qpIntra: 10,
+    };
+    rc.set_enableMinQP(1);
 }
 
 /// Запрос аппаратной возможности NVENC через `nvEncGetEncodeCaps`.
@@ -205,6 +306,7 @@ impl crate::EncoderFactory for NvencFactory {
         format: crate::InputFormat,
         settings: crate::Settings,
     ) -> Result<Box<dyn crate::Encoder<ID3D11Texture2D>>, EncodeError> {
+        ensure_nvidia_adapter(device)?;
         // SAFETY: The typed device stays alive through initialization.
         Ok(Box::new(unsafe {
             NvencEncoder::open_device(
@@ -441,26 +543,37 @@ impl NvencEncoder {
                 "device_ptr равен null".into(),
             ));
         }
+        validate_dimensions(width, height, format)?;
+        validate_bitrate_kbps(bitrate_kbps)?;
 
-        // SAFETY: `device_ptr` — валидный ненулевой COM-указатель ID3D11Device на время вызова.
-        // `from_raw_borrowed` не переносит владение, а `.clone()` вызывает IUnknown::AddRef.
-        let device_ref: Option<ID3D11Device> =
-            unsafe { ID3D11Device::from_raw_borrowed(&device_ptr).cloned() };
+        // SAFETY: `device_ptr` is a valid non-null `ID3D11Device` COM pointer for this call.
+        // `from_raw_borrowed` does not take ownership, and `.cloned()` calls `IUnknown::AddRef`.
+        let device_ref: ID3D11Device = unsafe { ID3D11Device::from_raw_borrowed(&device_ptr) }
+            .cloned()
+            .ok_or(EncodeError::DeviceLost)?;
+        ensure_nvidia_adapter(&device_ref)?;
+        ensure_multithread_protected(&device_ref)?;
 
-        // 1. Загрузка DLL
-        let lib = unsafe {
-            Library::new("nvEncodeAPI64.dll").map_err(|_e| EncodeError::EncoderNotFound(codec))?
-        };
+        // 1. Load nvEncodeAPI64.dll strictly from System32 to avoid DLL search-order hijacking.
+        // SAFETY: Loading NVIDIA's system driver DLL from System32; all retrieved symbols are
+        // called only while `lib` remains owned by `NvencEncoder`.
+        let lib: Library = unsafe {
+            WindowsLibrary::load_with_flags("nvEncodeAPI64.dll", LOAD_LIBRARY_SEARCH_SYSTEM32)
+                .map_err(|_e| EncodeError::EncoderNotFound(codec))?
+        }
+        .into();
 
         // SAFETY: The exported version function writes one u32, with the library alive.
         let get_version: libloading::Symbol<unsafe extern "C" fn(*mut u32) -> NVENCSTATUS> =
             unsafe { lib.get(b"NvEncodeAPIGetMaxSupportedVersion\0") }
                 .map_err(|_| EncodeError::Unsupported("NVENC version query missing"))?;
         let mut driver_version = 0;
+        // SAFETY: `get_version` is valid while `lib` is alive and `driver_version` is writable.
         if unsafe { get_version(&mut driver_version) } != NVENCSTATUS::NV_ENC_SUCCESS {
             return Err(EncodeError::Unsupported("NVENC version query failed"));
         }
         check_driver_version(driver_version)?;
+        // SAFETY: `NvEncodeAPICreateInstance` matches the NVIDIA SDK ABI and `lib` stays alive.
         let create_instance: libloading::Symbol<
             unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS,
         > = unsafe {
@@ -472,6 +585,7 @@ impl NvencEncoder {
             version: NV_ENCODE_API_FUNCTION_LIST_VER,
             ..Default::default()
         };
+        // SAFETY: `fn_list` is zero-initialized with `NV_ENCODE_API_FUNCTION_LIST_VER`.
         let res = unsafe { create_instance(&mut fn_list) };
         if res != NVENCSTATUS::NV_ENC_SUCCESS {
             return Err(EncodeError::EncoderNotFound(codec));
@@ -491,12 +605,20 @@ impl NvencEncoder {
             EncodeError::MediaTypeConfigFailed("nvEncOpenEncodeSessionEx отсутствует".into())
         })?;
 
+        // SAFETY: `session_params` references the live `device_ptr` retained in `device_ref`.
         let status = unsafe { open_fn(&mut session_params, &mut encoder_ptr) };
         if status != NVENCSTATUS::NV_ENC_SUCCESS {
-            return Err(EncodeError::MediaTypeConfigFailed(format!(
-                "Ошибка открытия сессии NVENC: {:?}",
-                status
-            )));
+            return Err(classify_nvenc_error(status, || {
+                EncodeError::MediaTypeConfigFailed(format!(
+                    "Ошибка открытия сессии NVENC: {:?}",
+                    status
+                ))
+            }));
+        }
+        if encoder_ptr.is_null() {
+            return Err(EncodeError::MediaTypeConfigFailed(
+                "nvEncOpenEncodeSessionEx returned null encoder handle".into(),
+            ));
         }
 
         let encode_guid = match codec {
@@ -565,6 +687,7 @@ impl NvencEncoder {
                     ..Default::default()
                 };
 
+                // SAFETY: `encoder_ptr` is a live session handle and `preset_config` is versioned.
                 let status = unsafe {
                     get_preset_ex(
                         encoder_ptr,
@@ -605,6 +728,7 @@ impl NvencEncoder {
                         },
                         ..Default::default()
                     };
+                    // SAFETY: `encoder_ptr` is a live session handle and `preset_config` is versioned.
                     let status =
                         unsafe { get_preset(encoder_ptr, encode_guid, cand, &mut preset_config) };
                     if status == NVENCSTATUS::NV_ENC_SUCCESS {
@@ -637,35 +761,12 @@ impl NvencEncoder {
         encode_config.gopLength = 0xFFFFFFFF;
         encode_config.frameIntervalP = 1; // Только I и P кадры, никаких B-кадров!
 
-        apply_cbr_rc_params(&mut encode_config.rcParams, bitrate_kbps, effective_fps);
-
-        // Двухпроходное кодирование с четвертным разрешением (Two-Pass Quarter Resolution):
-        // может не поддерживаться на Maxwell/Pascal или HEVC — при ошибке init выполним откат.
-        encode_config.rcParams.multiPass = NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
-
-        // Аппаратное адаптивное квантование: включаем Temporal AQ только при поддержке GPU/кодека.
-        let temporal_aq_supported = query_encode_cap(
-            &fn_list,
-            encoder_ptr,
-            encode_guid,
-            NV_ENC_CAPS::NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ,
-        ) > 0;
-        encode_config.rcParams.set_enableAQ(1);
-        encode_config.rcParams.set_aqStrength(1); // Деликатный Spatial AQ без зернистости
-        encode_config
-            .rcParams
-            .set_enableTemporalAQ(u32::from(temporal_aq_supported));
-
-        encode_config.rcParams.minQP = NV_ENC_QP {
-            qpInterP: 10,
-            qpInterB: 10,
-            qpIntra: 10,
-        };
-        encode_config.rcParams.set_enableMinQP(1);
+        apply_low_latency_rc_params(&mut encode_config.rcParams, bitrate_kbps, effective_fps);
 
         // Кодеко-специфичные настройки: повтор SPS/PPS на IDR, CABAC и цветовое пространство BT.709
         match codec {
             VideoCodec::H264 => {
+                // SAFETY: `codec == VideoCodec::H264` selects the H.264 union member.
                 let h264 = unsafe { &mut encode_config.encodeCodecConfig.h264Config };
                 h264.entropyCodingMode =
                     NV_ENC_H264_ENTROPY_CODING_MODE::NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
@@ -688,6 +789,7 @@ impl NvencEncoder {
                 h264.h264VUIParameters.videoFullRangeFlag = 0; // Limited range
             }
             VideoCodec::HEVC => {
+                // SAFETY: `codec == VideoCodec::HEVC` selects the HEVC union member.
                 let hevc = unsafe { &mut encode_config.encodeCodecConfig.hevcConfig };
                 hevc.set_repeatSPSPPS(1);
                 hevc.idrPeriod = 0xFFFFFFFF;
@@ -709,7 +811,7 @@ impl NvencEncoder {
             }
         }
 
-        // 4. Инициализация параметров энкодера (с откатом multiPass / Temporal AQ при NV_ENC_ERR_UNSUPPORTED_PARAM)
+        // 4. Инициализация параметров энкодера
         let mut init_params = NV_ENC_INITIALIZE_PARAMS {
             version: NV_ENC_INITIALIZE_PARAMS_VER,
             encodeGUID: encode_guid,
@@ -742,20 +844,7 @@ impl NvencEncoder {
         };
 
         // SAFETY: `encoder_ptr` и `init_params` с `encodeConfig` валидны для инициализации NVENC.
-        let mut status = unsafe { init_fn(encoder_ptr, &mut init_params) };
-        if status == NVENCSTATUS::NV_ENC_ERR_UNSUPPORTED_PARAM
-            || status == NVENCSTATUS::NV_ENC_ERR_INVALID_PARAM
-        {
-            tracing::warn!(
-                "NVENC: nvEncInitializeEncoder вернул {:?} с multiPass/TemporalAQ, повторяем без них",
-                status
-            );
-            encode_config.rcParams.multiPass = NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED;
-            encode_config.rcParams.set_enableTemporalAQ(0);
-            init_params.encodeConfig = &mut encode_config;
-            // SAFETY: Повторная инициализация сессии NVENC с отключенными multiPass и Temporal AQ.
-            status = unsafe { init_fn(encoder_ptr, &mut init_params) };
-        }
+        let status = unsafe { init_fn(encoder_ptr, &mut init_params) };
         if status != NVENCSTATUS::NV_ENC_SUCCESS {
             if let Some(destroy_fn) = fn_list.nvEncDestroyEncoder {
                 // SAFETY: Освобождаем открытую сессию NVENC при ошибке nvEncInitializeEncoder.
@@ -763,10 +852,12 @@ impl NvencEncoder {
                     let _ = destroy_fn(encoder_ptr);
                 }
             }
-            return Err(EncodeError::MediaTypeConfigFailed(format!(
-                "Ошибка инициализации энкодера: {:?}",
-                status
-            )));
+            return Err(classify_nvenc_error(status, || {
+                EncodeError::MediaTypeConfigFailed(format!(
+                    "Ошибка инициализации энкодера: {:?}",
+                    status
+                ))
+            }));
         }
 
         // 5. Создание выходного буфера для битового потока
@@ -779,6 +870,7 @@ impl NvencEncoder {
             Some(f) => f,
             None => {
                 if let Some(destroy_fn) = fn_list.nvEncDestroyEncoder {
+                    // SAFETY: Release the initialized session when the bitstream API is missing.
                     unsafe {
                         let _ = destroy_fn(encoder_ptr);
                     }
@@ -789,6 +881,7 @@ impl NvencEncoder {
             }
         };
 
+        // SAFETY: `encoder_ptr` is initialized and `create_bitstream` is properly versioned.
         let status = unsafe { create_bs_fn(encoder_ptr, &mut create_bitstream) };
         if status != NVENCSTATUS::NV_ENC_SUCCESS {
             if let Some(destroy_fn) = fn_list.nvEncDestroyEncoder {
@@ -797,21 +890,37 @@ impl NvencEncoder {
                     let _ = destroy_fn(encoder_ptr);
                 }
             }
-            return Err(EncodeError::MediaTypeConfigFailed(format!(
-                "Ошибка создания битового буфера: {:?}",
-                status
-            )));
+            return Err(classify_nvenc_error(status, || {
+                EncodeError::MediaTypeConfigFailed(format!(
+                    "Ошибка создания битового буфера: {:?}",
+                    status
+                ))
+            }));
+        }
+        if create_bitstream.bitstreamBuffer.is_null() {
+            if let Some(destroy_fn) = fn_list.nvEncDestroyEncoder {
+                // SAFETY: Release the session when NVENC returned a null bitstream handle.
+                unsafe {
+                    let _ = destroy_fn(encoder_ptr);
+                }
+            }
+            return Err(EncodeError::MediaTypeConfigFailed(
+                "nvEncCreateBitstreamBuffer returned null bitstream handle".into(),
+            ));
         }
 
         tracing::info!(
-            "NVENC Аппаратный энкодер готов: {}x{} @ {} FPS, {} кбит/с, пресет: {:08x}, тюнинг: {:?}, TemporalAQ: {}",
+            "NVENC Аппаратный энкодер готов: {}x{} @ {} FPS, {} кбит/с, пресет: {:08x}, тюнинг: {:?}, multiPass: {:?}, TemporalAQ: {}, Lookahead: {} (depth={})",
             width,
             height,
             effective_fps,
             bitrate_kbps,
             selected_preset.Data1,
             selected_tuning,
-            temporal_aq_supported
+            encode_config.rcParams.multiPass,
+            encode_config.rcParams.enableTemporalAQ(),
+            encode_config.rcParams.enableLookahead(),
+            encode_config.rcParams.lookaheadDepth
         );
 
         Ok(Self {
@@ -830,13 +939,17 @@ impl NvencEncoder {
             frame_count: 0,
             encode_config,
             registered_resources: std::collections::HashMap::new(),
-            _device_ref: device_ref,
+            _device_ref: Some(device_ref),
             _lib: lib,
         })
     }
 
     /// Динамическое одновременное изменение битрейта и частоты кадров (FPS) на лету без перезапуска сессии кодировщика
     pub fn reconfigure(&mut self, new_bitrate_kbps: u32, new_fps: u32) -> Result<(), EncodeError> {
+        if self.encoder_ptr.is_null() {
+            return Err(EncodeError::DeviceLost);
+        }
+        validate_bitrate_kbps(new_bitrate_kbps)?;
         let reconfig_fn = self.fn_list.nvEncReconfigureEncoder.ok_or_else(|| {
             EncodeError::MediaTypeConfigFailed("nvEncReconfigureEncoder отсутствует".into())
         })?;
@@ -869,13 +982,15 @@ impl NvencEncoder {
             ..Default::default()
         };
 
-        // SAFETY: `self.encoder_ptr` — активная сессия NVENC, `reconfig_params` ссылается на валидный `candidate_config`.
+        // SAFETY: `self.encoder_ptr` is non-null and active; `reconfig_params` points to `candidate_config`.
         let status = unsafe { reconfig_fn(self.encoder_ptr, &mut reconfig_params) };
         if status != NVENCSTATUS::NV_ENC_SUCCESS {
-            return Err(EncodeError::MediaTypeConfigFailed(format!(
-                "Ошибка reconfigure({} kbps, {} fps): {:?}",
-                new_bitrate_kbps, candidate_fps, status
-            )));
+            return Err(classify_nvenc_error(status, || {
+                EncodeError::MediaTypeConfigFailed(format!(
+                    "Ошибка reconfigure({} kbps, {} fps): {:?}",
+                    new_bitrate_kbps, candidate_fps, status
+                ))
+            }));
         }
 
         self.fps = candidate_fps;
@@ -893,11 +1008,13 @@ impl NvencEncoder {
     pub fn unregister_resource(&mut self, texture_ptr: *mut c_void) -> bool {
         let ptr_key = texture_ptr as usize;
         if let Some(entry) = self.registered_resources.remove(&ptr_key) {
-            // SAFETY: `entry.handle` был зарегистрирован на `self.encoder_ptr`, а `entry._texture_ref`
-            // удерживает COM-объект живым до окончания nvEncUnregisterResource.
-            unsafe {
-                if let Some(unreg_fn) = self.fn_list.nvEncUnregisterResource {
-                    let _ = unreg_fn(self.encoder_ptr, entry.handle);
+            if !self.encoder_ptr.is_null() && !entry.handle.is_null() {
+                // SAFETY: `entry.handle` was registered on `self.encoder_ptr`, and `entry._texture_ref`
+                // keeps the COM object alive until `nvEncUnregisterResource` returns.
+                unsafe {
+                    if let Some(unreg_fn) = self.fn_list.nvEncUnregisterResource {
+                        let _ = unreg_fn(self.encoder_ptr, entry.handle);
+                    }
                 }
             }
             drop(entry);
@@ -910,11 +1027,13 @@ impl NvencEncoder {
     /// Разрегистрировать все закэшированные текстуры в NVENC и освободить их COM-ссылки.
     pub fn clear_registered_resources(&mut self) {
         for (_, entry) in self.registered_resources.drain() {
-            // SAFETY: `entry.handle` был зарегистрирован на `self.encoder_ptr`, а `entry._texture_ref`
-            // удерживает COM-объект живым до окончания nvEncUnregisterResource.
-            unsafe {
-                if let Some(unreg_fn) = self.fn_list.nvEncUnregisterResource {
-                    let _ = unreg_fn(self.encoder_ptr, entry.handle);
+            if !self.encoder_ptr.is_null() && !entry.handle.is_null() {
+                // SAFETY: `entry.handle` was registered on `self.encoder_ptr`, and `entry._texture_ref`
+                // keeps the COM object alive until `nvEncUnregisterResource` returns.
+                unsafe {
+                    if let Some(unreg_fn) = self.fn_list.nvEncUnregisterResource {
+                        let _ = unreg_fn(self.encoder_ptr, entry.handle);
+                    }
                 }
             }
             drop(entry);
@@ -1001,8 +1120,11 @@ impl NvencEncoder {
     ///
     /// # Safety
     ///
-    /// Если `texture_ptr` не равен null, он обязан указывать на живой COM-объект
-    /// `ID3D11Texture2D`, созданный на том же `ID3D11Device` и валидный на время вызова.
+    /// If `texture_ptr` is non-null, it must point to a live `ID3D11Texture2D` COM object created
+    /// on the same `ID3D11Device`, with matching dimensions, format, single mip/array/sample
+    /// layout, and no concurrent destruction or mutation for the duration of this call.
+    /// When `cache_registration` is `true`, the texture must be a reusable pooled surface (never
+    /// a transient DXGI Desktop Duplication frame that must be released before the next acquire).
     pub unsafe fn encode_frame_raw_into_ex(
         &mut self,
         texture_ptr: *mut c_void,
@@ -1010,6 +1132,9 @@ impl NvencEncoder {
         cache_registration: bool,
         out_buf: &mut Vec<u8>,
     ) -> Result<(bool, u64), EncodeError> {
+        if self.encoder_ptr.is_null() || self.output_bitstream.is_null() {
+            return Err(EncodeError::DeviceLost);
+        }
         if texture_ptr.is_null() {
             return Err(EncodeError::ProcessInputFailed(
                 "texture_ptr равен null".into(),
@@ -1066,7 +1191,7 @@ impl NvencEncoder {
                     if evict_cached {
                         enc.unregister_resource(texture_ptr);
                     }
-                } else {
+                } else if !enc.encoder_ptr.is_null() && !handle.is_null() {
                     // SAFETY: `handle` был зарегистрирован на `enc.encoder_ptr` в текущем вызове.
                     unsafe {
                         if let Some(unreg_fn) = enc.fn_list.nvEncUnregisterResource {
@@ -1097,13 +1222,18 @@ impl NvencEncoder {
         let status = unsafe { map_fn(self.encoder_ptr, &mut map_resource) };
         if status != NVENCSTATUS::NV_ENC_SUCCESS {
             cleanup_registration(self, registered_handle, true);
-            return Err(EncodeError::ProcessInputFailed(format!(
-                "Ошибка маппинга ресурса: {:?}",
-                status
-            )));
+            return Err(classify_nvenc_error(status, || {
+                EncodeError::ProcessInputFailed(format!("Ошибка маппинга ресурса: {:?}", status))
+            }));
         }
 
         let input_buffer = map_resource.mappedResource;
+        if input_buffer.is_null() {
+            cleanup_registration(self, registered_handle, true);
+            return Err(EncodeError::ProcessInputFailed(
+                "nvEncMapInputResource returned null mappedResource".into(),
+            ));
+        }
 
         // 3. Запуск кодирования кадра
         let mut pic_params = NV_ENC_PIC_PARAMS {
@@ -1155,13 +1285,9 @@ impl NvencEncoder {
             if status == NVENCSTATUS::NV_ENC_ERR_ENCODER_BUSY {
                 return Err(EncodeError::Busy);
             }
-            if status == NVENCSTATUS::NV_ENC_ERR_DEVICE_NOT_EXIST {
-                return Err(EncodeError::DeviceLost);
-            }
-            return Err(EncodeError::ProcessOutputFailed(format!(
-                "Ошибка encode_picture: {:?}",
-                status
-            )));
+            return Err(classify_nvenc_error(status, || {
+                EncodeError::ProcessOutputFailed(format!("Ошибка encode_picture: {:?}", status))
+            }));
         }
 
         // 4. Блокируем битовый поток для чтения сжатых данных
@@ -1175,13 +1301,13 @@ impl NvencEncoder {
         let lock_fn = match self.fn_list.nvEncLockBitstream {
             Some(f) => f,
             None => {
-                // SAFETY: Обязательно размапливаем input_buffer и освобождаем одноразовую регистрацию.
+                // SAFETY: Обязательно размапливаем input_buffer и освобождаем регистрацию.
                 unsafe {
                     if let Some(unmap_fn) = self.fn_list.nvEncUnmapInputResource {
                         let _ = unmap_fn(self.encoder_ptr, input_buffer);
                     }
                 }
-                cleanup_registration(self, registered_handle, false);
+                cleanup_registration(self, registered_handle, true);
                 return Err(EncodeError::ProcessOutputFailed(
                     "nvEncLockBitstream отсутствует".into(),
                 ));
@@ -1197,28 +1323,20 @@ impl NvencEncoder {
                     let _ = unmap_fn(self.encoder_ptr, input_buffer);
                 }
             }
-            cleanup_registration(self, registered_handle, false);
-            return Err(EncodeError::ProcessOutputFailed(format!(
-                "Ошибка lock_bitstream: {:?}",
-                status
-            )));
+            cleanup_registration(self, registered_handle, true);
+            return Err(classify_nvenc_error(status, || {
+                EncodeError::ProcessOutputFailed(format!("Ошибка lock_bitstream: {:?}", status))
+            }));
         }
 
         out_buf.clear();
-        if lock_bitstream.bitstreamSizeInBytes > 0 && !lock_bitstream.bitstreamBufferPtr.is_null() {
-            // SAFETY: `bitstreamBufferPtr` не равен null, `bitstreamSizeInBytes > 0`,
-            // и память буфера остаётся валидной до вызова `nvEncUnlockBitstream`.
-            let slice = unsafe {
-                std::slice::from_raw_parts(
-                    lock_bitstream.bitstreamBufferPtr as *const u8,
-                    lock_bitstream.bitstreamSizeInBytes as usize,
-                )
+        if lock_bitstream.bitstreamSizeInBytes == 0 || lock_bitstream.bitstreamBufferPtr.is_null() {
+            let msg = if lock_bitstream.bitstreamSizeInBytes == 0 {
+                "NVENC returned an empty bitstream"
+            } else {
+                "NVENC lock_bitstream returned null bitstreamBufferPtr with non-zero size"
             };
-            out_buf.extend_from_slice(slice);
-        } else if lock_bitstream.bitstreamSizeInBytes > 0
-            && lock_bitstream.bitstreamBufferPtr.is_null()
-        {
-            // SAFETY: Завершаем блокировку bitstream и размапливаем input_buffer перед возвратом ошибки.
+            // SAFETY: Unlock bitstream and unmap input buffer before returning the error.
             unsafe {
                 if let Some(unlock_fn) = self.fn_list.nvEncUnlockBitstream {
                     let _ = unlock_fn(self.encoder_ptr, self.output_bitstream);
@@ -1228,10 +1346,18 @@ impl NvencEncoder {
                 }
             }
             cleanup_registration(self, registered_handle, false);
-            return Err(EncodeError::ProcessOutputFailed(
-                "NVENC lock_bitstream вернул null bitstreamBufferPtr при ненулевом размере".into(),
-            ));
+            return Err(EncodeError::ProcessOutputFailed(msg.into()));
         }
+
+        // SAFETY: `bitstreamBufferPtr` is non-null, `bitstreamSizeInBytes > 0`,
+        // and the mapped memory remains valid until `nvEncUnlockBitstream`.
+        let slice = unsafe {
+            std::slice::from_raw_parts(
+                lock_bitstream.bitstreamBufferPtr as *const u8,
+                lock_bitstream.bitstreamSizeInBytes as usize,
+            )
+        };
+        out_buf.extend_from_slice(slice);
 
         let intra = matches!(
             lock_bitstream.pictureType,
@@ -1289,18 +1415,33 @@ impl NvencEncoder {
         // SAFETY: `self.encoder_ptr` и `texture_ptr` (ненулевой ID3D11Texture2D на том же D3D11Device) валидны.
         let status = unsafe { reg_fn(self.encoder_ptr, &mut register_resource) };
         if status == NVENCSTATUS::NV_ENC_SUCCESS {
+            if register_resource.registeredResource.is_null() {
+                return Err(EncodeError::ProcessInputFailed(
+                    "nvEncRegisterResource returned null handle".into(),
+                ));
+            }
             return Ok(register_resource.registeredResource);
         }
+        if is_device_lost_status(status) {
+            return Err(EncodeError::DeviceLost);
+        }
 
-        // Если NVENC вернул ошибку (например, исчерпан лимит зарегистрированных ресурсов), сбрасываем кэш и повторяем
+        // Retry once after evicting cached registrations (for example, when hitting driver slot limits).
         self.clear_registered_resources();
         // SAFETY: Повторная регистрация на валидных `self.encoder_ptr` и `texture_ptr`.
         let retry_status = unsafe { reg_fn(self.encoder_ptr, &mut register_resource) };
         if retry_status != NVENCSTATUS::NV_ENC_SUCCESS {
-            return Err(EncodeError::ProcessInputFailed(format!(
-                "Ошибка регистрации текстуры: {:?}",
-                retry_status
-            )));
+            return Err(classify_nvenc_error(retry_status, || {
+                EncodeError::ProcessInputFailed(format!(
+                    "Ошибка регистрации текстуры: {:?}",
+                    retry_status
+                ))
+            }));
+        }
+        if register_resource.registeredResource.is_null() {
+            return Err(EncodeError::ProcessInputFailed(
+                "nvEncRegisterResource returned null handle after retry".into(),
+            ));
         }
         Ok(register_resource.registeredResource)
     }
@@ -1378,6 +1519,7 @@ mod tests {
 
         let make_warp = || -> ID3D11Device {
             let mut dev = None;
+            // SAFETY: WARP device creation writes a valid interface or returns an error.
             unsafe {
                 D3D11CreateDevice(
                     None,
@@ -1408,6 +1550,7 @@ mod tests {
                 },
                 ..Default::default()
             };
+            // SAFETY: `dev` is a live WARP device and `desc` describes a valid 2D texture.
             unsafe {
                 dev.CreateTexture2D(&desc, None, Some(&mut tex)).unwrap();
             }
@@ -1470,5 +1613,408 @@ mod tests {
             ),
             Err(EncodeError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn rejects_non_nvidia_adapter_and_unprotected_context() {
+        use windows::Win32::Graphics::{
+            Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0},
+            Direct3D11::{D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION},
+        };
+        let mut dev = None;
+        // SAFETY: Creates a local WARP device for read-only adapter and protection checks.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                None,
+            )
+            .unwrap();
+        }
+        let dev = dev.unwrap();
+        assert!(matches!(
+            ensure_nvidia_adapter(&dev),
+            Err(EncodeError::Unsupported("non-NVIDIA D3D11 adapter"))
+        ));
+        assert!(matches!(
+            ensure_multithread_protected(&dev),
+            Err(EncodeError::Unsupported("unprotected D3D11 context"))
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_dimensions_and_bitrate() {
+        assert!(validate_dimensions(0, 720, crate::InputFormat::Bgra).is_err());
+        assert!(validate_dimensions(1280, 0, crate::InputFormat::Nv12).is_err());
+        assert!(validate_dimensions(1365, 767, crate::InputFormat::Nv12).is_err());
+        assert!(validate_dimensions(1366, 768, crate::InputFormat::Nv12).is_ok());
+        assert!(validate_dimensions(1365, 767, crate::InputFormat::Bgra).is_ok());
+        assert!(validate_bitrate_kbps(0).is_err());
+        assert!(validate_bitrate_kbps(MAX_BITRATE_KBPS + 1).is_err());
+        assert!(validate_bitrate_kbps(1).is_ok());
+        assert!(validate_bitrate_kbps(MAX_BITRATE_KBPS).is_ok());
+    }
+
+    #[test]
+    fn low_latency_rc_params_disable_multipass_temporal_aq_and_lookahead() {
+        let mut rc = NV_ENC_RC_PARAMS::default();
+        rc.multiPass = NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+        rc.set_enableTemporalAQ(1);
+        rc.set_enableLookahead(1);
+        rc.lookaheadDepth = 16;
+        apply_low_latency_rc_params(&mut rc, 12_000, 60);
+
+        assert_eq!(rc.multiPass, NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED);
+        assert_eq!(rc.enableTemporalAQ(), 0);
+        assert_eq!(rc.enableLookahead(), 0);
+        assert_eq!(rc.lookaheadDepth, 0);
+        assert_eq!(rc.enableAQ(), 1);
+        assert_eq!(rc.aqStrength(), 1);
+        assert_eq!(
+            rc.rateControlMode,
+            NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR
+        );
+    }
+
+    #[test]
+    fn device_lost_and_cleanup_behavior_with_mock_api() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows::Win32::Graphics::{
+            Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0},
+            Direct3D11::{D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION},
+            Dxgi::Common::DXGI_SAMPLE_DESC,
+        };
+
+        thread_local! {
+            static RECONFIG_STATUS: std::cell::Cell<NVENCSTATUS> = const { std::cell::Cell::new(NVENCSTATUS::NV_ENC_SUCCESS) };
+            static REGISTER_STATUS: std::cell::Cell<NVENCSTATUS> = const { std::cell::Cell::new(NVENCSTATUS::NV_ENC_SUCCESS) };
+            static MAP_STATUS: std::cell::Cell<NVENCSTATUS> = const { std::cell::Cell::new(NVENCSTATUS::NV_ENC_SUCCESS) };
+            static ENCODE_STATUS: std::cell::Cell<NVENCSTATUS> = const { std::cell::Cell::new(NVENCSTATUS::NV_ENC_SUCCESS) };
+            static LOCK_STATUS: std::cell::Cell<NVENCSTATUS> = const { std::cell::Cell::new(NVENCSTATUS::NV_ENC_SUCCESS) };
+            static LOCK_SIZE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        static REGISTER_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static UNREGISTER_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static UNMAP_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static UNLOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static DESTROY_BS_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static DESTROY_ENC_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn mock_reconfig(
+            _: *mut c_void,
+            _: *mut NV_ENC_RECONFIGURE_PARAMS,
+        ) -> NVENCSTATUS {
+            RECONFIG_STATUS.get()
+        }
+        unsafe extern "C" fn mock_register(
+            _: *mut c_void,
+            params: *mut NV_ENC_REGISTER_RESOURCE,
+        ) -> NVENCSTATUS {
+            REGISTER_CALLS.fetch_add(1, Ordering::Relaxed);
+            let status = REGISTER_STATUS.get();
+            if status == NVENCSTATUS::NV_ENC_SUCCESS {
+                // SAFETY: `encode_frame_raw_into_ex` passes a valid stack `NV_ENC_REGISTER_RESOURCE`.
+                unsafe { (*params).registeredResource = std::ptr::dangling_mut::<c_void>() };
+            }
+            status
+        }
+        unsafe extern "C" fn mock_unregister(
+            _: *mut c_void,
+            _: NV_ENC_REGISTERED_PTR,
+        ) -> NVENCSTATUS {
+            UNREGISTER_CALLS.fetch_add(1, Ordering::Relaxed);
+            NVENCSTATUS::NV_ENC_SUCCESS
+        }
+        unsafe extern "C" fn mock_map(
+            _: *mut c_void,
+            params: *mut NV_ENC_MAP_INPUT_RESOURCE,
+        ) -> NVENCSTATUS {
+            let status = MAP_STATUS.get();
+            if status == NVENCSTATUS::NV_ENC_SUCCESS {
+                // SAFETY: `encode_frame_raw_into_ex` passes a valid stack `NV_ENC_MAP_INPUT_RESOURCE`.
+                unsafe { (*params).mappedResource = std::ptr::dangling_mut::<c_void>() };
+            }
+            status
+        }
+        unsafe extern "C" fn mock_unmap(_: *mut c_void, _: NV_ENC_INPUT_PTR) -> NVENCSTATUS {
+            UNMAP_CALLS.fetch_add(1, Ordering::Relaxed);
+            NVENCSTATUS::NV_ENC_SUCCESS
+        }
+        unsafe extern "C" fn mock_encode(_: *mut c_void, _: *mut NV_ENC_PIC_PARAMS) -> NVENCSTATUS {
+            ENCODE_STATUS.get()
+        }
+        unsafe extern "C" fn mock_lock(
+            _: *mut c_void,
+            params: *mut NV_ENC_LOCK_BITSTREAM,
+        ) -> NVENCSTATUS {
+            let status = LOCK_STATUS.get();
+            if status == NVENCSTATUS::NV_ENC_SUCCESS {
+                // SAFETY: `encode_frame_raw_into_ex` passes a valid stack `NV_ENC_LOCK_BITSTREAM`.
+                unsafe {
+                    (*params).bitstreamSizeInBytes = LOCK_SIZE.get();
+                    (*params).bitstreamBufferPtr = if LOCK_SIZE.get() == 0 {
+                        std::ptr::dangling_mut::<c_void>()
+                    } else {
+                        ptr::null_mut()
+                    };
+                }
+            }
+            status
+        }
+        unsafe extern "C" fn mock_unlock(_: *mut c_void, _: NV_ENC_OUTPUT_PTR) -> NVENCSTATUS {
+            UNLOCK_CALLS.fetch_add(1, Ordering::Relaxed);
+            NVENCSTATUS::NV_ENC_SUCCESS
+        }
+        unsafe extern "C" fn mock_destroy_bs(_: *mut c_void, _: NV_ENC_OUTPUT_PTR) -> NVENCSTATUS {
+            DESTROY_BS_CALLS.fetch_add(1, Ordering::Relaxed);
+            NVENCSTATUS::NV_ENC_SUCCESS
+        }
+        unsafe extern "C" fn mock_destroy_enc(_: *mut c_void) -> NVENCSTATUS {
+            DESTROY_ENC_CALLS.fetch_add(1, Ordering::Relaxed);
+            NVENCSTATUS::NV_ENC_SUCCESS
+        }
+
+        let make_mock = |enc_ptr: *mut c_void, bs_ptr: *mut c_void| {
+            // SAFETY: kernel32.dll is a standard System32 library; mock callbacks never dereference handles.
+            let lib: Library = unsafe {
+                WindowsLibrary::load_with_flags("kernel32.dll", LOAD_LIBRARY_SEARCH_SYSTEM32)
+                    .unwrap()
+            }
+            .into();
+            NvencEncoder {
+                fn_list: NV_ENCODE_API_FUNCTION_LIST {
+                    version: NV_ENCODE_API_FUNCTION_LIST_VER,
+                    nvEncReconfigureEncoder: Some(mock_reconfig),
+                    nvEncRegisterResource: Some(mock_register),
+                    nvEncUnregisterResource: Some(mock_unregister),
+                    nvEncMapInputResource: Some(mock_map),
+                    nvEncUnmapInputResource: Some(mock_unmap),
+                    nvEncEncodePicture: Some(mock_encode),
+                    nvEncLockBitstream: Some(mock_lock),
+                    nvEncUnlockBitstream: Some(mock_unlock),
+                    nvEncDestroyBitstreamBuffer: Some(mock_destroy_bs),
+                    nvEncDestroyEncoder: Some(mock_destroy_enc),
+                    ..Default::default()
+                },
+                encoder_ptr: enc_ptr,
+                device_ptr: ptr::null_mut(),
+                input_format: NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12,
+                width: 320,
+                height: 240,
+                fps: 60,
+                codec: VideoCodec::H264,
+                encode_guid: NV_ENC_CODEC_H264_GUID,
+                preset_guid: NV_ENC_PRESET_P1_GUID,
+                selected_tuning: NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                output_bitstream: bs_ptr,
+                frame_count: 0,
+                encode_config: NV_ENC_CONFIG::default(),
+                registered_resources: std::collections::HashMap::new(),
+                _device_ref: None,
+                _lib: lib,
+            }
+        };
+
+        let mut dev = None;
+        let mut tex = None;
+        // SAFETY: Creates a WARP device and NV12 texture for exercising mock callbacks safely.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                None,
+            )
+            .unwrap();
+            let dev = dev.as_ref().unwrap();
+            dev.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: 320,
+                    Height: 240,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    ..Default::default()
+                },
+                None,
+                Some(&mut tex),
+            )
+            .unwrap();
+        }
+        let tex = tex.unwrap();
+        let mut out = Vec::new();
+
+        // Null encoder_ptr in Drop must skip destroying bitstream and encoder handles.
+        {
+            let _null_enc = make_mock(ptr::null_mut(), std::ptr::dangling_mut::<c_void>());
+        }
+        assert_eq!(DESTROY_BS_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(DESTROY_ENC_CALLS.load(Ordering::Relaxed), 0);
+
+        let mut enc = make_mock(
+            std::ptr::dangling_mut::<c_void>(),
+            std::ptr::dangling_mut::<c_void>(),
+        );
+        for status in [
+            NVENCSTATUS::NV_ENC_ERR_DEVICE_NOT_EXIST,
+            NVENCSTATUS::NV_ENC_ERR_INVALID_DEVICE,
+            NVENCSTATUS::NV_ENC_ERR_INVALID_ENCODERDEVICE,
+        ] {
+            RECONFIG_STATUS.set(status);
+            assert!(matches!(
+                enc.reconfigure(8_000, 60),
+                Err(EncodeError::DeviceLost)
+            ));
+        }
+
+        // RegisterResource device loss returns immediately without retrying.
+        REGISTER_CALLS.store(0, Ordering::Relaxed);
+        REGISTER_STATUS.set(NVENCSTATUS::NV_ENC_ERR_DEVICE_NOT_EXIST);
+        // SAFETY: `tex` is a live WARP texture matching `enc` dimensions; mock never dereferences it.
+        let res = unsafe { enc.encode_frame_raw_into_ex(tex.as_raw(), true, true, &mut out) };
+        assert!(matches!(res, Err(EncodeError::DeviceLost)));
+        assert_eq!(REGISTER_CALLS.load(Ordering::Relaxed), 1);
+        REGISTER_STATUS.set(NVENCSTATUS::NV_ENC_SUCCESS);
+
+        // MapInputResource device loss evicts cached registration.
+        MAP_STATUS.set(NVENCSTATUS::NV_ENC_ERR_INVALID_DEVICE);
+        let res = unsafe { enc.encode_frame_raw_into_ex(tex.as_raw(), true, true, &mut out) };
+        assert!(matches!(res, Err(EncodeError::DeviceLost)));
+        assert_eq!(enc.registered_resource_count(), 0);
+        MAP_STATUS.set(NVENCSTATUS::NV_ENC_SUCCESS);
+
+        // EncodePicture device loss unmaps and evicts cached registration.
+        UNMAP_CALLS.store(0, Ordering::Relaxed);
+        ENCODE_STATUS.set(NVENCSTATUS::NV_ENC_ERR_INVALID_ENCODERDEVICE);
+        let res = unsafe { enc.encode_frame_raw_into_ex(tex.as_raw(), true, true, &mut out) };
+        assert!(matches!(res, Err(EncodeError::DeviceLost)));
+        assert_eq!(UNMAP_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(enc.registered_resource_count(), 0);
+        ENCODE_STATUS.set(NVENCSTATUS::NV_ENC_SUCCESS);
+
+        // LockBitstream failure evicts cached registration and classifies DeviceLost.
+        UNMAP_CALLS.store(0, Ordering::Relaxed);
+        LOCK_STATUS.set(NVENCSTATUS::NV_ENC_ERR_DEVICE_NOT_EXIST);
+        let res = unsafe { enc.encode_frame_raw_into_ex(tex.as_raw(), true, true, &mut out) };
+        assert!(matches!(res, Err(EncodeError::DeviceLost)));
+        assert_eq!(UNMAP_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(enc.registered_resource_count(), 0);
+
+        // Empty bitstream is rejected after unlock and unmap.
+        LOCK_STATUS.set(NVENCSTATUS::NV_ENC_SUCCESS);
+        LOCK_SIZE.set(0);
+        UNLOCK_CALLS.store(0, Ordering::Relaxed);
+        UNMAP_CALLS.store(0, Ordering::Relaxed);
+        let res = unsafe { enc.encode_frame_raw_into_ex(tex.as_raw(), true, false, &mut out) };
+        assert!(matches!(res, Err(EncodeError::ProcessOutputFailed(_))));
+        assert_eq!(UNLOCK_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(UNMAP_CALLS.load(Ordering::Relaxed), 1);
+
+        drop(enc);
+        assert_eq!(DESTROY_BS_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(DESTROY_ENC_CALLS.load(Ordering::Relaxed), 1);
+        assert!(UNREGISTER_CALLS.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA hardware with NVENC"]
+    fn nvenc_system32_load_odd_m16_and_reconfigure_smoke() {
+        use windows::Win32::Graphics::{
+            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0},
+            Direct3D11::{D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION},
+            Dxgi::Common::DXGI_SAMPLE_DESC,
+        };
+
+        let mut device = None;
+        // SAFETY: Creates a local hardware D3D11 device for encoding smoke checks.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .unwrap();
+            let dev = device.as_ref().unwrap();
+            let mt = dev
+                .GetImmediateContext()
+                .unwrap()
+                .cast::<ID3D11Multithread>()
+                .unwrap();
+            let _ = mt.SetMultithreadProtected(true);
+        }
+        let device = device.unwrap();
+
+        for (w, h) in [(1366u32, 768u32), (1920u32, 1080u32)] {
+            let mut texture = None;
+            // SAFETY: Allocates a non-multisampled BGRA8 texture matching encoder dimensions.
+            unsafe {
+                device
+                    .CreateTexture2D(
+                        &D3D11_TEXTURE2D_DESC {
+                            Width: w,
+                            Height: h,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            ..Default::default()
+                        },
+                        None,
+                        Some(&mut texture),
+                    )
+                    .unwrap();
+            }
+            let texture = texture.unwrap();
+            let mut enc = NvencEncoder::new(&device, w, h, 60, 8_000, VideoCodec::H264).unwrap();
+            assert_eq!(
+                enc.encode_config.rcParams.multiPass,
+                NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED
+            );
+            assert_eq!(enc.encode_config.rcParams.enableTemporalAQ(), 0);
+            assert_eq!(enc.encode_config.rcParams.enableLookahead(), 0);
+            assert_eq!(enc.encode_config.rcParams.lookaheadDepth, 0);
+
+            let idr = enc.encode_frame(&texture, true).unwrap();
+            assert!(idr.is_keyframe && !idr.data.is_empty());
+            assert!(has_refresh_headers(VideoCodec::H264, &idr.data));
+            let p1 = enc.encode_frame(&texture, false).unwrap();
+            assert!(!p1.data.is_empty());
+            enc.reconfigure(4_000, 30).unwrap();
+            let idr2 = enc.encode_frame(&texture, true).unwrap();
+            assert!(idr2.is_keyframe && !idr2.data.is_empty());
+            eprintln!(
+                "nvenc {w}x{h} idr={}B/{}us p={}B/{}us reconf_idr={}B/{}us",
+                idr.data.len(),
+                idr.latency_us,
+                p1.data.len(),
+                p1.latency_us,
+                idr2.data.len(),
+                idr2.latency_us
+            );
+        }
     }
 }

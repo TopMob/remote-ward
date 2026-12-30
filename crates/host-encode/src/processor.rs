@@ -1,5 +1,9 @@
 use crate::EncodeError;
+use std::collections::HashMap;
 use std::mem::ManuallyDrop;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use windows::core::Interface;
 use windows::Win32::{
     Foundation::RECT,
@@ -10,6 +14,29 @@ mod compute;
 
 const RGB: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 const YUV: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+const MAX_CACHED_INPUT_VIEWS: usize = 8;
+
+fn validate_src_size(size: (u32, u32)) -> Result<(), EncodeError> {
+    if size.0 == 0 || size.1 == 0 || size.0 > i32::MAX as u32 || size.1 > i32::MAX as u32 {
+        return Err(EncodeError::Unsupported("invalid processor source size"));
+    }
+    Ok(())
+}
+
+fn validate_nv12_size(size: (u32, u32)) -> Result<(), EncodeError> {
+    if size.0 == 0
+        || size.1 == 0
+        || !size.0.is_multiple_of(2)
+        || !size.1.is_multiple_of(2)
+        || size.0 > i32::MAX as u32
+        || size.1 > i32::MAX as u32
+    {
+        return Err(EncodeError::Unsupported(
+            "NV12 dimensions must be positive and even",
+        ));
+    }
+    Ok(())
+}
 
 fn rect(size: (u32, u32)) -> RECT {
     RECT {
@@ -58,7 +85,7 @@ pub(crate) fn video_input(
         device,
         size,
         DXGI_FORMAT_B8G8R8A8_UNORM,
-        D3D11_BIND_RENDER_TARGET,
+        D3D11_BIND_FLAG(D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0),
     )
 }
 
@@ -104,6 +131,8 @@ impl Processor {
         dst: (u32, u32),
         video: impl FnOnce() -> Result<Video, EncodeError>,
     ) -> Result<Self, EncodeError> {
+        validate_src_size(src)?;
+        validate_nv12_size(dst)?;
         let probe = probe_frame(device, src)?;
         // SAFETY: Both converters submit work on the protected device.
         unsafe {
@@ -117,7 +146,7 @@ impl Processor {
                 Ok(p) => Ok(p),
                 Err(error) => {
                     device.GetDeviceRemovedReason()?;
-                    tracing::debug!(%error,"video processor unavailable, trying compute");
+                    tracing::warn!(%error, "video processor unavailable, trying compute");
                     let p = trial(Backend::Compute(compute::Compute::new(device, src, dst)?))?;
                     tracing::info!("using compute for NV12 scaling");
                     Ok(p)
@@ -143,19 +172,40 @@ impl Processor {
         }
     }
 
+    /// Converts a possibly transient input surface into the primary output without retaining it.
     pub fn convert(&self, input: &ID3D11Texture2D) -> Result<&ID3D11Texture2D, EncodeError> {
-        self.convert_into(input, self.output())?;
+        match &self.0 {
+            Backend::Video(v) => v.convert_into_impl(input, &v.output, false)?,
+            Backend::Compute(c) => c.convert_into_impl(input, c.output(), false)?,
+        }
         Ok(self.output())
     }
 
+    /// Converts a possibly transient input surface into `output` without retaining it.
     pub fn convert_into(
         &self,
         input: &ID3D11Texture2D,
         output: &ID3D11Texture2D,
     ) -> Result<(), EncodeError> {
         match &self.0 {
-            Backend::Video(v) => v.convert_into(input, output),
-            Backend::Compute(c) => c.convert_into(input, output),
+            Backend::Video(v) => v.convert_into_impl(input, output, false),
+            Backend::Compute(c) => c.convert_into_impl(input, output, false),
+        }
+    }
+
+    /// Converts a reusable input surface into `output`, caching input views across frames.
+    ///
+    /// Callers must only pass reusable pooled or owned surfaces; never pass transient
+    /// capture frames that must be released before the next acquire.
+    #[allow(dead_code)]
+    pub fn convert_into_cached(
+        &self,
+        input: &ID3D11Texture2D,
+        output: &ID3D11Texture2D,
+    ) -> Result<(), EncodeError> {
+        match &self.0 {
+            Backend::Video(v) => v.convert_into_impl(input, output, true),
+            Backend::Compute(c) => c.convert_into_impl(input, output, true),
         }
     }
 
@@ -167,6 +217,12 @@ impl Processor {
     }
 }
 
+struct CachedInputView {
+    view: ID3D11VideoProcessorInputView,
+    // Keeps the COM texture alive while cached so raw pointer keys cannot be aliased.
+    _texture_ref: ID3D11Texture2D,
+}
+
 struct Video {
     device: ID3D11VideoDevice,
     immediate: ID3D11DeviceContext,
@@ -176,6 +232,11 @@ struct Video {
     view: ID3D11VideoProcessorOutputView,
     output: ID3D11Texture2D,
     extra: Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    input_views: Mutex<HashMap<usize, CachedInputView>>,
+    #[cfg(test)]
+    view_creations: AtomicUsize,
+    #[cfg(test)]
+    view_cache_hits: AtomicUsize,
 }
 
 impl Video {
@@ -185,9 +246,11 @@ impl Video {
         dst: (u32, u32),
         fps: u32,
     ) -> Result<Self, EncodeError> {
+        validate_src_size(src)?;
+        validate_nv12_size(dst)?;
         let video = device.cast::<ID3D11VideoDevice>()?;
         let rate = DXGI_RATIONAL {
-            Numerator: fps,
+            Numerator: fps.max(1),
             Denominator: 1,
         };
         let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
@@ -258,6 +321,11 @@ impl Video {
                 view: view.ok_or(EncodeError::DeviceLost)?,
                 output,
                 extra: None,
+                input_views: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                view_creations: AtomicUsize::new(0),
+                #[cfg(test)]
+                view_cache_hits: AtomicUsize::new(0),
             };
             Ok(converter)
         }
@@ -289,10 +357,33 @@ impl Video {
         }
     }
 
-    pub fn convert_into(
+    fn create_input_view(
+        &self,
+        input: &ID3D11Texture2D,
+    ) -> Result<ID3D11VideoProcessorInputView, EncodeError> {
+        let mut view = None;
+        // SAFETY: `self.device`, `input`, and `self.formats` share one D3D11 device.
+        unsafe {
+            self.device.CreateVideoProcessorInputView(
+                input,
+                &self.formats,
+                &D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                },
+                Some(&mut view),
+            )?;
+        }
+        #[cfg(test)]
+        self.view_creations.fetch_add(1, Ordering::Relaxed);
+        view.ok_or(EncodeError::DeviceLost)
+    }
+
+    pub fn convert_into_impl(
         &self,
         input: &ID3D11Texture2D,
         output: &ID3D11Texture2D,
+        cache_input: bool,
     ) -> Result<(), EncodeError> {
         let target = if output == &self.output {
             &self.view
@@ -304,22 +395,39 @@ impl Video {
                 .ok_or(EncodeError::DeviceLost)?
                 .1
         };
-        // SAFETY: The input view owns a reference only through the blit. Release
+        let key = input.as_raw() as usize;
+        let view = if cache_input {
+            let mut cache = self
+                .input_views
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = cache.get(&key) {
+                #[cfg(test)]
+                self.view_cache_hits.fetch_add(1, Ordering::Relaxed);
+                entry.view.clone()
+            } else {
+                if cache.len() >= MAX_CACHED_INPUT_VIEWS {
+                    cache.clear();
+                }
+                let created = self.create_input_view(input)?;
+                cache.insert(
+                    key,
+                    CachedInputView {
+                        view: created.clone(),
+                        _texture_ref: input.clone(),
+                    },
+                );
+                created
+            }
+        } else {
+            self.create_input_view(input)?
+        };
+        // SAFETY: The input view owns a reference through the blit. Release
         // the generated binding's ManuallyDrop field on both success and failure.
         unsafe {
-            let mut view = None;
-            self.device.CreateVideoProcessorInputView(
-                input,
-                &self.formats,
-                &D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                    ..Default::default()
-                },
-                Some(&mut view),
-            )?;
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
-                pInputSurface: ManuallyDrop::new(Some(view.ok_or(EncodeError::DeviceLost)?)),
+                pInputSurface: ManuallyDrop::new(Some(view)),
                 ..Default::default()
             };
             let result = self.context.VideoProcessorBlt(
@@ -329,7 +437,16 @@ impl Video {
                 std::slice::from_ref(&stream),
             );
             ManuallyDrop::drop(&mut stream.pInputSurface);
-            result?;
+            if let Err(err) = result {
+                if cache_input {
+                    let mut cache = self
+                        .input_views
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache.remove(&key);
+                }
+                return Err(err.into());
+            }
             Ok(())
         }
     }
@@ -363,6 +480,316 @@ mod tests {
         assert_eq!(reference([255; 4]), [235, 128, 128]);
         assert_eq!(reference([0, 0, 255, 255]), [63, 102, 240]);
         assert_eq!(reference([255, 0, 0, 255]), [32, 240, 118]);
+    }
+
+    #[test]
+    fn rejects_zero_and_odd_nv12_dimensions() {
+        assert!(validate_src_size((0, 720)).is_err());
+        assert!(validate_src_size((1280, 0)).is_err());
+        assert!(validate_src_size((1365, 767)).is_ok());
+        assert!(validate_nv12_size((0, 720)).is_err());
+        assert!(validate_nv12_size((1365, 767)).is_err());
+        assert!(validate_nv12_size((1366, 767)).is_err());
+        assert!(validate_nv12_size((1366, 768)).is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires D3D11 video processing"]
+    fn hardware_caches_video_processor_input_view() {
+        let mut device = None;
+        // SAFETY: Creates a hardware device and reusable/transient textures for view cache checks.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .unwrap();
+            let device = device.unwrap();
+            let _ = device
+                .GetImmediateContext()
+                .unwrap()
+                .cast::<ID3D11Multithread>()
+                .unwrap()
+                .SetMultithreadProtected(true);
+            let tex = video_input(&device, (1366, 768)).unwrap();
+            let processor = Processor::new(&device, (1366, 768), (1366, 768), 60).unwrap();
+            let Backend::Video(ref video) = processor.0 else {
+                panic!("expected hardware video processor");
+            };
+            // Uncached `convert` and `convert_into` must never retain input textures or views.
+            let initial_creations = video.view_creations.load(Ordering::Relaxed);
+            processor.convert_into(&tex, processor.output()).unwrap();
+            assert_eq!(
+                video.view_creations.load(Ordering::Relaxed),
+                initial_creations + 1
+            );
+            assert_eq!(video.view_cache_hits.load(Ordering::Relaxed), 0);
+            assert!(video.input_views.lock().unwrap().is_empty());
+            // Explicit `convert_into_cached` caches reusable input views once across calls.
+            for _ in 0..4 {
+                processor
+                    .convert_into_cached(&tex, processor.output())
+                    .unwrap();
+            }
+            assert_eq!(
+                video.view_creations.load(Ordering::Relaxed),
+                initial_creations + 2
+            );
+            assert_eq!(video.view_cache_hits.load(Ordering::Relaxed), 3);
+            assert_eq!(video.input_views.lock().unwrap().len(), 1);
+            let _ = processor.convert(&tex).unwrap();
+            assert_eq!(
+                video.view_creations.load(Ordering::Relaxed),
+                initial_creations + 3
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires D3D11 NV12 plane UAVs"]
+    fn compute_native_1to1_sharp_luma_and_copy_counts() {
+        let (w, h) = (256u32, 128u32);
+        let mut device = None;
+        // SAFETY: Validates 1:1 compute shader output and SRV fast path on a hardware device.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .unwrap();
+            let device = device.unwrap();
+            let immediate = device.GetImmediateContext().unwrap();
+            let _ = immediate
+                .cast::<ID3D11Multithread>()
+                .unwrap()
+                .SetMultithreadProtected(true);
+            let srv_input = video_input(&device, (w, h)).unwrap();
+            let transient_srv = video_input(&device, (w, h)).unwrap();
+            let non_srv_input = texture(
+                &device,
+                (w, h),
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                D3D11_BIND_FLAG(0),
+            )
+            .unwrap();
+            let pixels: Vec<[u8; 4]> = (0..w * h)
+                .map(|i| {
+                    let x = i % w;
+                    if x % 2 == 0 {
+                        [0, 0, 0, 255]
+                    } else {
+                        [255, 255, 255, 255]
+                    }
+                })
+                .collect();
+            for tex in [&srv_input, &transient_srv, &non_srv_input] {
+                immediate.UpdateSubresource(tex, 0, None, pixels.as_ptr().cast(), w * 4, 0);
+            }
+            let processor = Processor::prepare(&device, (w, h), (w, h), || {
+                Err(EncodeError::Unsupported("test"))
+            })
+            .unwrap();
+            let Backend::Compute(ref compute) = processor.0 else {
+                panic!("expected compute backend");
+            };
+            let direct_before = compute.direct_srv_hits.load(Ordering::Relaxed);
+            let copy_before = compute.copy_hits.load(Ordering::Relaxed);
+            // Default `convert_into` must still use direct SRV without retaining the texture.
+            processor
+                .convert_into(&transient_srv, processor.output())
+                .unwrap();
+            assert_eq!(
+                compute.direct_srv_hits.load(Ordering::Relaxed),
+                direct_before + 1
+            );
+            assert_eq!(compute.copy_hits.load(Ordering::Relaxed), copy_before);
+            assert!(compute.srv_cache_is_empty());
+            for _ in 0..4 {
+                processor
+                    .convert_into_cached(&srv_input, processor.output())
+                    .unwrap();
+            }
+            assert_eq!(
+                compute.direct_srv_hits.load(Ordering::Relaxed),
+                direct_before + 5
+            );
+            assert_eq!(compute.copy_hits.load(Ordering::Relaxed), copy_before);
+            assert_eq!(compute.srv_cache_len(), 1);
+            processor
+                .convert_into(&non_srv_input, processor.output())
+                .unwrap();
+            assert_eq!(compute.copy_hits.load(Ordering::Relaxed), copy_before + 1);
+
+            let mut staging = None;
+            device
+                .CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: w,
+                        Height: h,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_NV12,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_STAGING,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&mut staging),
+                )
+                .unwrap();
+            let staging = staging.unwrap();
+            immediate.CopyResource(&staging, processor.output());
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            immediate
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .unwrap();
+            for x in 0..w {
+                let y = *mapped.pData.cast::<u8>().add(x as usize);
+                let expected = if x % 2 == 0 { 16 } else { 235 };
+                assert_eq!(y, expected, "1:1 luma blur at x={x}");
+            }
+            immediate.Unmap(&staging, 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires D3D11 NV12 plane UAVs"]
+    fn compute_4k_to_540p_has_no_dead_chroma_pixels() {
+        let (src_w, src_h) = (3840u32, 2160u32);
+        let (dst_w, dst_h) = (960u32, 540u32);
+        let mut device = None;
+        // SAFETY: Checks every sub-pixel phase in 4K->540p compute downscaling.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .unwrap();
+            let device = device.unwrap();
+            let immediate = device.GetImmediateContext().unwrap();
+            let _ = immediate
+                .cast::<ID3D11Multithread>()
+                .unwrap()
+                .SetMultithreadProtected(true);
+            let input = video_input(&device, (src_w, src_h)).unwrap();
+            let processor = Processor::prepare(&device, (src_w, src_h), (dst_w, dst_h), || {
+                Err(EncodeError::Unsupported("test"))
+            })
+            .unwrap();
+            let mut staging = None;
+            device
+                .CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: dst_w,
+                        Height: dst_h,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_NV12,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_STAGING,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&mut staging),
+                )
+                .unwrap();
+            let staging = staging.unwrap();
+            let mut pixels = vec![[0u8, 0, 0, 255]; (src_w * src_h) as usize];
+            for phase in 0..8usize {
+                pixels.fill([0, 0, 0, 255]);
+                for y in 0..src_h as usize {
+                    for x in (phase..src_w as usize).step_by(8) {
+                        pixels[y * src_w as usize + x] = [0, 0, 255, 255];
+                    }
+                }
+                immediate.UpdateSubresource(&input, 0, None, pixels.as_ptr().cast(), src_w * 4, 0);
+                processor.convert_into(&input, processor.output()).unwrap();
+                immediate.CopyResource(&staging, processor.output());
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                immediate
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .unwrap();
+                let cr = *mapped
+                    .pData
+                    .cast::<u8>()
+                    .add(((dst_h + dst_h / 4) * mapped.RowPitch + (dst_w / 2) + 1) as usize);
+                immediate.Unmap(&staging, 0);
+                assert!(
+                    cr > 135,
+                    "vertical stripe phase={phase} missed chroma (cr={cr})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires D3D11 video processing and NV12 plane UAVs"]
+    fn odd_source_and_non_multiple_of_16_dimensions() {
+        let mut device = None;
+        // SAFETY: Validates non-multiple-of-16 and odd-source dimensions on hardware backends.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .unwrap();
+            let device = device.unwrap();
+            let _ = device
+                .GetImmediateContext()
+                .unwrap()
+                .cast::<ID3D11Multithread>()
+                .unwrap()
+                .SetMultithreadProtected(true);
+            for (src, dst) in [((1366, 768), (1366, 768)), ((1365, 767), (1364, 766))] {
+                let input = video_input(&device, src).unwrap();
+                let video = Processor::new(&device, src, dst, 60).unwrap();
+                let _ = video.convert(&input).unwrap();
+                let compute =
+                    Processor::prepare(&device, src, dst, || Err(EncodeError::Unsupported("test")))
+                        .unwrap();
+                let _ = compute.convert(&input).unwrap();
+            }
+            assert!(matches!(
+                Processor::new(&device, (1365, 767), (1365, 767), 60),
+                Err(EncodeError::Unsupported(_))
+            ));
+        }
     }
 
     #[test]

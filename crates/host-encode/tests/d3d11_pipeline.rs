@@ -208,11 +208,46 @@ fn copied_pixels_survive_device_changes_and_direct_input_is_preserved() {
         assert_eq!(active.load(Ordering::Acquire), 1);
     }
     assert_eq!(missing.load(Ordering::Relaxed), 3);
-    pipeline.idle();
-    assert_eq!(active.load(Ordering::Acquire), 0);
+    let retired = pipeline.idle_take().expect("active encoder taken");
+    assert_eq!(pipeline.codec(), None);
     assert_eq!(pipeline.dimensions(), Some((320, 240)));
+    assert_eq!(active.load(Ordering::Acquire), 1);
+    drop(retired);
+    assert_eq!(active.load(Ordering::Acquire), 0);
     pipeline.reset();
     assert_eq!(pipeline.dimensions(), None);
+}
+
+#[test]
+#[ignore = "requires D3D11 hardware"]
+fn dxgi_mft_rejects_unprotected_hardware_context() {
+    use host_encode::MftFactory;
+    let mut device = None;
+    // SAFETY: Creates an isolated hardware D3D11 device without enabling multithread protection.
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            None,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+        .unwrap();
+    }
+    let device = device.unwrap();
+    let settings = Settings {
+        codec: VideoCodec::H264,
+        fps: 60,
+        bitrate_kbps: 10_000,
+    };
+    assert!(matches!(
+        MftFactory::Dxgi.open(&device, (320, 240), InputFormat::Nv12, settings),
+        Err(EncodeError::Unsupported(_))
+    ));
 }
 
 #[test]

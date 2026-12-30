@@ -19,7 +19,7 @@ use windows::{
         Foundation::{E_NOINTERFACE, E_POINTER, S_OK},
         Graphics::{
             Direct3D11::*,
-            Dxgi::{Common::*, IDXGIDevice},
+            Dxgi::{Common::*, IDXGIDevice, DXGI_ERROR_WAS_STILL_DRAWING},
         },
         Media::MediaFoundation::*,
         System::Com::*,
@@ -54,6 +54,9 @@ const EVENT_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
 const HANDLE_DROP_WAIT: Duration = Duration::from_millis(150);
 const RATE_REOPEN_COOLDOWN: Duration = Duration::from_secs(2);
 const QUALITY_VS_SPEED_FAST: u32 = 33;
+const STAGING_RING_LEN: usize = 2;
+const DXGI_POOL_CAPACITY: usize = 4;
+const DXGI_POOL_MAX_LIVE: usize = 8;
 
 mod bitstream;
 use bitstream::{finish_unit, MAX_UNIT};
@@ -602,6 +605,16 @@ impl Drop for BufferLock<'_> {
     }
 }
 
+fn map_read_with_fallback<T>(
+    mut try_map: impl FnMut(u32) -> windows::core::Result<T>,
+) -> Result<(T, bool)> {
+    match try_map(D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32) {
+        Ok(mapped) => Ok((mapped, false)),
+        Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => Ok((try_map(0)?, true)),
+        Err(e) => Err(e.into()),
+    }
+}
+
 struct MappedRead<'a> {
     ctx: &'a ID3D11DeviceContext,
     resource: &'a ID3D11Texture2D,
@@ -609,22 +622,388 @@ struct MappedRead<'a> {
 }
 
 impl<'a> MappedRead<'a> {
-    fn new(ctx: &'a ID3D11DeviceContext, resource: &'a ID3D11Texture2D) -> Result<Self> {
-        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: Read-only mapping of a staging texture created on `ctx`'s device.
-        unsafe {
-            ctx.Map(resource, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
-        }
-        Ok(Self { ctx, resource, map })
+    fn new_with_fallback(
+        ctx: &'a ID3D11DeviceContext,
+        resource: &'a ID3D11Texture2D,
+    ) -> Result<(Self, bool)> {
+        let (map, waited) = map_read_with_fallback(|flags| {
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            // SAFETY: Read-only mapping of a staging texture created on `ctx`'s device.
+            unsafe {
+                ctx.Map(resource, 0, D3D11_MAP_READ, flags, Some(&mut map))?;
+            }
+            Ok(map)
+        })?;
+        Ok((Self { ctx, resource, map }, waited))
     }
 }
 
 impl Drop for MappedRead<'_> {
     fn drop(&mut self) {
-        // SAFETY: Unmaps subresource 0 mapped by `MappedRead::new`.
+        // SAFETY: Unmaps subresource 0 mapped by `MappedRead::new_with_fallback`.
         unsafe {
             self.ctx.Unmap(self.resource, 0);
         }
+    }
+}
+
+struct StagingRing {
+    slots: [ID3D11Texture2D; STAGING_RING_LEN],
+    next: usize,
+    waited_fallbacks: u64,
+}
+
+impl StagingRing {
+    fn new(device: &ID3D11Device, size: (u32, u32)) -> Result<Self> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0,
+            Height: size.1,
+            Format: DXGI_FORMAT_NV12,
+            ArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let create = || -> Result<ID3D11Texture2D> {
+            let mut texture = None;
+            // SAFETY: A read-only staging resource matching the NV12 input.
+            unsafe {
+                device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+            }
+            texture.ok_or(EncodeError::DeviceLost)
+        };
+        Ok(Self {
+            slots: [create()?, create()?],
+            next: 0,
+            waited_fallbacks: 0,
+        })
+    }
+
+    fn copy_and_map<'a>(
+        &'a mut self,
+        ctx: &'a ID3D11DeviceContext,
+        input: &ID3D11Texture2D,
+    ) -> Result<(MappedRead<'a>, usize)> {
+        let index = self.next;
+        self.next = (self.next + 1) % self.slots.len();
+        let slot = &self.slots[index];
+        // SAFETY: Both textures are matching NV12 resources on `ctx`'s device.
+        // Flush submits the copy before the non-blocking map attempt.
+        unsafe {
+            ctx.CopyResource(slot, input);
+            ctx.Flush();
+        }
+        let (mapped, waited) = MappedRead::new_with_fallback(ctx, slot)?;
+        if waited {
+            self.waited_fallbacks = self.waited_fallbacks.saturating_add(1);
+        }
+        Ok((mapped, index))
+    }
+}
+
+fn ensure_multithread_protected(device: &ID3D11Device) -> Result<ID3D11DeviceContext> {
+    // SAFETY: Queries the device's immediate context and its multithread interface.
+    unsafe {
+        let context = device.GetImmediateContext()?;
+        let multithread = context
+            .cast::<ID3D11Multithread>()
+            .map_err(|_| EncodeError::Unsupported("D3D11 multithread interface unavailable"))?;
+        if !multithread.GetMultithreadProtected().as_bool() {
+            return Err(EncodeError::Unsupported("unprotected D3D11 context"));
+        }
+        Ok(context)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TextureKey {
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+}
+
+impl TextureKey {
+    fn from_desc(desc: &D3D11_TEXTURE2D_DESC) -> Self {
+        Self {
+            width: desc.Width,
+            height: desc.Height,
+            format: desc.Format,
+        }
+    }
+}
+
+struct DxgiPoolState {
+    free: VecDeque<(TextureKey, ID3D11Texture2D)>,
+    closed: bool,
+}
+
+struct DxgiPoolInner {
+    state: Mutex<DxgiPoolState>,
+    in_flight: AtomicUsize,
+}
+
+impl DxgiPoolInner {
+    fn lock(&self) -> std::sync::MutexGuard<'_, DxgiPoolState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn return_texture(&self, key: TextureKey, texture: ID3D11Texture2D) {
+        let mut state = self.lock();
+        if !state.closed && state.free.len() < DXGI_POOL_CAPACITY {
+            state.free.push_back((key, texture));
+        }
+    }
+}
+
+struct DxgiLease {
+    pool: Arc<DxgiPoolInner>,
+}
+
+impl DxgiLease {
+    fn try_acquire(pool: &Arc<DxgiPoolInner>, limit: usize) -> Result<Self> {
+        if !try_acquire_worker(&pool.in_flight, limit) {
+            return Err(EncodeError::Busy);
+        }
+        Ok(Self {
+            pool: Arc::clone(pool),
+        })
+    }
+}
+
+impl Drop for DxgiLease {
+    fn drop(&mut self) {
+        self.pool.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn is_uniquely_owned(texture: &ID3D11Texture2D) -> bool {
+    // SAFETY: Temporarily increments and immediately decrements the COM reference
+    // count of a live D3D11 texture to verify no external holder retains it.
+    unsafe {
+        let added = (texture.vtable().base__.base__.base__.AddRef)(texture.as_raw());
+        let remaining = (texture.vtable().base__.base__.base__.Release)(texture.as_raw());
+        added == 2 && remaining == 1
+    }
+}
+
+#[repr(C)]
+struct DxgiReturnCallback {
+    vtable: *const IMFAsyncCallback_Vtbl,
+    refs: AtomicU32,
+    slot: Mutex<Option<(DxgiLease, TextureKey, ID3D11Texture2D)>>,
+}
+
+impl DxgiReturnCallback {
+    const VTABLE: IMFAsyncCallback_Vtbl = IMFAsyncCallback_Vtbl {
+        base__: windows::core::IUnknown_Vtbl {
+            QueryInterface: Self::query_interface,
+            AddRef: Self::add_ref,
+            Release: Self::release,
+        },
+        GetParameters: Self::get_parameters,
+        Invoke: Self::invoke,
+    };
+
+    fn into_interface(
+        lease: DxgiLease,
+        key: TextureKey,
+        texture: ID3D11Texture2D,
+    ) -> IMFAsyncCallback {
+        let raw = Box::into_raw(Box::new(Self {
+            vtable: &Self::VTABLE,
+            refs: AtomicU32::new(1),
+            slot: Mutex::new(Some((lease, key, texture))),
+        }))
+        .cast::<c_void>();
+        // SAFETY: `raw` points to a heap-allocated `DxgiReturnCallback` starting with
+        // `IMFAsyncCallback_Vtbl` and holding one owned reference.
+        unsafe { IMFAsyncCallback::from_raw(raw) }
+    }
+
+    unsafe extern "system" fn query_interface(
+        this: *mut c_void,
+        iid: *const GUID,
+        interface: *mut *mut c_void,
+    ) -> HRESULT {
+        if interface.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: `interface` was checked non-null above.
+        unsafe { *interface = std::ptr::null_mut() };
+        if iid.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: `iid` was checked non-null above.
+        let iid = unsafe { *iid };
+        if iid == IUnknown::IID || iid == IMFAsyncCallback::IID {
+            // SAFETY: `this` is a live `DxgiReturnCallback` and `interface` is non-null.
+            unsafe {
+                Self::add_ref(this);
+                *interface = this;
+            }
+            S_OK
+        } else {
+            E_NOINTERFACE
+        }
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        // SAFETY: COM guarantees `this` points to a live `DxgiReturnCallback`.
+        let cb = unsafe { &*(this.cast::<Self>()) };
+        cb.refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        // SAFETY: COM guarantees `this` points to a live `DxgiReturnCallback`.
+        let cb = unsafe { &*(this.cast::<Self>()) };
+        let prev = cb.refs.fetch_sub(1, Ordering::Release);
+        if prev == 1 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            // SAFETY: Refcount reached zero with Acquire ordering; `this` was
+            // allocated with `Box::into_raw` in `DxgiReturnCallback::into_interface`.
+            unsafe { drop(Box::from_raw(this.cast::<Self>())) };
+            0
+        } else {
+            prev - 1
+        }
+    }
+
+    unsafe extern "system" fn get_parameters(
+        _this: *mut c_void,
+        flags: *mut u32,
+        queue: *mut u32,
+    ) -> HRESULT {
+        if flags.is_null() || queue.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: Non-null output pointers validated above.
+        unsafe {
+            *flags = MFASYNC_FAST_IO_PROCESSING_CALLBACK;
+            *queue = MFASYNC_CALLBACK_QUEUE_MULTITHREADED;
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn invoke(this: *mut c_void, result: *mut c_void) -> HRESULT {
+        // SAFETY: `this` is a live `DxgiReturnCallback`.
+        let cb = unsafe { &*(this.cast::<Self>()) };
+        let Some((lease, key, texture)) = cb.slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+        else {
+            return S_OK;
+        };
+        let detached = !result.is_null()
+            && (|| -> Option<()> {
+                // SAFETY: `result` is a borrowed `IMFAsyncResult` owned by Media Foundation.
+                let async_result = unsafe { IMFAsyncResult::from_raw_borrowed(&result) }?;
+                let sample: IMFSample = unsafe { async_result.GetObject().ok()?.cast().ok()? };
+                unsafe {
+                    sample.RemoveAllBuffers().ok()?;
+                }
+                Some(())
+            })()
+            .is_some();
+        if detached && is_uniquely_owned(&texture) {
+            lease.pool.return_texture(key, texture);
+        }
+        drop(lease);
+        S_OK
+    }
+}
+
+struct DxgiSurfacePool {
+    inner: Arc<DxgiPoolInner>,
+}
+
+impl DxgiSurfacePool {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(DxgiPoolInner {
+                state: Mutex::new(DxgiPoolState {
+                    free: VecDeque::with_capacity(DXGI_POOL_CAPACITY),
+                    closed: false,
+                }),
+                in_flight: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    fn acquire_texture(
+        &self,
+        device: &ID3D11Device,
+        desc: &D3D11_TEXTURE2D_DESC,
+    ) -> Result<(DxgiLease, ID3D11Texture2D)> {
+        let lease = DxgiLease::try_acquire(&self.inner, DXGI_POOL_MAX_LIVE)?;
+        let key = TextureKey::from_desc(desc);
+        let reused = {
+            let mut state = self.inner.lock();
+            let mut found = None;
+            while let Some((entry_key, tex)) = state.free.pop_front() {
+                if entry_key == key {
+                    found = Some(tex);
+                    break;
+                }
+            }
+            found
+        };
+        let texture = match reused {
+            Some(tex) => tex,
+            None => {
+                let mut created = None;
+                // SAFETY: Valid NV12 render-target texture descriptor on `device`.
+                unsafe {
+                    device.CreateTexture2D(desc, None, Some(&mut created))?;
+                }
+                created.ok_or(EncodeError::DeviceLost)?
+            }
+        };
+        Ok((lease, texture))
+    }
+
+    fn checkout_sample(
+        &self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        source: &ID3D11Texture2D,
+        packed_input_size: u32,
+    ) -> Result<(IMFSample, IMFMediaBuffer)> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: Reads descriptor metadata from the live source texture.
+        unsafe {
+            source.GetDesc(&mut desc);
+        }
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+        desc.MiscFlags = 0;
+        let key = TextureKey::from_desc(&desc);
+        let (lease, owned) = self.acquire_texture(device, &desc)?;
+        // SAFETY: Copies onto the owned texture on the protected immediate context
+        // and flushes before creating the DXGI surface buffer so the MFT's device
+        // context sees the completed copy.
+        unsafe {
+            context.CopyResource(&owned, source);
+            context.Flush();
+            let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &owned, 0, false)?;
+            let max_len = buffer.GetMaxLength().unwrap_or(packed_input_size);
+            buffer.SetCurrentLength(packed_input_size.min(max_len))?;
+            let tracked = MFCreateTrackedSample()?;
+            let sample: IMFSample = tracked.cast()?;
+            sample.AddBuffer(&buffer)?;
+            let callback = DxgiReturnCallback::into_interface(lease, key, owned);
+            tracked.SetAllocator(&callback, None)?;
+            Ok((sample, buffer))
+        }
+    }
+}
+
+impl Drop for DxgiSurfacePool {
+    fn drop(&mut self) {
+        let mut state = self.inner.lock();
+        state.closed = true;
+        state.free.clear();
     }
 }
 
@@ -826,6 +1205,9 @@ impl EncoderFactory for Factory {
             return Err(EncodeError::Unsupported("invalid NV12 dimensions"));
         }
         validate_settings(settings)?;
+        if *self == Factory::Dxgi {
+            let _ = ensure_multithread_protected(device)?;
+        }
         let (tx, requests) = mpsc::sync_channel::<Request>(1);
         let (answers, rx) = mpsc::channel();
         let (done_tx, done) = mpsc::sync_channel(1);
@@ -873,30 +1255,14 @@ impl EncoderFactory for Factory {
                     let mut profile = std::env::var("REMOTE_WARD_MFT_PROFILE")
                         .is_ok_and(|v| v == "1")
                         .then(|| Vec::with_capacity(60));
-                    let mut staging = None;
-                    let desc = D3D11_TEXTURE2D_DESC {
-                        Width: size.0,
-                        Height: size.1,
-                        Format: DXGI_FORMAT_NV12,
-                        ArraySize: 1,
-                        MipLevels: 1,
-                        SampleDesc: DXGI_SAMPLE_DESC {
-                            Count: 1,
-                            Quality: 0,
-                        },
-                        Usage: D3D11_USAGE_STAGING,
-                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                        ..Default::default()
-                    };
-                    if dxgi.is_none() {
+                    let mut staging = if dxgi.is_none() {
                         if worker_cancel.is_cancelled() {
                             return Err(EncodeError::WorkerStopped);
                         }
-                        // SAFETY: A read-only staging resource matching the NV12 input.
-                        unsafe {
-                            device.CreateTexture2D(&desc, None, Some(&mut staging))?;
-                        }
-                    }
+                        Some(StagingRing::new(&device, size)?)
+                    } else {
+                        None
+                    };
                     // SAFETY: The capture device is retained for the life of the worker.
                     let ctx = unsafe { device.GetImmediateContext()? };
                     let mut current = settings;
@@ -974,13 +1340,9 @@ impl EncoderFactory for Factory {
                         let height = size.1;
                         let frame_result =
                             active.frame(refresh, job.scratch, surface, |dst, len| {
-                                let staging = staging.as_ref().ok_or(EncodeError::DeviceLost)?;
-                                // SAFETY: Both textures are matching NV12 resources on `device`.
-                                unsafe {
-                                    ctx.CopyResource(staging, &job.input);
-                                }
+                                let ring = staging.as_mut().ok_or(EncodeError::DeviceLost)?;
                                 let before_map = Instant::now();
-                                let mapped = MappedRead::new(&ctx, staging)?;
+                                let (mapped, _slot) = ring.copy_and_map(&ctx, &job.input)?;
                                 let before_copy = Instant::now();
                                 map_us = before_copy.duration_since(before_map).as_micros() as u64;
                                 if mapped.map.RowPitch < size.0 || mapped.map.pData.is_null() {
@@ -1013,12 +1375,15 @@ impl EncoderFactory for Factory {
                                     samples.sort_unstable_by_key(|s| s[i]);
                                     p95[i] = samples[56][i];
                                 }
+                                let waited_fallbacks =
+                                    staging.as_ref().map_or(0, |r| r.waited_fallbacks);
                                 tracing::info!(
                                     ?mode,
                                     codec = ?current.codec,
                                     map_us = p95[0],
                                     copy_us = p95[1],
                                     processing_us = p95[2],
+                                    waited_fallbacks,
                                     "MFT p95 (60 frames)"
                                 );
                                 samples.clear();
@@ -1203,6 +1568,8 @@ struct Transform {
     adapter: Option<i64>,
     transform: IMFTransform,
     _manager: Option<IMFDXGIDeviceManager>,
+    dxgi_context: Option<(ID3D11Device, ID3D11DeviceContext)>,
+    dxgi_pool: Option<DxgiSurfacePool>,
     api: ICodecAPI,
     events: Option<EventBridge>,
     input: u32,
@@ -1349,7 +1716,10 @@ impl Transform {
                 None
             };
             let mut manager = None;
+            let mut dxgi_context = None;
+            let mut dxgi_pool = None;
             if let Some(dev) = device {
+                let context = ensure_multithread_protected(dev)?;
                 if t.GetAttributes()?.GetUINT32(&MF_SA_D3D11_AWARE)? == 0 {
                     return Err(EncodeError::Unsupported("MFT is not D3D11 aware"));
                 }
@@ -1358,6 +1728,8 @@ impl Transform {
                 let mgr = manager.as_ref().ok_or(EncodeError::DeviceLost)?;
                 mgr.ResetDevice(dev, token)?;
                 t.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)?;
+                dxgi_context = Some((dev.clone(), context));
+                dxgi_pool = Some(DxgiSurfacePool::new());
             }
             let api: ICodecAPI = t.cast()?;
             let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
@@ -1425,6 +1797,8 @@ impl Transform {
                 reusable: None,
                 transform: t,
                 _manager: manager,
+                dxgi_context,
+                dxgi_pool,
                 api,
                 events,
                 input: input[0],
@@ -1580,29 +1954,20 @@ impl Transform {
                     .SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32))?;
             }
             let (sample, buffer) = if let Some(texture) = surface {
-                let mut owned = None;
                 if self.input_info.dwFlags & MFT_INPUT_STREAM_DOES_NOT_ADDREF.0 as u32 == 0 {
-                    let device = texture.GetDevice()?;
-                    let mut desc = D3D11_TEXTURE2D_DESC::default();
-                    texture.GetDesc(&mut desc);
-                    desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
-                    desc.MiscFlags = 0;
-                    device.CreateTexture2D(&desc, None, Some(&mut owned))?;
-                    device
-                        .GetImmediateContext()?
-                        .CopyResource(owned.as_ref().ok_or(EncodeError::DeviceLost)?, texture);
+                    let (device, context) =
+                        self.dxgi_context.as_ref().ok_or(EncodeError::DeviceLost)?;
+                    let pool = self.dxgi_pool.as_ref().ok_or(EncodeError::DeviceLost)?;
+                    pool.checkout_sample(device, context, texture, self.packed_input_size)?
+                } else {
+                    let buffer =
+                        MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)?;
+                    let max_len = buffer.GetMaxLength().unwrap_or(self.packed_input_size);
+                    buffer.SetCurrentLength(self.packed_input_size.min(max_len))?;
+                    let sample = MFCreateSample()?;
+                    sample.AddBuffer(&buffer)?;
+                    (sample, buffer)
                 }
-                let buffer = MFCreateDXGISurfaceBuffer(
-                    &ID3D11Texture2D::IID,
-                    owned.as_ref().unwrap_or(texture),
-                    0,
-                    false,
-                )?;
-                let max_len = buffer.GetMaxLength().unwrap_or(self.packed_input_size);
-                buffer.SetCurrentLength(self.packed_input_size.min(max_len))?;
-                let sample = MFCreateSample()?;
-                sample.AddBuffer(&buffer)?;
-                (sample, buffer)
             } else {
                 let (sample, buffer) = match self.reusable.take() {
                     Some(pair) => pair,
@@ -2467,6 +2832,257 @@ mod tests {
             pool.fetch_sub(1, Ordering::Relaxed);
         }
         assert_eq!(pool.load(Ordering::Relaxed), 0);
+    }
+
+    fn create_warp_device(protected: bool) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+        let mut device = None;
+        let mut context = None;
+        // SAFETY: Creates an isolated WARP D3D11 device for unit testing.
+        let hr = unsafe {
+            D3D11CreateDevice(
+                None,
+                windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+                None,
+                D3D11_CREATE_DEVICE_FLAG(0),
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        };
+        if hr.is_err() {
+            return None;
+        }
+        let device = device?;
+        let context = context?;
+        if protected {
+            // SAFETY: Enables multithread protection on the test device context.
+            unsafe {
+                let _ = context
+                    .cast::<ID3D11Multithread>()
+                    .unwrap()
+                    .SetMultithreadProtected(true);
+            }
+        }
+        Some((device, context))
+    }
+
+    fn create_nv12_texture(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        fill: Option<u8>,
+    ) -> ID3D11Texture2D {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            ..Default::default()
+        };
+        let rows = nv12_rows(height).unwrap();
+        let data = fill.map(|v| vec![v; width as usize * rows]);
+        let init = data.as_ref().map(|bytes| D3D11_SUBRESOURCE_DATA {
+            pSysMem: bytes.as_ptr().cast(),
+            SysMemPitch: width,
+            ..Default::default()
+        });
+        let mut texture = None;
+        // SAFETY: Valid NV12 descriptor and optional initialized tightly packed plane buffer.
+        unsafe {
+            device
+                .CreateTexture2D(
+                    &desc,
+                    init.as_ref().map(|s| s as *const _),
+                    Some(&mut texture),
+                )
+                .unwrap();
+        }
+        texture.unwrap()
+    }
+
+    #[test]
+    fn dxgi_factory_rejects_unprotected_d3d11_context() {
+        let Some((device, context)) = create_warp_device(false) else {
+            return;
+        };
+        let settings = Settings {
+            codec: VideoCodec::H264,
+            fps: 60,
+            bitrate_kbps: 10_000,
+        };
+        assert!(matches!(
+            Factory::Dxgi.open(&device, (320, 240), InputFormat::Nv12, settings),
+            Err(EncodeError::Unsupported(_))
+        ));
+        assert!(matches!(
+            ensure_multithread_protected(&device),
+            Err(EncodeError::Unsupported(_))
+        ));
+        // SAFETY: Enables multithread protection on the isolated test device context.
+        unsafe {
+            let _ = context
+                .cast::<ID3D11Multithread>()
+                .unwrap()
+                .SetMultithreadProtected(true);
+        }
+        assert!(ensure_multithread_protected(&device).is_ok());
+    }
+
+    #[test]
+    fn staging_map_retries_blocking_only_on_was_still_drawing() {
+        let mut flags = Vec::new();
+        let (val, waited) = map_read_with_fallback(|flag| {
+            flags.push(flag);
+            Ok(42usize)
+        })
+        .unwrap();
+        assert_eq!((val, waited), (42, false));
+        assert_eq!(flags, vec![D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32]);
+
+        let mut flags = Vec::new();
+        let (val, waited) = map_read_with_fallback(|flag| {
+            flags.push(flag);
+            if flag != 0 {
+                Err(windows::core::Error::from(DXGI_ERROR_WAS_STILL_DRAWING))
+            } else {
+                Ok(99usize)
+            }
+        })
+        .unwrap();
+        assert_eq!((val, waited), (99, true));
+        assert_eq!(flags, vec![D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, 0]);
+
+        let mut flags = Vec::new();
+        let err = map_read_with_fallback::<usize>(|flag| {
+            flags.push(flag);
+            Err(windows::core::Error::from(
+                windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED,
+            ))
+        })
+        .unwrap_err();
+        assert!(matches!(err, EncodeError::Windows(_)));
+        assert_eq!(flags, vec![D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32]);
+
+        let err = map_read_with_fallback::<usize>(|_| {
+            Err(windows::core::Error::from(DXGI_ERROR_WAS_STILL_DRAWING))
+        })
+        .unwrap_err();
+        assert!(matches!(err, EncodeError::Windows(_)));
+    }
+
+    #[test]
+    fn staging_ring_alternates_two_slots_and_reads_back_on_warp() {
+        let Some((device, context)) = create_warp_device(true) else {
+            return;
+        };
+        let tex_a = create_nv12_texture(&device, 64, 64, Some(0x22));
+        let tex_b = create_nv12_texture(&device, 64, 64, Some(0x77));
+        let mut ring = StagingRing::new(&device, (64, 64)).unwrap();
+        assert_ne!(ring.slots[0].as_raw(), ring.slots[1].as_raw());
+        let mut seen_indices = Vec::new();
+        let mut seen_bytes = Vec::new();
+        for (i, tex) in [&tex_a, &tex_b, &tex_a, &tex_b].into_iter().enumerate() {
+            let (mapped, idx) = ring.copy_and_map(&context, tex).unwrap();
+            seen_indices.push(idx);
+            assert!(mapped.map.RowPitch >= 64);
+            assert!(!mapped.map.pData.is_null());
+            // SAFETY: Reads the first byte of the mapped Y plane before unmapping.
+            let first = unsafe { *mapped.map.pData.cast::<u8>() };
+            seen_bytes.push(first);
+            drop(mapped);
+            assert_eq!(idx, i % STAGING_RING_LEN);
+        }
+        assert_eq!(seen_indices, vec![0, 1, 0, 1]);
+        assert_eq!(seen_bytes, vec![0x22, 0x77, 0x22, 0x77]);
+    }
+
+    #[test]
+    fn dxgi_surface_pool_reuses_released_textures_and_never_reuses_retained() {
+        let _mf = Runtime::new().unwrap();
+        let Some((device, context)) = create_warp_device(true) else {
+            return;
+        };
+        let source = create_nv12_texture(&device, 64, 64, Some(0x44));
+        let packed_size = nv12_buffer_size(64, 64).unwrap();
+        let pool = DxgiSurfacePool::new();
+
+        let wait_idle = |target: usize| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while pool.inner.in_flight.load(Ordering::Acquire) > target && Instant::now() < deadline
+            {
+                thread::yield_now();
+            }
+            assert_eq!(pool.inner.in_flight.load(Ordering::Acquire), target);
+        };
+
+        let get_texture = |buffer: &IMFMediaBuffer| -> ID3D11Texture2D {
+            let dxgi: IMFDXGIBuffer = buffer.cast().unwrap();
+            let mut raw = std::ptr::null_mut();
+            // SAFETY: Retrieves an owned ID3D11Texture2D reference from the live DXGI buffer.
+            unsafe {
+                dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw).unwrap();
+                assert!(!raw.is_null());
+                ID3D11Texture2D::from_raw(raw)
+            }
+        };
+
+        let raw_of = |buffer: &IMFMediaBuffer| -> *mut c_void { get_texture(buffer).as_raw() };
+
+        // Release returns the exact texture to the pool for reuse.
+        let (sample, buffer) = pool
+            .checkout_sample(&device, &context, &source, packed_size)
+            .unwrap();
+        let first_raw = raw_of(&buffer);
+        assert_eq!(pool.inner.in_flight.load(Ordering::Acquire), 1);
+        drop(buffer);
+        drop(sample);
+        wait_idle(0);
+        assert_eq!(pool.inner.lock().free.len(), 1);
+
+        let (sample2, buffer2) = pool
+            .checkout_sample(&device, &context, &source, packed_size)
+            .unwrap();
+        let second_raw = raw_of(&buffer2);
+        assert_eq!(second_raw, first_raw);
+        // Simulate an MFT retaining the underlying texture after dropping the sample.
+        let retained = get_texture(&buffer2);
+        drop(buffer2);
+        drop(sample2);
+        wait_idle(0);
+        assert_eq!(pool.inner.lock().free.len(), 0);
+
+        let (sample3, buffer3) = pool
+            .checkout_sample(&device, &context, &source, packed_size)
+            .unwrap();
+        assert_ne!(raw_of(&buffer3), first_raw);
+        drop(buffer3);
+        drop(sample3);
+        drop(retained);
+        wait_idle(0);
+
+        // Enforce the live bound and free-list capacity.
+        let mut live = Vec::with_capacity(DXGI_POOL_MAX_LIVE);
+        for _ in 0..DXGI_POOL_MAX_LIVE {
+            live.push(
+                pool.checkout_sample(&device, &context, &source, packed_size)
+                    .unwrap(),
+            );
+        }
+        assert!(matches!(
+            pool.checkout_sample(&device, &context, &source, packed_size),
+            Err(EncodeError::Busy)
+        ));
+        drop(live);
+        wait_idle(0);
+        assert!(pool.inner.lock().free.len() <= DXGI_POOL_CAPACITY);
     }
 
     #[test]

@@ -139,6 +139,23 @@ enum Execution {
     Worker(Worker<ID3D11Texture2D>, ID3D11DeviceContext),
 }
 
+pub struct RetiredEncoder(Option<Execution>);
+
+impl RetiredEncoder {
+    fn from_execution(execution: Execution) -> Self {
+        if let Execution::Worker(worker, _) | Execution::ScaledWorker(worker, _) = &execution {
+            worker.retire();
+        }
+        Self(Some(execution))
+    }
+}
+
+impl Drop for RetiredEncoder {
+    fn drop(&mut self) {
+        drop(self.0.take());
+    }
+}
+
 #[derive(Default)]
 struct Cadence {
     session: u64,
@@ -262,12 +279,18 @@ impl Pipeline {
         self.cadence.admit(session, fps, timestamp_us)
     }
 
-    pub fn idle(&mut self) {
+    pub fn idle_take(&mut self) -> Option<RetiredEncoder> {
         self.selected = None;
         self.selected_factory = None;
         self.cadence = Cadence::default();
-        self.active = None;
         self.retry = None;
+        self.active
+            .take()
+            .map(|(_, execution)| RetiredEncoder::from_execution(execution))
+    }
+
+    pub fn idle(&mut self) {
+        drop(self.idle_take());
     }
     pub fn reset(&mut self) {
         if let Some(probe) = self.probe.take() {
@@ -1319,5 +1342,149 @@ mod cadence_tests {
         assert_eq!(second_opens.load(Ordering::Relaxed), 0);
         assert!(!lost_on_open.has_last_frame());
         assert_eq!(lost_on_open.dimensions(), None);
+    }
+
+    #[test]
+    fn idle_take_clears_state_and_defers_drop_until_retired_drops() {
+        use super::{CaptureFrame, Pipeline, RetiredEncoder};
+        use crate::{
+            EncodeError, Encoder, EncoderFactory, FrameInfo, InputFormat, Output, Settings,
+        };
+        use core_protocol::VideoCodec;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use windows::core::Interface;
+        use windows::Win32::Graphics::{
+            Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0},
+            Direct3D11::*,
+            Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+        };
+
+        struct CountingFactory(Arc<AtomicUsize>);
+        struct CountingEncoder(Arc<AtomicUsize>);
+        impl EncoderFactory for CountingFactory {
+            fn open(
+                &self,
+                _: &ID3D11Device,
+                _: (u32, u32),
+                _: InputFormat,
+                _: Settings,
+            ) -> Result<Box<dyn Encoder<ID3D11Texture2D>>, EncodeError> {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                Ok(Box::new(CountingEncoder(Arc::clone(&self.0))))
+            }
+        }
+        impl Encoder<ID3D11Texture2D> for CountingEncoder {
+            fn reconfigure(&mut self, _: Settings) -> Result<(), EncodeError> {
+                Ok(())
+            }
+            fn encode(
+                &mut self,
+                _: &ID3D11Texture2D,
+                refresh: bool,
+                _: bool,
+                bytes: &mut Vec<u8>,
+            ) -> Result<(bool, u64), EncodeError> {
+                bytes.push(1);
+                Ok((refresh, 0))
+            }
+        }
+        impl Drop for CountingEncoder {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        let mut dev = None;
+        let mut ctx = None;
+        let mut tex = None;
+        // SAFETY: Creates an isolated WARP device and BGRA surface for pipeline testing.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )
+            .unwrap();
+            let dev = dev.as_ref().unwrap();
+            let mt = ctx.as_ref().unwrap().cast::<ID3D11Multithread>().unwrap();
+            let _ = mt.SetMultithreadProtected(true);
+            dev.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: 64,
+                    Height: 64,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    ..Default::default()
+                },
+                None,
+                Some(&mut tex),
+            )
+            .unwrap();
+        }
+        let dev = dev.unwrap();
+        let tex = tex.unwrap();
+        let frame = CaptureFrame {
+            texture: &tex,
+            device: &dev,
+            size: (64, 64),
+            reusable: true,
+        };
+        let settings = Settings {
+            codec: VideoCodec::H264,
+            fps: 60,
+            bitrate_kbps: 5_000,
+        };
+        let info = FrameInfo {
+            session_id: 1,
+            timestamp_us: 0,
+            refresh: true,
+            settings,
+        };
+        let output: Output = Arc::new(|_| true);
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let mut pipeline = Pipeline::new(Box::new(CountingFactory(Arc::clone(&live))), true);
+        assert!(pipeline.idle_take().is_none());
+        pipeline.bind(&frame).unwrap();
+        pipeline.submit(&frame, info, &output).unwrap();
+        assert_eq!(live.load(Ordering::Acquire), 1);
+        assert_eq!(pipeline.codec(), Some(VideoCodec::H264));
+
+        pipeline.retry = Some((
+            VideoCodec::H264,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        ));
+        let retired = pipeline
+            .idle_take()
+            .expect("active encoder should be taken");
+        fn assert_retired_send(_: &(impl Send + 'static)) {}
+        let retired_type: &RetiredEncoder = &retired;
+        assert_retired_send(retired_type);
+        assert_eq!(pipeline.codec(), None);
+        assert!(pipeline.selected.is_none());
+        assert!(pipeline.selected_factory.is_none());
+        assert!(pipeline.retry.is_none());
+        assert_eq!(pipeline.cadence.session, 0);
+        assert_eq!(pipeline.cadence.fps, 0);
+        assert_eq!(pipeline.dimensions(), Some((64, 64)));
+        assert_eq!(live.load(Ordering::Acquire), 1);
+        assert!(pipeline.idle_take().is_none());
+
+        drop(retired);
+        assert_eq!(live.load(Ordering::Acquire), 0);
     }
 }

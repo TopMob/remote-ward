@@ -98,7 +98,7 @@
 
 Для локальных замеров задайте `REMOTE_WARD_BENCH_DIR` перед запуском клиента. Укажите абсолютный путь к существующей папке вне Git. На каждый подключённый сеанс клиент создаёт отдельный `client-<время>.jsonl` с секундными счётчиками видео, сети и звука. Запись отключена по умолчанию. Файл не содержит адресов, токенов, изображения и содержимого буфера.
 
-В Windows CI выполняются `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` и `cargo test --locked --workspace --lib`. Последняя команда включает физическое движение мыши в `tests::test_injector_creation`. Вне изолированного тестового рабочего стола исключите этот тест через `-- --skip tests::test_injector_creation`.
+В Windows CI выполняются `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --lib`, `cargo test --locked --workspace --tests -- --skip test_high_framerate_burst_packetization_and_reassembly`, `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-driver-stage.ps1` и `.\scripts\build-release.bat --workspace`. Тест `tests::test_injector_creation` с реальным `SendInput` помечен `#[ignore]` и запускается только вручную на изолированном тестовом рабочем столе.
 
 Дополнительный тест `cargo test --locked -p client-app --test e2e_loopback_stress -- --ignored --nocapture` использует текущий рабочий стол, реальный кодировщик и декодер. Запускайте его при остановленном хосте. Сетевой обмен идёт по локальному адресу 127.0.0.1. Тест проверяет уменьшение и восстановление разрешения в одном сеансе, закрывает оба сокета без уведомления хоста, затем подключается заново и проверяет декодирование. Ввод и буфер обмена не используются.
 

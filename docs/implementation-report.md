@@ -2,6 +2,71 @@
 
 Нумерация соответствует заданию из 18 пунктов. Строки указаны для итоговой версии после разделения модулей. Решения по архитектуре записаны в [roadmap.md](../roadmap.md#итоги-аудита-windows), инструкции по запуску и настройке находятся в [readme.md](../readme.md).
 
+<a id="wave-1-3-audit"></a>
+
+## Комплексный аудит и исправления · волны 1–3 (`8fa1644..d947073`)
+
+Windows x64 MSVC, `rustc 1.100.0 (0ef1bc386 2026-11-09)`, Ryzen 7 5700X, NVIDIA GeForce RTX 2060 SUPER (драйвер `32.0.16.2147`). Диапазон `8fa1644..d947073` включает 20 коммитов на ветке `main` без изменения формата протокола v3, MSRV `1.87`, зависимостей и `Cargo.lock`. Физический `SendInput`, захват рабочего стола, установка драйверов, переключение дисплеев и запись в системный буфер обмена не выполнялись.
+
+### Изменения по подсистемам
+
+| Волна и коммиты | Подсистема | Ключевые изменения |
+|---|---|---|
+| Волна 1 · `8863520` | `core-protocol` | Ограничение `ControlMessage` (4096 Б) и строгий хвост `VP` у `ServerHello`; `ControlMessage::validate()` (включая `NaN`/`Inf`); строгий `DatagramHeader::parse`; валидация `HostBeacon` (128 символов, кириллица, запрет управляющих/BiDi); лимит 32 нажатых клавиш и маска кнопок в `HeldInput`; `KeyframeReason::from(&str)`; `reject_trailing_bytes` и документация позиционного `bincode 1.3`. |
+| Волна 1 · `4f218eb`, `c633cc8` | `core-transport` | Проверка `Window::would_accept` до AEAD и окно повторов 2048; `PendingPool` (16/2/15 с); снятие блокировок перед расшифровкой; `Control::send_to` с приоритетом `confirmed` (порядок `active -> confirmed`); `clear_active`/`clear_confirmed`; refcounted Win11 `ProcessPowerThrottling`; STUN IPv6, `SIO_UDP_NETRESET`, `IPV6_TCLASS`, повтор `WSAENOBUFS` в пробе полосы; дедупликация NACK (128 на IDR, 2x бюджет), кольцо 32 завершённых кадров, `rollback_unsent`, ранний NACK внутренних пропусков, `LossBreakdown`, `ReferenceQueue::is_waiting()`, одноблочный `NackBuffer`. |
+| Волна 1 · `b2f997b`, `4da25c5` | `host-input` | Сериализация `Mutex<InputState>`, пакетный `inject_batch`, кэш виртуального экрана (500 мс), проверка `desired.is_valid()` в `validate_snapshot`, `#[ignore]` на `test_injector_creation`. |
+| Волна 1 · `99add4f` | `host-capture` | Динамический `FrameRateGate` и досыл последнего кадра WGC, `CallbackFailureTracker=5`, `CaptureError` с HRESULT, `DuplicateOutput1` с откатом, `recreate` по LUID, `HighResTimer`/`StopEvent`/`MmcssGuard`, `OnceLock` QPC. |
+| Волна 1 · `8b212f1`, `a8b0491`, `544e73e` | `host-encode` | Асинхронный `EventBridge` (`BeginGetEvent`/`EndGetEvent`), цикл `MFT_OUTPUT_DATA_BUFFER_INCOMPLETE`, RAII `BufferLock`/`MappedRead`, `alignment_mask`, `MF_MT_DEFAULT_STRIDE`, `CBR/LowDelayVBR` + CABAC, `CancelSignal` (150 мс); загрузка NVENC из `System32`, проверка `VendorId` и потери устройства, отключение `multiPass`/`TemporalAQ`/`lookahead`, кэш представлений и прямой SRV в `Processor` (`convert_into` без кэша, `convert_into_cached` для переиспользуемых текстур). |
+| Волна 1 · `0fc3d7f`, `3da047c` | `host-server` (аудио и буфер) | `VirtualMicWriter`, 15 восстанавливаемых HRESULT, защита от петли VB-CABLE, `MmcssGuard`, даунмикс и антиалиасинг, `MAX_AUDIO_CHUNK_BYTES=1920`, фиксы `wait_done`/`clear_shared_queue`; вынос упаковки/распаковки и `CF_HDROP` в `clipboard-worker`, потоковые `pack_files`/`unpack_and_stage`, симметричный `tie_key`, проверки `pending_apply`, `GetDriveTypeW`/reparse/BiDi. |
+| Волна 1 · `ef0cbae`, `b4de2cc`, `0d45031` | `client-app` (ввод и UI) | `hook_down`, отдельные скан-коды `Pause`/`NumLock`/`F13..F24`/`ScrollLock`/`IntlBackslash`, подавление синтетического AltGr `VK_LCONTROL`, защита SAS `0x53`; `ConfigWriter` (350 мс), `exe.parent()`, `GetUnicastIpAddressTable` в `spawn_blocking` (10 с), отмена пробы скорости, фиксы HUD/настроек/трея/проверки аргументов запуска, тест маяка на 128 Unicode-символов. |
+| Волна 1 · `76dac96` | CI и скрипты | Сужение фич `tokio` (с сохранением `io-util` для `--locked`); в CI добавлены `timeout-minutes: 45`, `--tests` (с пропуском таймингового теста), `test-driver-stage.ps1` и `build-release.bat --workspace`; в `package.bat` — `DisableDelayedExpansion`, allowlist, `THIRD_PARTY_NOTICES.txt` и `SHA256SUMS.txt`; в `prepare-launch.ps1` — проверки существования и `ReparsePoint`. |
+| Волна 2 · `eee29ce` | `host-encode` (конвейер) | `FactoryBreaker` (2..60 с / сброс за 10 с), `WORKER_DROP_WAIT=150ms`, `WorkerExitGuard`, обход 2 с паузы для срочных снижений, `MAX_REFRESH_MISSES=2`, `MAX_CONSECUTIVE_BUSY=30`, мгновенный выход на `DeviceLost`, вызов `convert_into_cached` только при `frame.reusable` и для `&snapshot`. `MftFactory::Dxgi` оставлен за `REMOTE_WARD_MFT_D3D11=1`. |
+| Волна 2 · `adae196` | `host-server` (управление) | Выделен `control/input.rs` (`InputWorker` 128/64, барьер `Release`, `inject_batch`, `refresh_virtual_screen`); вынос `SwitchMonitor` и сброса `VirtualMicPlayer` (`spawn_blocking`) из блокировок; привязаны `clear_active`/`clear_confirmed`, `validate_incoming_control` и `VirtualMicPlayer::writer()`; `RecvErrorLimiter`, разделение `resize_task`, `SESSION_TAKEOVER_TIMEOUT`, буферы 4097/4121 Б, 64-seq окно для колеса, IPv6/CGNAT `is_local_lan_ip`. |
+| Волна 2 · `a160bbd` | `host-server` (супервизор) | `rollback_capture_target` (CAS), `IdrRetry` (500 мс + `ReferenceQueue::is_waiting()`), `idle_video` в `spawn_blocking`, `snapshot_refresh_wait`, `CaptureBackoff` 1..16 с, сохранение `hidden` окон до восстановления, `AudioTx::restart()`, `send_session` и очистка пиров после `host_stopped`. |
+| Волна 2 · `def291b` | `client-app` (декодер/рендер) | `SurfaceLease` с `Arc<MfStartupGuard>`, `IMFShutdown::Shutdown`, `ID3D11Multithread` на контексте, `DecoderProbe` на отдельном устройстве, `drain_with` до 8 кадров, сброс устаревшего aperture при смене coded size, удаление залипающего `needs_keyframe`, `checked_mul`/`checked_add` в `probe.rs`, `SetMaximumFrameLatency(1)`, 5-точечный `uniform_luma_level`, `leave_stream(false)`, unbind и кэш сэмплеров в `egui_painter`. |
+| Волна 2 · `d947073` | `client-app` (сеанс и звук) | `MoveCoalescer` (4 мс / ≤250 Гц), `video_fresh` в `Recovery::tick`, общий `last_idr_request`, сброс сиротских P-кадров, привязка `ControlMessage::validate()`, буферы 4097 Б, 5 с откат кодека и 500 мс пауза пересоздания, EWMA RTT, `finish_tasks` (1 с) и 60 мс `exit_deadline`, `rcWork`-clamp HiDPI, `DXGI_STATUS_OCCLUDED`, отложенная инициализация D3D11 при автозапуске, ленивый YUV-пул, `volume == 0` fast-path и `250ms..=4s` backoff в `audio_player.rs`. |
+
+### Проверки CI на `d947073`
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --lib --no-fail-fast -- --skip tests::test_injector_creation
+```
+
+Все три команды и сканирование гигиены `git diff 8fa1644..d947073 -- crates scripts` завершились успешно (код 0). Итог библиотечных тестов — **536 прошли, 0 ошибок, 34 пропущены (`#[ignore]`), 1 отфильтрован** (после волны 1 на `0d45031`: 498 прошли, 0 ошибок, 32 пропущены, 1 отфильтрован):
+
+| Крейт | Прошло | Пропущено | Примечание |
+|---|---:|---:|---|
+| `client-app` | 165 | 19 | Включая HUD, ввод, декодер, аудиоплеер |
+| `core-protocol` | 33 | 0 | Включая золотые примеры и границы |
+| `core-transport` | 104 | 1 | `pacing_probe` оставлен `#[ignore]` |
+| `host-capture` | 21 | 0 | Без переключения дисплеев |
+| `host-encode` | 50 | 11 | Аппаратные тесты запускаются отдельно |
+| `host-input` | 14 | 0 | `test_injector_creation` отфильтрован и помечен `#[ignore]` |
+| `host-server` | 145 | 3 | Включая подпроцесс `protected_file_loopback` |
+| `remote-ward-service` | 4 | 0 | Без регистрации в SCM |
+
+### Волна 3 · безопасные локальные замеры на `d947073`
+
+| Команда | Профиль | Итог | Наблюдённые значения |
+|---|---|---|---|
+| `cargo test --release --locked -p core-transport --test transport_stress --test assembly_cost -- --nocapture` | release | 6/6 + 1/1 | `assembly_cost`: `recycle=false` p95 `118,3 мкс` (`peak_extra=524288`), `recycle=true` p95 `89,2 мкс` (`peak_extra=0`). `transport_stress`: 1000 кадров (28 430 датаграмм, 30,90 МБ) за `32,04 мс` (`964,45 МБ/с`, `31213,1 FPS`), packetize p50/p95/p99 `2/28/62 мкс`, reassemble `5/45/84 мкс`; 1% потерь `200/200 (100,0%)`, 66 повторов; 5% потерь + грязный сброс `1664/2000 (83,2%)`; 15% потерь — 34 IDR, 0 без NACK; перестановка/дубли 50% и rollover `u32::MAX` — ОК. |
+| `cargo test --release --locked -p core-transport --test congestion_profile -- --nocapture --test-threads=1` | release | 5/5 | 120 циклов / 14 400 отчётов, макс. восстановление `10 с` для обоих режимов. Средние `trend=false → true`: буфер 20 мс — загрузка `98,65 → 98,11%`, очередь `10,45 → 9,29 мс`, возврат `8,89 → 9,00 с`; 100 мс — `94,39 → 95,38%`, `22,60 → 19,01 мс`, `9,90 → 9,24 с`; 250 мс — `90,44 → 90,89%`, `42,90 → 41,44 мс`, `11,02 → 10,02 с`. |
+| `cargo test --locked -p host-encode --lib synthetic_hardware_comparison -- --ignored --nocapture` | **debug** | 1/1 (`49,97 с`) | 30 FPS: `Nvenc` cold `105,13 мс` / p95 `43,43 мс` / `27,69 FPS`, `Hardware` `272,08 / 94,09 / 13,53`, `Software` `18,28 / 52,62 / 45,01`, Auto `Nvenc` (`57,85 / 57,02 мс`). 60 FPS: `Nvenc` `42,10 / 43,70 / 33,03`, `Hardware` `280,45 / 91,84 / 13,38`, `Software` `56,93 / 85,97 / 20,43`, Auto `Nvenc` (`89,42 / 57,12 мс`). 120 FPS: `Nvenc` `50,65 / 19,21 / 180,13`, `Hardware` `203,09 / 21,16 / 112,12`, `Software` `12,72 / 12,96 / 142,01`, Auto `Nvenc` (`23,08 / 12,43 мс`). |
+| `cargo test --locked -p client-app --lib hevc_roundtrip -- --ignored --test-threads=1 --nocapture` | **debug** | 2/2 (`21,77 с`) | `dxgi`: 1080p `140 мс / p95 34,49 мс`, 720p `134 / 21,20`, 540p `88 / 20,72`, 1080p повторно `66 / 11,95`. `memory`: 1080p `115 / 14,96`, 720p `148 / 36,98`, 540p `236 / 39,02`, 1080p повторно `213 / 13,52`. |
+| `cargo test --locked -p host-encode --test d3d11_pipeline -- --ignored --test-threads=1` | **debug** | 8/8 (`3,62 с`) | Все 8 GPU-сценариев пройдены без захвата экрана. |
+
+> [!NOTE]
+> Команды с `synthetic_hardware_comparison`, `hevc_roundtrip` и `d3d11_pipeline` выполнены в профиле **debug** (без `--release`). Их времена нельзя напрямую сопоставлять с замерами в профиле `--release` или автоматически считать сопоставимыми с результатами этапов 4–5 ниже (в документированных командах этих этапов флаг `--release` не указан).
+
+### Оставшиеся пробелы и отложенные решения
+
+- **Два ПК и сеть:** встречное направление ноутбук-хост ↔ ПК, реальные Wi-Fi/VPN, задержка мыши 1000 Гц, проба полосы на шаге 8, `qWAVE`/`SO_SNDBUF`, `NackBuffer`/`DecodeOrder` при 120–144 FPS и RTT 60–80 мс, живой D3D11 HUD и `Alt+Tab`/AltGr/Pause/HiDPI 150%, переподключение при потере Pong и передача файлов/буфера 100 МиБ.
+- **Intel / AMD и аппаратные режимы:** MFT `EventBridge`/перезапуски/`MF_E_TRANSFORM_STREAM_CHANGE`, сравнение `staging` и `DXGI` (для `OPT-03` также нужны `GetMultithreadProtected()`, `Flush()`, пул текстур и `DO_NOT_WAIT` в `mft.rs`), пропускная способность `Processor` на iGPU, сравнение качества MFT vs NVENC, 120–240 Гц WGC и Optimus.
+- **Изолированный рабочий стол и VM:** физические тесты `SendInput`/UIPI (`#[ignore]`), установка и восстановление SudoVDA/VB-CABLE, служба Windows в SCM, Bluetooth HFP/5.1/7.1, `CF_HDROP > MAX_PATH` и проверка `KeePass`/`Bitwarden`/`1Password`.
+- **Отложенные и вне рамок модулей:** `PROTO-04` (эхо битрейта первого кадра для legacy `ClientHello`), `OPT-02` (`snow` сейчас без `ring`, переключение требует правки `core-transport/Cargo.toml` и замера CPU), `OPT-03` (`MftFactory::Dxgi` по умолчанию), `CAP-03` (потоковый курсор v3), `BUILD-03` (`cargo-audit`, дубли крейтов и `bincode 1.3`), `scripts/windows-resource.rc` (`longPathAware`), `app/session_runtime.rs` + `launcher/hud.rs` (`sample.received_at` на секундном тике статистики и расчёт `video_stale` на статичном экране), `tray.rs` (неблокирующее меню) и полный запуск GitHub Actions.
+
 <a id="launcher-operations"></a>
 
 ## Сравнение с TailRemote · этап 9

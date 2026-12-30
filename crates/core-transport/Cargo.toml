@@ -17,5 +17,5 @@ bytemuck = { workspace = true }
 parking_lot = { workspace = true }
 socket2 = { workspace = true }
 
-snow = "0.10.3"
+snow = { version = "0.10.3", default-features = false, features = ["ring-accelerated", "std"] }
 sha2 = "0.10"

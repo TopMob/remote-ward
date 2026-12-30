@@ -1286,4 +1286,37 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(attempts, 2);
     }
+
+    #[test]
+    #[ignore = "micro-benchmark for Noise seal/open throughput"]
+    fn noise_seal_open_throughput_probe() {
+        let addr = "127.0.0.1:48002".parse().unwrap();
+        let (c, h) = make_pair(addr);
+        let payload = [0xA5u8; 1200];
+        let mut wire = [0u8; MEDIA_MAX_WIRE];
+        let mut plain = [0u8; MEDIA_MAX_PAYLOAD + 64];
+        let iters = 50_000usize;
+        let start = Instant::now();
+        for i in 0..iters {
+            let sealed = c
+                .seal(1, std::hint::black_box(&payload), &mut wire)
+                .unwrap();
+            let (len, seq) = h.open(1, std::hint::black_box(sealed), &mut plain).unwrap();
+            assert_eq!(len, payload.len());
+            assert_eq!(seq, i as u64);
+            if i == 0 || i + 1 == iters {
+                assert_eq!(&plain[..len], &payload);
+            }
+        }
+        let elapsed = start.elapsed();
+        let mib = (payload.len() * iters) as f64 / (1024.0 * 1024.0);
+        let ns_per_pkt = elapsed.as_nanos() / iters as u128;
+        println!(
+            "seal+open {iters} x {} B in {:?} ({:.1} MiB/s, {} ns/pkt)",
+            payload.len(),
+            elapsed,
+            mib / elapsed.as_secs_f64(),
+            ns_per_pkt,
+        );
+    }
 }

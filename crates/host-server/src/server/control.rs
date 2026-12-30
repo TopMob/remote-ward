@@ -140,11 +140,16 @@ fn apply_local_cursor(state: &ServerState, active_sid: u64, enabled: bool) -> bo
         if state.session_id.load(Ordering::Acquire) != active_sid {
             false
         } else {
-            state.local_cursor_enabled.store(enabled, Ordering::SeqCst);
+            let prev = state.local_cursor_enabled.swap(enabled, Ordering::SeqCst);
+            if prev != enabled {
+                state.cursor_stream.lock().reset_keep_fallback(active_sid);
+            }
+            state.sync_separate_cursor_locked();
             true
         }
     };
     if updated {
+        state.cursor_notify.notify_one();
         state.keyframe_notify.notify_one();
     }
     updated
@@ -247,21 +252,28 @@ async fn client_keyframe_request_cooldown_throttles_bursts_and_resets_per_sessio
 async fn set_local_cursor_notifies_supervisor_only_when_session_matches() {
     let state = RemoteWardHost::new(HostConfig::default()).state();
     state.session_id.store(7, Ordering::Release);
+    state.set_capture_backend(Some(CaptureBackend::Dxgi));
+    assert!(state.enable_cursor_capability(7));
+    assert!(state.separate_cursor_flag.load(Ordering::Acquire));
 
     assert!(!apply_local_cursor(&state, 6, true));
     assert!(!state.local_cursor_enabled.load(Ordering::Acquire));
+    assert!(state.separate_cursor_flag.load(Ordering::Acquire));
     assert!(!take_notify_permit(&state.keyframe_notify).await);
 
     assert!(apply_local_cursor(&state, 7, true));
     assert!(state.local_cursor_enabled.load(Ordering::Acquire));
+    assert!(!state.separate_cursor_flag.load(Ordering::Acquire));
     assert!(take_notify_permit(&state.keyframe_notify).await);
 
     assert!(apply_local_cursor(&state, 7, false));
     assert!(!state.local_cursor_enabled.load(Ordering::Acquire));
+    assert!(state.separate_cursor_flag.load(Ordering::Acquire));
     assert!(take_notify_permit(&state.keyframe_notify).await);
 
     assert!(apply_local_cursor(&state, 7, false));
     assert!(!state.local_cursor_enabled.load(Ordering::Acquire));
+    assert!(state.separate_cursor_flag.load(Ordering::Acquire));
     assert!(take_notify_permit(&state.keyframe_notify).await);
 }
 
@@ -927,56 +939,79 @@ impl RemoteWardHost {
                                     ControlMessage::Capabilities {
                                         bits, reply: false, ..
                                     } if is_authorized_session => {
-                                        if !caps.is_some_and(|(sid, _)| sid == active_sid) {
+                                        if caps.is_some_and(|(sid, _)| sid != active_sid) {
                                             transfer = None;
-                                            let mut agreed = core_protocol::transfer::negotiate(
-                                                allow_transfer,
+                                            *state.transfer.lock() = None;
+                                            caps = None;
+                                        }
+                                        let dxgi_usable =
+                                            state.capture_backend_dxgi.load(Ordering::Acquire)
+                                                && !state
+                                                    .cursor_stream
+                                                    .lock()
+                                                    .is_fallback_baked(active_sid);
+                                        let mut started = None;
+                                        let (mut agreed, started_transfer, enabled_cursor) =
+                                            negotiate_session_caps(
+                                                caps,
+                                                active_sid,
                                                 bits,
+                                                allow_transfer,
+                                                dxgi_usable,
+                                                || {
+                                                    let owner = state.clone();
+                                                    let budget = state.clone();
+                                                    let congested = slow.clone();
+                                                    match crate::transfer::Endpoint::start(
+                                                        socket.clone(),
+                                                        src,
+                                                        active_sid,
+                                                        true,
+                                                        move || {
+                                                            owner.is_running.load(Ordering::Acquire)
+                                                                && owner
+                                                                    .session_id
+                                                                    .load(Ordering::Acquire)
+                                                                    == active_sid
+                                                        },
+                                                        move || {
+                                                            let rate =
+                                                                supervisor::media_budget(&budget);
+                                                            let slow =
+                                                                congested.load(Ordering::Relaxed);
+                                                            (
+                                                                if slow { rate / 2 } else { rate },
+                                                                false,
+                                                            )
+                                                        },
+                                                    ) {
+                                                        Ok(endpoint) => {
+                                                            started = Some(endpoint);
+                                                            true
+                                                        }
+                                                        Err(_) => false,
+                                                    }
+                                                },
                                             );
-                                            if agreed != 0 {
-                                                let owner = state.clone();
-                                                let budget = state.clone();
-                                                let congested = slow.clone();
-                                                transfer = crate::transfer::Endpoint::start(
-                                                    socket.clone(),
-                                                    src,
-                                                    active_sid,
-                                                    true,
-                                                    move || {
-                                                        owner.is_running.load(Ordering::Acquire)
-                                                            && owner
-                                                                .session_id
-                                                                .load(Ordering::Acquire)
-                                                                == active_sid
-                                                    },
-                                                    move || {
-                                                        let rate =
-                                                            supervisor::media_budget(&budget);
-                                                        let slow =
-                                                            congested.load(Ordering::Relaxed);
-                                                        (if slow { rate / 2 } else { rate }, false)
-                                                    },
-                                                )
-                                                .ok();
-                                                if transfer.is_none() {
-                                                    agreed = 0;
-                                                }
-                                            }
+                                        if started_transfer {
+                                            transfer = started;
                                             *state.transfer.lock() =
                                                 transfer.as_ref().map(|t| t.handle.clone());
-                                            caps = Some((active_sid, agreed));
                                         }
-                                        if let Some((_, bits)) = caps {
-                                            let reply = ControlMessage::Capabilities {
-                                                session_id: active_sid,
-                                                bits,
-                                                reply: true,
-                                            };
-                                            if let Ok(bytes) = reply.to_packet() {
-                                                let _ = socket
-                                                    .send_session(active_sid, &bytes, src)
-                                                    .await;
-                                            }
+                                        if enabled_cursor
+                                            && !state.enable_cursor_capability(active_sid)
+                                        {
+                                            agreed &= !CAP_CURSOR;
+                                        }
+                                        caps = Some((active_sid, agreed));
+                                        let reply = ControlMessage::Capabilities {
+                                            session_id: active_sid,
+                                            bits: agreed,
+                                            reply: true,
+                                        };
+                                        if let Ok(bytes) = reply.to_packet() {
+                                            let _ =
+                                                socket.send_session(active_sid, &bytes, src).await;
                                         }
                                     }
                                     ControlMessage::Transfer { id, packet, .. }

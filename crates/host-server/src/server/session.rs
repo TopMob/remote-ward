@@ -281,6 +281,7 @@ impl PreparedSession {
         start_congestion(state, self.bitrate_kbps);
         state.target_fps.store(self.fps, Ordering::Relaxed);
         state.local_cursor_enabled.store(false, Ordering::Release);
+        state.reset_cursor_session_locked();
         state.session_lost.store(false, Ordering::Release);
         state
             .host_audio_enabled
@@ -396,6 +397,7 @@ pub(super) fn retire_for_shutdown(state: &ServerState) -> Option<(u64, SocketAdd
     let (sid, addr, retired_mic) = {
         let _guard = state.session_lifecycle_lock.lock();
         let sid = state.session_id.swap(0, Ordering::AcqRel);
+        state.reset_cursor_session_locked();
         let addr = state.client_control_endpoint.write().take();
         *state.client_endpoint.write() = None;
         let retired_mic = state.virtual_mic.lock().take();
@@ -480,6 +482,7 @@ pub(super) fn retire_session(
 
         *state.client_endpoint.write() = None;
         *state.client_control_endpoint.write() = None;
+        state.reset_cursor_session_locked();
         if timeout.is_some() {
             state.session_lost.store(true, Ordering::Release);
         }
@@ -567,6 +570,24 @@ fn configure_resets_cursor_and_session_lost_flags() {
     let state = RemoteWardHost::new(HostConfig::default()).state();
     let src: SocketAddr = "127.0.0.1:41003".parse().unwrap();
     state.local_cursor_enabled.store(true, Ordering::Release);
+    state.cursor_cap_session.store(11, Ordering::Release);
+    state.separate_cursor_flag.store(true, Ordering::Release);
+    state.cursor_stream.lock().queue_update(
+        11,
+        CursorUpdate {
+            shape: Some(CapturedCursorShape {
+                shape_id: 0x42,
+                width: 8,
+                height: 8,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                rgba: vec![0; 8 * 8 * 4],
+            }),
+            x: 1,
+            y: 2,
+            visible: true,
+        },
+    );
     state.session_lost.store(true, Ordering::Release);
     let plan = PreparedSession {
         sid: 12,
@@ -582,6 +603,9 @@ fn configure_resets_cursor_and_session_lost_flags() {
     };
     let _ = plan.configure(&state);
     assert!(!state.local_cursor_enabled.load(Ordering::Acquire));
+    assert_eq!(state.cursor_cap_session.load(Ordering::Acquire), 0);
+    assert!(!state.separate_cursor_flag.load(Ordering::Acquire));
+    assert!(state.cursor_stream.lock().take_pending_shape(11).is_none());
     assert!(!state.session_lost.load(Ordering::Acquire));
     assert_eq!(*state.client_control_endpoint.read(), Some(src));
     assert_eq!(*state.client_endpoint.read(), Some(src));

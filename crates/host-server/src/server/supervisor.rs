@@ -671,6 +671,7 @@ impl RemoteWardHost {
                     if capture_paused_clone.load(Ordering::Acquire) {
                         return Ok(());
                     }
+                    state_capture.set_capture_backend_locked(Some(backend));
                     if requested.swap(false, Ordering::AcqRel)
                         && state_capture.session_id.load(Ordering::Acquire) == 0
                     {
@@ -733,28 +734,57 @@ impl RemoteWardHost {
         // Запуск начальной сессии захвата (WGC с автоматическим отказоустойчивым переключением на DXGI)
         let initial_monitor = self.state.target_monitor_index.load(Ordering::Relaxed);
         let initial_cursor = self.state.local_cursor_enabled.load(Ordering::Relaxed);
+        let separate_cursor_flag = Arc::clone(&self.state.separate_cursor_flag);
+        let cursor_state = Arc::clone(&self.state);
+        let cursor_callback: host_capture::CursorUpdateCallback = Arc::new(move |update| {
+            let active_sid = cursor_state.session_id.load(Ordering::Acquire);
+            if !cursor_state.cursor_eligible(active_sid) {
+                return;
+            }
+            if cursor_state
+                .cursor_stream
+                .lock()
+                .queue_update(active_sid, update)
+            {
+                cursor_state.cursor_notify.notify_one();
+            }
+        });
+        let cursor_task = spawn_cursor_sender(Arc::clone(&self.state), Arc::clone(&control_socket));
 
         let capture_rate = Arc::new(AtomicU32::new(15));
+        let capture_hooks = CaptureHooks {
+            target_fps: Arc::clone(&capture_rate),
+            on_frame: Arc::clone(&on_frame),
+            separate_cursor: Arc::clone(&separate_cursor_flag),
+            cursor_callback: Arc::clone(&cursor_callback),
+        };
         let mut capture_session: Option<ScreenCaptureSession> = match start_capture_blocking(
             initial_monitor,
             None,
             !initial_cursor,
             false,
-            Arc::clone(&capture_rate),
-            Arc::clone(&on_frame),
+            capture_hooks.clone(),
         )
         .await
         {
             Ok(sess) => Some(sess),
             Err(e) => {
                 self.state.is_running.store(false, Ordering::SeqCst);
+                self.state.set_capture_backend(None);
+                self.state.cursor_notify.notify_one();
                 self.input_injector.release_all();
                 capture_paused.store(true, Ordering::SeqCst);
                 reset_video(&video).await;
                 drop(on_frame);
                 drop(sender_tx);
                 shutdown_tasks_and_threads(
-                    [stun_task, discovery_task, control_task, watchdog_task],
+                    [
+                        stun_task,
+                        discovery_task,
+                        control_task,
+                        watchdog_task,
+                        cursor_task,
+                    ],
                     audio_capture,
                     [hole_punch_thread, video_sender_thread, nack_thread],
                 )
@@ -767,6 +797,7 @@ impl RemoteWardHost {
             let sess = capture_session.as_ref().expect("just initialized");
             (sess.backend, sess.width, sess.height)
         };
+        self.state.set_capture_backend(Some(init_backend));
 
         self.state.display_width.store(init_w, Ordering::Relaxed);
         self.state.display_height.store(init_h, Ordering::Relaxed);
@@ -796,6 +827,7 @@ impl RemoteWardHost {
         let pause_capture = || {
             let _guard = supervisor_state.session_lifecycle_lock.lock();
             capture_paused.store(true, Ordering::Release);
+            supervisor_state.set_capture_backend_locked(None);
             if supervisor_state
                 .capture_primed
                 .swap(false, Ordering::AcqRel)
@@ -1083,12 +1115,12 @@ impl RemoteWardHost {
                     restored_mon,
                     private_target,
                     !current_cursor,
-                    Arc::clone(&capture_rate),
-                    Arc::clone(&on_frame),
+                    capture_hooks.clone(),
                 )
                 .await
                 {
                     Ok(sess) => {
+                        supervisor_state.set_capture_backend(Some(sess.backend));
                         supervisor_state
                             .display_width
                             .store(sess.width, Ordering::Relaxed);
@@ -1222,12 +1254,12 @@ impl RemoteWardHost {
                         target_mon,
                         private_target,
                         !current_cursor,
-                        Arc::clone(&capture_rate),
-                        Arc::clone(&on_frame),
+                        capture_hooks.clone(),
                     )
                     .await
                     {
                         Ok(new_session) => {
+                            supervisor_state.set_capture_backend(Some(new_session.backend));
                             supervisor_state
                                 .display_width
                                 .store(new_session.width, Ordering::Relaxed);
@@ -1337,12 +1369,12 @@ impl RemoteWardHost {
                     private_target,
                     !current_cursor,
                     force_dxgi,
-                    Arc::clone(&capture_rate),
-                    Arc::clone(&on_frame),
+                    capture_hooks.clone(),
                 )
                 .await
                 {
                     Ok(restarted) => {
+                        supervisor_state.set_capture_backend(Some(restarted.backend));
                         supervisor_state
                             .display_width
                             .store(restarted.width, Ordering::Relaxed);
@@ -1430,12 +1462,12 @@ impl RemoteWardHost {
                     private_target,
                     !target_cursor,
                     false,
-                    Arc::clone(&capture_rate),
-                    Arc::clone(&on_frame),
+                    capture_hooks.clone(),
                 )
                 .await
                 {
                     Ok(new_session) => {
+                        supervisor_state.set_capture_backend(Some(new_session.backend));
                         supervisor_state
                             .display_width
                             .store(new_session.width, Ordering::Relaxed);
@@ -1514,12 +1546,13 @@ impl RemoteWardHost {
                             private_target,
                             !current_cursor,
                             false,
-                            Arc::clone(&capture_rate),
-                            Arc::clone(&on_frame),
+                            capture_hooks.clone(),
                         )
                         .await
                         {
                             Ok(fallback_session) => {
+                                supervisor_state
+                                    .set_capture_backend(Some(fallback_session.backend));
                                 supervisor_state
                                     .display_width
                                     .store(fallback_session.width, Ordering::Relaxed);
@@ -1564,12 +1597,12 @@ impl RemoteWardHost {
                     private_target,
                     !current_cursor,
                     false,
-                    Arc::clone(&capture_rate),
-                    Arc::clone(&on_frame),
+                    capture_hooks.clone(),
                 )
                 .await
                 {
                     Ok(recovered) => {
+                        supervisor_state.set_capture_backend(Some(recovered.backend));
                         supervisor_state
                             .display_width
                             .store(recovered.width, Ordering::Relaxed);
@@ -1610,6 +1643,8 @@ impl RemoteWardHost {
         }
 
         self.state.is_running.store(false, Ordering::SeqCst);
+        self.state.set_capture_backend(None);
+        self.state.cursor_notify.notify_one();
         if let Some((sid, addr)) = retire_for_shutdown(&self.state) {
             let notice = ControlMessage::Disconnect {
                 session_id: sid,
@@ -1650,7 +1685,13 @@ impl RemoteWardHost {
         drop(on_frame);
         drop(sender_tx);
         shutdown_tasks_and_threads(
-            [stun_task, discovery_task, control_task, watchdog_task],
+            [
+                stun_task,
+                discovery_task,
+                control_task,
+                watchdog_task,
+                cursor_task,
+            ],
             audio_capture,
             [hole_punch_thread, video_sender_thread, nack_thread],
         )
@@ -1732,12 +1773,121 @@ async fn resolve_physical_monitor_index(preferred: u32) -> u32 {
     preferred % count
 }
 
+fn spawn_cursor_sender(
+    state: Arc<ServerState>,
+    socket: Arc<core_transport::secure::Control>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while state.is_running.load(Ordering::Acquire) {
+            let active_sid = state.session_id.load(Ordering::Acquire);
+            if active_sid != 0
+                && state.cursor_cap_session.load(Ordering::Acquire) == active_sid
+                && !state.local_cursor_enabled.load(Ordering::Acquire)
+            {
+                let hide_msg = state.cursor_stream.lock().take_hide(active_sid);
+                if let Some(hide_msg) = hide_msg {
+                    let addr = *state.client_control_endpoint.read();
+                    if let (Some(addr), Ok(pkt)) = (addr, hide_msg.to_packet()) {
+                        let _ = socket.send_session(active_sid, &pkt, addr).await;
+                    }
+                    continue;
+                }
+            }
+
+            let wait_delay = if state.cursor_eligible(active_sid) {
+                let pending_shape = state.cursor_stream.lock().take_pending_shape(active_sid);
+                if let Some(shape) = pending_shape {
+                    let shape_id = shape.shape_id;
+                    let compressed = compress_cursor_shape(active_sid, &shape);
+                    let Some(shape_msg) = compressed else {
+                        tracing::debug!(
+                            session_id = active_sid,
+                            shape_id,
+                            width = shape.width,
+                            height = shape.height,
+                            "cursor shape exceeds packet budget; falling back to baked cursor"
+                        );
+                        state.trigger_cursor_fallback_baked(active_sid);
+                        continue;
+                    };
+                    if !state.cursor_eligible(active_sid) {
+                        continue;
+                    }
+                    let Some(addr) = *state.client_control_endpoint.read() else {
+                        continue;
+                    };
+                    if let Ok(pkt) = shape_msg.to_packet() {
+                        if socket.send_session(active_sid, &pkt, addr).await.is_ok() {
+                            let _guard = state.session_lifecycle_lock.lock();
+                            if state.cursor_eligible(active_sid) {
+                                state
+                                    .cursor_stream
+                                    .lock()
+                                    .commit_shape_sent(active_sid, shape_id);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let now = Instant::now();
+                let (state_msg, next_wait) = state
+                    .cursor_stream
+                    .lock()
+                    .take_pending_state(active_sid, now);
+                if let Some(msg) = state_msg {
+                    if !state.cursor_eligible(active_sid) {
+                        continue;
+                    }
+                    let Some(addr) = *state.client_control_endpoint.read() else {
+                        continue;
+                    };
+                    if let Ok(pkt) = msg.to_packet() {
+                        if socket.send_session(active_sid, &pkt, addr).await.is_ok() {
+                            if let ControlMessage::CursorState { x, y, visible, .. } = msg {
+                                let _guard = state.session_lifecycle_lock.lock();
+                                if state.cursor_eligible(active_sid) {
+                                    state
+                                        .cursor_stream
+                                        .lock()
+                                        .commit_state_sent(active_sid, x, y, visible, now);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                next_wait
+            } else {
+                None
+            };
+
+            if let Some(delay) = wait_delay {
+                tokio::select! {
+                    biased;
+                    _ = state.cursor_notify.notified() => {}
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            } else {
+                state.cursor_notify.notified().await;
+            }
+        }
+    })
+}
+
+#[derive(Clone)]
+struct CaptureHooks {
+    target_fps: Arc<AtomicU32>,
+    on_frame: FrameCallback,
+    separate_cursor: Arc<AtomicBool>,
+    cursor_callback: host_capture::CursorUpdateCallback,
+}
+
 async fn start_capture_after_topology_change(
     monitor_index: u32,
     private_target: Option<VirtualOutputId>,
     with_cursor: bool,
-    target_fps: Arc<AtomicU32>,
-    on_frame: FrameCallback,
+    hooks: CaptureHooks,
 ) -> Result<ScreenCaptureSession, host_capture::CaptureError> {
     let mut last_err = None;
     for attempt in 0..6 {
@@ -1746,8 +1896,7 @@ async fn start_capture_after_topology_change(
             private_target,
             with_cursor,
             false,
-            Arc::clone(&target_fps),
-            Arc::clone(&on_frame),
+            hooks.clone(),
         )
         .await
         {
@@ -1792,25 +1941,46 @@ async fn start_capture_blocking(
     private_target: Option<VirtualOutputId>,
     with_cursor: bool,
     force_dxgi: bool,
-    target_fps: Arc<AtomicU32>,
-    on_frame: FrameCallback,
+    hooks: CaptureHooks,
 ) -> Result<ScreenCaptureSession, host_capture::CaptureError> {
-    tokio::task::spawn_blocking(move || {
-        let open = |callback| {
-            ScreenCaptureSession::start_timed(
-                monitor_index as usize,
-                with_cursor,
-                force_dxgi,
-                Some(target_fps),
-                callback,
-            )
-        };
-        match private_target {
-            Some(target) => {
-                open_private_capture(|| target.verify_capture(monitor_index), open, on_frame)
-            }
-            None => open(on_frame),
+    tokio::task::spawn_blocking(move || match private_target {
+        Some(target) => {
+            let cursor_ready = Arc::new(AtomicBool::new(false));
+            let cursor_gate = Arc::clone(&cursor_ready);
+            let cursor_callback = hooks.cursor_callback;
+            let gated_cursor: host_capture::CursorUpdateCallback = Arc::new(move |update| {
+                if cursor_gate.load(Ordering::Acquire) {
+                    cursor_callback(update);
+                }
+            });
+            let open = |callback| {
+                ScreenCaptureSession::start_timed_with_cursor(
+                    monitor_index as usize,
+                    with_cursor,
+                    force_dxgi,
+                    Some(hooks.target_fps),
+                    callback,
+                    Some(hooks.separate_cursor),
+                    Some(gated_cursor),
+                )
+            };
+            let session = open_private_capture(
+                || target.verify_capture(monitor_index),
+                open,
+                hooks.on_frame,
+            )?;
+            cursor_ready.store(true, Ordering::Release);
+            Ok(session)
         }
+        None => ScreenCaptureSession::start_timed_with_cursor(
+            monitor_index as usize,
+            with_cursor,
+            force_dxgi,
+            Some(hooks.target_fps),
+            hooks.on_frame,
+            Some(hooks.separate_cursor),
+            Some(hooks.cursor_callback),
+        ),
     })
     .await
     .map_err(|e| {

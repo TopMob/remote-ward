@@ -15,11 +15,11 @@ use tokio::net::UdpSocket;
 
 use crate::virtual_display::VirtualDisplayManager;
 use core_protocol::{
-    ControlMessage, FramePacketizer, InputPacket, ServerHello, StreamSize, VideoCodec,
-    PROTOCOL_VERSION,
+    ControlMessage, FramePacketizer, InputPacket, ServerHello, StreamSize, VideoCodec, CAP_CURSOR,
+    MAX_CURSOR_COMPRESSED_BYTES, MAX_CURSOR_DIM, PROTOCOL_VERSION,
 };
 use core_transport::{CongestionConfig, CongestionController, PacedSender};
-use host_capture::{CaptureBackend, ScreenCaptureSession};
+use host_capture::{CaptureBackend, CapturedCursorShape, CursorUpdate, ScreenCaptureSession};
 use host_encode::{CaptureFrame, EncodeError, FrameInfo, Output, Pipeline, Settings};
 use host_input::WindowsInputInjector;
 type FrameCallback = host_capture::TimedBackendCallback;
@@ -352,6 +352,265 @@ fn bind_exclusive(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     Ok(socket.into())
 }
 
+pub(super) const MIN_CURSOR_STATE_INTERVAL: Duration = Duration::from_millis(8);
+
+#[derive(Default)]
+pub(super) struct CursorStreamState {
+    session_id: u64,
+    last_shape_id: Option<u64>,
+    last_state: Option<(i32, i32, bool)>,
+    last_state_sent_at: Option<Instant>,
+    fallback_baked: bool,
+    pending_shape: Option<(u64, CapturedCursorShape)>,
+    pending_state: Option<(u64, i32, i32, bool)>,
+    pending_hide: Option<(u64, u64, i32, i32)>,
+}
+
+impl CursorStreamState {
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn reset_for_session(&mut self, session_id: u64) {
+        if self.session_id != session_id {
+            *self = Self {
+                session_id,
+                ..Self::default()
+            };
+        }
+    }
+
+    pub(super) fn reset_keep_fallback(&mut self, session_id: u64) {
+        let fallback_baked = self.session_id == session_id && self.fallback_baked;
+        *self = Self {
+            session_id,
+            fallback_baked,
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn is_fallback_baked(&self, session_id: u64) -> bool {
+        self.session_id == session_id && self.fallback_baked
+    }
+
+    pub(super) fn queue_update(&mut self, session_id: u64, update: CursorUpdate) -> bool {
+        if session_id == 0 {
+            return false;
+        }
+        self.reset_for_session(session_id);
+        if self.fallback_baked {
+            return false;
+        }
+        if let Some(shape) = update.shape {
+            self.pending_shape = Some((session_id, shape));
+        }
+        self.pending_state = Some((session_id, update.x, update.y, update.visible));
+        true
+    }
+
+    fn queue_hide_locked(&mut self, session_id: u64) {
+        if self.session_id != session_id {
+            return;
+        }
+        if let (Some(shape_id), Some((x, y, true))) = (self.last_shape_id, self.last_state) {
+            if shape_id != 0 {
+                self.pending_hide = Some((session_id, shape_id, x, y));
+            }
+        }
+        self.last_shape_id = None;
+        self.last_state = None;
+        self.last_state_sent_at = None;
+        self.pending_shape = None;
+        self.pending_state = None;
+    }
+
+    pub(super) fn trigger_baked_fallback(&mut self, session_id: u64) -> bool {
+        if session_id == 0 {
+            return false;
+        }
+        self.reset_for_session(session_id);
+        self.fallback_baked = true;
+        self.queue_hide_locked(session_id);
+        self.pending_hide.is_some()
+    }
+
+    pub(super) fn queue_hide_if_visible(&mut self, session_id: u64) -> bool {
+        if session_id == 0 || self.session_id != session_id {
+            return false;
+        }
+        self.queue_hide_locked(session_id);
+        self.pending_hide.is_some()
+    }
+
+    pub(super) fn take_hide(&mut self, active_sid: u64) -> Option<ControlMessage> {
+        let (sid, shape_id, x, y) = self.pending_hide.take()?;
+        if sid == 0 || sid != active_sid || shape_id == 0 {
+            return None;
+        }
+        Some(ControlMessage::CursorState {
+            session_id: sid,
+            shape_id,
+            x,
+            y,
+            visible: false,
+        })
+    }
+
+    pub(super) fn take_pending_shape(&mut self, active_sid: u64) -> Option<CapturedCursorShape> {
+        let (sid, shape) = self.pending_shape.take()?;
+        if active_sid == 0 || sid != active_sid || self.fallback_baked {
+            return None;
+        }
+        self.reset_for_session(active_sid);
+        if self.last_shape_id == Some(shape.shape_id) {
+            return None;
+        }
+        Some(shape)
+    }
+
+    pub(super) fn commit_shape_sent(&mut self, active_sid: u64, shape_id: u64) {
+        if active_sid != 0 && shape_id != 0 && self.session_id == active_sid && !self.fallback_baked
+        {
+            self.last_shape_id = Some(shape_id);
+            self.last_state = None;
+        }
+    }
+
+    pub(super) fn take_pending_state(
+        &mut self,
+        active_sid: u64,
+        now: Instant,
+    ) -> (Option<ControlMessage>, Option<Duration>) {
+        let Some((sid, x, y, visible)) = self.pending_state.take() else {
+            return (None, None);
+        };
+        if active_sid == 0
+            || sid != active_sid
+            || self.session_id != active_sid
+            || self.fallback_baked
+        {
+            return (None, None);
+        }
+        let Some(shape_id) = self.last_shape_id.filter(|&id| id != 0) else {
+            self.pending_state = Some((sid, x, y, visible));
+            return (None, None);
+        };
+        if self.last_state == Some((x, y, visible)) {
+            return (None, None);
+        }
+        let visibility_changed = self
+            .last_state
+            .is_none_or(|(_, _, prev_vis)| prev_vis != visible);
+        if !visibility_changed {
+            if let Some(prev_at) = self.last_state_sent_at {
+                let elapsed = now.saturating_duration_since(prev_at);
+                if elapsed < MIN_CURSOR_STATE_INTERVAL {
+                    self.pending_state = Some((sid, x, y, visible));
+                    return (None, Some(MIN_CURSOR_STATE_INTERVAL - elapsed));
+                }
+            }
+        }
+        (
+            Some(ControlMessage::CursorState {
+                session_id: sid,
+                shape_id,
+                x,
+                y,
+                visible,
+            }),
+            None,
+        )
+    }
+
+    pub(super) fn commit_state_sent(
+        &mut self,
+        active_sid: u64,
+        x: i32,
+        y: i32,
+        visible: bool,
+        now: Instant,
+    ) {
+        if active_sid != 0 && self.session_id == active_sid && !self.fallback_baked {
+            self.last_state = Some((x, y, visible));
+            self.last_state_sent_at = Some(now);
+        }
+    }
+}
+
+pub(super) fn negotiate_cursor_cap(dxgi_usable: bool, offered_bits: u32) -> u32 {
+    if dxgi_usable {
+        offered_bits & CAP_CURSOR
+    } else {
+        0
+    }
+}
+
+pub(super) fn negotiate_session_caps(
+    existing: Option<(u64, u32)>,
+    active_sid: u64,
+    offered_bits: u32,
+    allow_transfer: bool,
+    dxgi_usable: bool,
+    start_transfer: impl FnOnce() -> bool,
+) -> (u32, bool, bool) {
+    let mut agreed = match existing {
+        Some((sid, bits)) if sid == active_sid => bits,
+        _ => 0,
+    };
+    let mut started_transfer = false;
+    if (agreed & core_protocol::CAP_FILES) == 0
+        && core_protocol::transfer::negotiate(allow_transfer, offered_bits) != 0
+        && start_transfer()
+    {
+        agreed |= core_protocol::CAP_FILES;
+        started_transfer = true;
+    }
+    let enabled_cursor =
+        (agreed & CAP_CURSOR) == 0 && negotiate_cursor_cap(dxgi_usable, offered_bits) != 0;
+    if enabled_cursor {
+        agreed |= CAP_CURSOR;
+    }
+    (agreed, started_transfer, enabled_cursor)
+}
+
+pub(super) fn compress_cursor_shape(
+    session_id: u64,
+    shape: &CapturedCursorShape,
+) -> Option<ControlMessage> {
+    if session_id == 0 || shape.shape_id == 0 {
+        return None;
+    }
+    if !(1..=MAX_CURSOR_DIM).contains(&shape.width)
+        || !(1..=MAX_CURSOR_DIM).contains(&shape.height)
+        || shape.hotspot_x >= shape.width
+        || shape.hotspot_y >= shape.height
+    {
+        return None;
+    }
+    let expected_len = usize::from(shape.width)
+        .checked_mul(usize::from(shape.height))?
+        .checked_mul(4)?;
+    if shape.rgba.len() != expected_len {
+        return None;
+    }
+    let rgba_zstd = zstd::bulk::compress(&shape.rgba, 1).ok()?;
+    if rgba_zstd.is_empty() || rgba_zstd.len() > MAX_CURSOR_COMPRESSED_BYTES {
+        return None;
+    }
+    let msg = ControlMessage::CursorShape {
+        session_id,
+        shape_id: shape.shape_id,
+        width: shape.width,
+        height: shape.height,
+        hotspot_x: shape.hotspot_x,
+        hotspot_y: shape.hotspot_y,
+        rgba_zstd,
+    };
+    msg.validate().ok()?;
+    msg.to_packet().ok()?;
+    Some(msg)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PrivacyDisplayRequest {
     pub session_id: u64,
@@ -386,6 +645,11 @@ pub struct ServerState {
     pub display_height: Arc<AtomicU32>,
     pub target_monitor_index: Arc<AtomicU32>,
     pub local_cursor_enabled: Arc<AtomicBool>,
+    pub(super) capture_backend_dxgi: AtomicBool,
+    pub(super) cursor_cap_session: AtomicU64,
+    pub(super) separate_cursor_flag: Arc<AtomicBool>,
+    pub(super) cursor_notify: Arc<tokio::sync::Notify>,
+    pub(super) cursor_stream: Mutex<CursorStreamState>,
     pub host_audio_enabled: Arc<AtomicBool>,
     pub restore_failed: AtomicBool,
     session_lost: AtomicBool,
@@ -399,6 +663,97 @@ pub struct ServerState {
     audio_send_errors_window: AtomicU32,
     pub congestion: Arc<RwLock<CongestionController>>,
     pub transfer: Mutex<Option<crate::transfer::Handle>>,
+}
+
+impl ServerState {
+    pub(super) fn sync_separate_cursor_locked(&self) {
+        let sid = self.session_id.load(Ordering::Acquire);
+        let eligible = sid != 0
+            && self.is_running.load(Ordering::Acquire)
+            && self.cursor_cap_session.load(Ordering::Acquire) == sid
+            && self.capture_backend_dxgi.load(Ordering::Acquire)
+            && !self.local_cursor_enabled.load(Ordering::Acquire)
+            && !self.cursor_stream.lock().is_fallback_baked(sid);
+        self.separate_cursor_flag.store(eligible, Ordering::Release);
+    }
+
+    pub(super) fn cursor_eligible(&self, active_sid: u64) -> bool {
+        active_sid != 0
+            && self.is_running.load(Ordering::Acquire)
+            && self.session_id.load(Ordering::Acquire) == active_sid
+            && self.cursor_cap_session.load(Ordering::Acquire) == active_sid
+            && self.capture_backend_dxgi.load(Ordering::Acquire)
+            && !self.local_cursor_enabled.load(Ordering::Acquire)
+            && !self.cursor_stream.lock().is_fallback_baked(active_sid)
+    }
+
+    pub(super) fn reset_cursor_session_locked(&self) {
+        self.cursor_cap_session.store(0, Ordering::Release);
+        self.separate_cursor_flag.store(false, Ordering::Release);
+        self.cursor_stream.lock().reset();
+        self.cursor_notify.notify_one();
+    }
+
+    pub(super) fn set_capture_backend_locked(&self, backend: Option<CaptureBackend>) {
+        let next_dxgi = backend == Some(CaptureBackend::Dxgi);
+        let prev_dxgi = self.capture_backend_dxgi.swap(next_dxgi, Ordering::AcqRel);
+        let sid = self.session_id.load(Ordering::Acquire);
+        let mut notify = false;
+        if prev_dxgi
+            && !next_dxgi
+            && sid != 0
+            && self.cursor_cap_session.load(Ordering::Acquire) == sid
+            && !self.local_cursor_enabled.load(Ordering::Acquire)
+        {
+            notify = self.cursor_stream.lock().queue_hide_if_visible(sid);
+        }
+        self.sync_separate_cursor_locked();
+        if notify {
+            self.cursor_notify.notify_one();
+        }
+    }
+
+    pub(super) fn set_capture_backend(&self, backend: Option<CaptureBackend>) {
+        let _guard = self.session_lifecycle_lock.lock();
+        self.set_capture_backend_locked(backend);
+    }
+
+    pub(super) fn enable_cursor_capability(&self, active_sid: u64) -> bool {
+        let _guard = self.session_lifecycle_lock.lock();
+        if active_sid == 0
+            || !self.is_running.load(Ordering::Acquire)
+            || self.session_id.load(Ordering::Acquire) != active_sid
+            || !self.capture_backend_dxgi.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let mut cursor = self.cursor_stream.lock();
+        cursor.reset_for_session(active_sid);
+        if cursor.is_fallback_baked(active_sid) {
+            return false;
+        }
+        drop(cursor);
+        self.cursor_cap_session.store(active_sid, Ordering::Release);
+        self.sync_separate_cursor_locked();
+        self.cursor_notify.notify_one();
+        true
+    }
+
+    pub(super) fn trigger_cursor_fallback_baked(&self, active_sid: u64) {
+        let notify = {
+            let _guard = self.session_lifecycle_lock.lock();
+            if active_sid == 0 || self.session_id.load(Ordering::Acquire) != active_sid {
+                false
+            } else {
+                let queued_hide = self.cursor_stream.lock().trigger_baked_fallback(active_sid);
+                self.sync_separate_cursor_locked();
+                queued_hide
+            }
+        };
+        if notify {
+            self.cursor_notify.notify_one();
+        }
+    }
 }
 
 pub struct RemoteWardHost {
@@ -447,6 +802,11 @@ impl RemoteWardHost {
             display_height: Arc::new(AtomicU32::new(0)),
             target_monitor_index: Arc::new(AtomicU32::new(config.monitor_index)),
             local_cursor_enabled: Arc::new(AtomicBool::new(false)),
+            capture_backend_dxgi: AtomicBool::new(false),
+            cursor_cap_session: AtomicU64::new(0),
+            separate_cursor_flag: Arc::new(AtomicBool::new(false)),
+            cursor_notify: Arc::new(tokio::sync::Notify::new()),
+            cursor_stream: Mutex::new(CursorStreamState::default()),
             host_audio_enabled: Arc::new(AtomicBool::new(INITIAL_HOST_AUDIO_ENABLED)),
             restore_failed: AtomicBool::new(false),
             session_lost: AtomicBool::new(false),
@@ -1436,5 +1796,378 @@ mod tests {
         let cc = state.congestion.read();
         assert_eq!(cc.current_bitrate_kbps(), 35_000);
         assert_eq!(cc.min_rtt_us(), None);
+    }
+
+    fn make_test_cursor_shape(
+        shape_id: u64,
+        width: u16,
+        height: u16,
+        fill: u8,
+    ) -> CapturedCursorShape {
+        CapturedCursorShape {
+            shape_id,
+            width,
+            height,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: vec![fill; usize::from(width) * usize::from(height) * 4],
+        }
+    }
+
+    fn make_incompressible_cursor_shape(shape_id: u64) -> CapturedCursorShape {
+        let len = usize::from(MAX_CURSOR_DIM) * usize::from(MAX_CURSOR_DIM) * 4;
+        let mut rgba = vec![0u8; len];
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for chunk in rgba.chunks_exact_mut(8) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            chunk.copy_from_slice(&x.to_le_bytes());
+        }
+        CapturedCursorShape {
+            shape_id,
+            width: MAX_CURSOR_DIM,
+            height: MAX_CURSOR_DIM,
+            hotspot_x: 1,
+            hotspot_y: 1,
+            rgba,
+        }
+    }
+
+    #[test]
+    fn cursor_capability_intersection_and_per_bit_merge() {
+        let files = core_protocol::CAP_FILES;
+        assert_eq!(negotiate_cursor_cap(false, u32::MAX), 0);
+        assert_eq!(negotiate_cursor_cap(true, files), 0);
+        assert_eq!(negotiate_cursor_cap(true, files | CAP_CURSOR), CAP_CURSOR);
+
+        let mut starts = 0;
+        let (bits, started_transfer, enabled_cursor) =
+            negotiate_session_caps(None, 7, files, true, true, || {
+                starts += 1;
+                true
+            });
+        assert_eq!(
+            (bits, started_transfer, enabled_cursor, starts),
+            (files, true, false, 1)
+        );
+
+        let (bits, started_transfer, enabled_cursor) =
+            negotiate_session_caps(Some((7, bits)), 7, files | CAP_CURSOR, true, true, || {
+                starts += 1;
+                true
+            });
+        assert_eq!(
+            (bits, started_transfer, enabled_cursor, starts),
+            (files | CAP_CURSOR, false, true, 1)
+        );
+
+        let (bits, started_transfer, enabled_cursor) =
+            negotiate_session_caps(Some((7, bits)), 7, files | CAP_CURSOR, true, false, || {
+                starts += 1;
+                true
+            });
+        assert_eq!(
+            (bits, started_transfer, enabled_cursor, starts),
+            (files | CAP_CURSOR, false, false, 1)
+        );
+
+        let (bits, started_transfer, enabled_cursor) =
+            negotiate_session_caps(Some((7, bits)), 8, CAP_CURSOR, true, false, || {
+                starts += 1;
+                true
+            });
+        assert_eq!(
+            (bits, started_transfer, enabled_cursor, starts),
+            (0, false, false, 1)
+        );
+
+        let (bits, started_transfer, enabled_cursor) = negotiate_session_caps(
+            Some((7, files | CAP_CURSOR)),
+            9,
+            CAP_CURSOR,
+            true,
+            true,
+            || {
+                starts += 1;
+                true
+            },
+        );
+        assert_eq!(
+            (bits, started_transfer, enabled_cursor, starts),
+            (CAP_CURSOR, false, true, 1)
+        );
+    }
+
+    #[test]
+    fn cursor_shape_compression_caches_and_falls_back_when_oversized() {
+        let shape = make_test_cursor_shape(0x11, 32, 32, 0x7f);
+        let msg = compress_cursor_shape(7, &shape).expect("small uniform shape must compress");
+        match msg {
+            ControlMessage::CursorShape {
+                session_id,
+                shape_id,
+                width,
+                height,
+                rgba_zstd,
+                ..
+            } => {
+                assert_eq!((session_id, shape_id, width, height), (7, 0x11, 32, 32));
+                assert!(!rgba_zstd.is_empty() && rgba_zstd.len() <= MAX_CURSOR_COMPRESSED_BYTES);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        assert!(compress_cursor_shape(0, &shape).is_none());
+        let mut bad = shape.clone();
+        bad.shape_id = 0;
+        assert!(compress_cursor_shape(7, &bad).is_none());
+        let mut bad = shape.clone();
+        bad.hotspot_x = bad.width;
+        assert!(compress_cursor_shape(7, &bad).is_none());
+        let mut bad = shape.clone();
+        bad.rgba.pop();
+        assert!(compress_cursor_shape(7, &bad).is_none());
+
+        let oversized = make_incompressible_cursor_shape(0x22);
+        assert!(compress_cursor_shape(7, &oversized).is_none());
+
+        let state = RemoteWardHost::new(HostConfig::default()).state();
+        state.session_id.store(7, Ordering::Release);
+        state.set_capture_backend(Some(CaptureBackend::Dxgi));
+        assert!(state.enable_cursor_capability(7));
+        assert!(state.separate_cursor_flag.load(Ordering::Acquire));
+
+        let mut stream = state.cursor_stream.lock();
+        assert!(stream.queue_update(
+            7,
+            CursorUpdate {
+                shape: Some(shape.clone()),
+                x: 10,
+                y: 20,
+                visible: true,
+            }
+        ));
+        assert!(stream.take_pending_shape(7).is_some());
+        stream.commit_shape_sent(7, shape.shape_id);
+        let (state_msg, wait) = stream.take_pending_state(7, Instant::now());
+        assert!(wait.is_none());
+        assert!(matches!(
+            state_msg,
+            Some(ControlMessage::CursorState {
+                session_id: 7,
+                shape_id: 0x11,
+                x: 10,
+                y: 20,
+                visible: true,
+            })
+        ));
+        stream.commit_state_sent(7, 10, 20, true, Instant::now());
+
+        assert!(stream.queue_update(
+            7,
+            CursorUpdate {
+                shape: Some(shape),
+                x: 11,
+                y: 21,
+                visible: true,
+            }
+        ));
+        assert!(stream.take_pending_shape(7).is_none());
+        drop(stream);
+
+        state.trigger_cursor_fallback_baked(7);
+        assert!(!state.separate_cursor_flag.load(Ordering::Acquire));
+        assert!(!state.cursor_eligible(7));
+        let hide = state.cursor_stream.lock().take_hide(7);
+        assert!(matches!(
+            hide,
+            Some(ControlMessage::CursorState {
+                session_id: 7,
+                shape_id: 0x11,
+                x: 10,
+                y: 20,
+                visible: false,
+            })
+        ));
+        assert!(!state.enable_cursor_capability(7));
+
+        let state_empty = RemoteWardHost::new(HostConfig::default()).state();
+        state_empty.session_id.store(9, Ordering::Release);
+        state_empty.set_capture_backend(Some(CaptureBackend::Dxgi));
+        assert!(state_empty.enable_cursor_capability(9));
+        state_empty.trigger_cursor_fallback_baked(9);
+        assert!(!state_empty.separate_cursor_flag.load(Ordering::Acquire));
+        assert!(state_empty.cursor_stream.lock().take_hide(9).is_none());
+    }
+
+    #[test]
+    fn cursor_state_requires_nonzero_shape_id_and_coalesces_moves() {
+        let mut stream = CursorStreamState::default();
+        let t0 = Instant::now();
+        assert!(stream.queue_update(
+            5,
+            CursorUpdate {
+                shape: None,
+                x: 1,
+                y: 2,
+                visible: true,
+            }
+        ));
+        let (msg, wait) = stream.take_pending_state(5, t0);
+        assert!(msg.is_none() && wait.is_none());
+
+        stream.commit_shape_sent(5, 0);
+        let (msg, wait) = stream.take_pending_state(5, t0);
+        assert!(msg.is_none() && wait.is_none());
+
+        let shape = make_test_cursor_shape(0x99, 8, 8, 0x10);
+        assert!(stream.queue_update(
+            5,
+            CursorUpdate {
+                shape: Some(shape),
+                x: 10,
+                y: 20,
+                visible: true,
+            }
+        ));
+        let taken = stream.take_pending_shape(5).expect("shape pending");
+        assert_eq!(taken.shape_id, 0x99);
+        stream.commit_shape_sent(5, 0x99);
+
+        let (msg, wait) = stream.take_pending_state(5, t0);
+        assert!(wait.is_none());
+        assert!(matches!(
+            msg,
+            Some(ControlMessage::CursorState {
+                session_id: 5,
+                shape_id: 0x99,
+                x: 10,
+                y: 20,
+                visible: true,
+            })
+        ));
+        stream.commit_state_sent(5, 10, 20, true, t0);
+
+        for (x, y) in [(12, 22), (30, 40)] {
+            assert!(stream.queue_update(
+                5,
+                CursorUpdate {
+                    shape: None,
+                    x,
+                    y,
+                    visible: true,
+                }
+            ));
+        }
+        let (msg, wait) = stream.take_pending_state(5, t0 + Duration::from_millis(2));
+        assert!(msg.is_none());
+        assert_eq!(wait, Some(Duration::from_millis(6)));
+
+        let (msg, wait) = stream.take_pending_state(5, t0 + MIN_CURSOR_STATE_INTERVAL);
+        assert!(wait.is_none());
+        assert!(matches!(
+            msg,
+            Some(ControlMessage::CursorState {
+                session_id: 5,
+                shape_id: 0x99,
+                x: 30,
+                y: 40,
+                visible: true,
+            })
+        ));
+        let t1 = t0 + MIN_CURSOR_STATE_INTERVAL;
+        stream.commit_state_sent(5, 30, 40, true, t1);
+
+        assert!(stream.queue_update(
+            5,
+            CursorUpdate {
+                shape: None,
+                x: 30,
+                y: 40,
+                visible: false,
+            }
+        ));
+        let (msg, wait) = stream.take_pending_state(5, t1 + Duration::from_millis(1));
+        assert!(wait.is_none());
+        assert!(matches!(
+            msg,
+            Some(ControlMessage::CursorState {
+                session_id: 5,
+                shape_id: 0x99,
+                x: 30,
+                y: 40,
+                visible: false,
+            })
+        ));
+    }
+
+    #[test]
+    fn cursor_cache_resets_on_session_change_retire_and_backend_switch() {
+        let state = RemoteWardHost::new(HostConfig::default()).state();
+        state.session_id.store(10, Ordering::Release);
+        state.set_capture_backend(Some(CaptureBackend::Dxgi));
+        assert!(state.enable_cursor_capability(10));
+        assert!(state.separate_cursor_flag.load(Ordering::Acquire));
+
+        {
+            let mut stream = state.cursor_stream.lock();
+            stream.queue_update(
+                10,
+                CursorUpdate {
+                    shape: Some(make_test_cursor_shape(0xabc, 16, 16, 1)),
+                    x: 5,
+                    y: 6,
+                    visible: true,
+                },
+            );
+            assert!(stream.take_pending_shape(10).is_some());
+            stream.commit_shape_sent(10, 0xabc);
+            stream.commit_state_sent(10, 5, 6, true, Instant::now());
+        }
+
+        state.set_capture_backend(Some(CaptureBackend::Wgc));
+        assert!(!state.separate_cursor_flag.load(Ordering::Acquire));
+        assert!(!state.cursor_eligible(10));
+        assert!(matches!(
+            state.cursor_stream.lock().take_hide(10),
+            Some(ControlMessage::CursorState {
+                session_id: 10,
+                shape_id: 0xabc,
+                x: 5,
+                y: 6,
+                visible: false,
+            })
+        ));
+
+        state.set_capture_backend(Some(CaptureBackend::Dxgi));
+        assert!(state.separate_cursor_flag.load(Ordering::Acquire));
+        {
+            let mut stream = state.cursor_stream.lock();
+            stream.queue_update(
+                10,
+                CursorUpdate {
+                    shape: Some(make_test_cursor_shape(0xabc, 16, 16, 1)),
+                    x: 5,
+                    y: 6,
+                    visible: true,
+                },
+            );
+            assert!(stream.take_pending_shape(10).is_some());
+            stream.commit_shape_sent(10, 0xabc);
+        }
+
+        assert!(retire_session(&state, 10, None, || {}));
+        assert_eq!(state.cursor_cap_session.load(Ordering::Acquire), 0);
+        assert!(!state.separate_cursor_flag.load(Ordering::Acquire));
+        assert!(state.cursor_stream.lock().take_pending_shape(10).is_none());
+        assert!(state.cursor_stream.lock().take_hide(10).is_none());
+
+        state.session_id.store(11, Ordering::Release);
+        assert!(state.enable_cursor_capability(11));
+        assert!(state.separate_cursor_flag.load(Ordering::Acquire));
+        let _ = retire_for_shutdown(&state);
+        assert_eq!(state.cursor_cap_session.load(Ordering::Acquire), 0);
+        assert!(!state.separate_cursor_flag.load(Ordering::Acquire));
     }
 }

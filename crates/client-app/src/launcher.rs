@@ -98,8 +98,89 @@ use crate::theme;
 use crate::windows_startup::Registration;
 use egui::{Color32, RichText, Stroke};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{mpsc, Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+type SystemSnapshot = (String, Option<String>, Option<Vec<(usize, u32, u32)>>);
+
+#[derive(Default)]
+struct SystemProbe {
+    pending: Option<mpsc::Receiver<SystemSnapshot>>,
+    last_ip_refresh: Option<Instant>,
+    last_monitor_refresh: Option<Instant>,
+}
+
+impl SystemProbe {
+    fn poll(&mut self) -> Option<SystemSnapshot> {
+        let rx = self.pending.as_ref()?;
+        match rx.try_recv() {
+            Ok(snapshot) => {
+                self.pending = None;
+                Some(snapshot)
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                None
+            }
+        }
+    }
+
+    fn maybe_refresh(&mut self, refresh_ips: bool, refresh_monitors: bool) {
+        if self.pending.is_some() {
+            return;
+        }
+        let need_ips = refresh_ips
+            && self
+                .last_ip_refresh
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
+        let need_monitors = refresh_monitors
+            && self
+                .last_monitor_refresh
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
+        if !need_ips && !need_monitors {
+            return;
+        }
+        let now = Instant::now();
+        if need_ips {
+            self.last_ip_refresh = Some(now);
+        }
+        if need_monitors {
+            self.last_monitor_refresh = Some(now);
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        if std::thread::Builder::new()
+            .name("launcher-sysinfo".into())
+            .spawn(move || {
+                let local_ip = get_local_ip_string();
+                let vpn_ip = get_vpn_ip_string();
+                let monitors = need_monitors.then(|| {
+                    host_server::host_capture::ScreenCaptureSession::enumerate_monitors()
+                        .unwrap_or_else(|_| vec![(0, 1920, 1080)])
+                });
+                let _ = tx.send((local_ip, vpn_ip, monitors));
+            })
+            .is_ok()
+        {
+            self.pending = Some(rx);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn cached_windows_fonts() -> &'static [(&'static str, Vec<u8>)] {
+    static FONTS: OnceLock<Vec<(&'static str, Vec<u8>)>> = OnceLock::new();
+    FONTS.get_or_init(|| {
+        const WIN_FONTS: [(&str, &str); 2] = [
+            ("win_segoe_ui", r"C:\Windows\Fonts\segoeui.ttf"),
+            ("win_segoe_sym", r"C:\Windows\Fonts\seguisym.ttf"),
+        ];
+        WIN_FONTS
+            .into_iter()
+            .filter_map(|(name, path)| std::fs::read(path).ok().map(|bytes| (name, bytes)))
+            .collect()
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LauncherTab {
@@ -189,6 +270,10 @@ pub struct LauncherUI {
     pub active_tab: LauncherTab,
     pub manual_ip_input: String,
     pub auth_token_input: String,
+    token_endpoint: Option<String>,
+    show_token: bool,
+    last_approved_check: Option<(Instant, bool)>,
+    sys_probe: SystemProbe,
     pub discovery: LanDiscovery,
     pub error_message: Option<String>,
     pub host_server_info: Option<HostLiveInfo>,
@@ -216,10 +301,16 @@ pub struct LauncherUI {
     pub mic_state: MicState,
 }
 
+impl Drop for LauncherUI {
+    fn drop(&mut self) {
+        crate::config::flush_pending_saves();
+    }
+}
+
 impl LauncherUI {
     pub fn new(config: &AppConfig) -> Self {
-        let cached_monitors = host_server::host_capture::ScreenCaptureSession::enumerate_monitors()
-            .unwrap_or_else(|_| vec![(0, 1920, 1080)]);
+        let initial_endpoint = normalize_endpoint(&config.last_host_ip);
+        let initial_token = saved_token(config, &config.last_host_ip);
         Self {
             speed: Default::default(),
             hud: Default::default(),
@@ -236,7 +327,11 @@ impl LauncherUI {
                 LauncherTab::Connect
             },
             manual_ip_input: config.last_host_ip.clone(),
-            auth_token_input: saved_token(config, &config.last_host_ip),
+            auth_token_input: initial_token,
+            token_endpoint: initial_endpoint,
+            show_token: false,
+            last_approved_check: None,
+            sys_probe: SystemProbe::default(),
             discovery: LanDiscovery::configured(config.lan_discovery),
             error_message: None,
             host_server_info: None,
@@ -252,14 +347,14 @@ impl LauncherUI {
             copied_ip_at: None,
             copied_vpn_at: None,
             copied_token_at: None,
-            cached_local_ip: get_local_ip_string(),
-            cached_vpn_ip: get_vpn_ip_string(),
+            cached_local_ip: "—".to_string(),
+            cached_vpn_ip: None,
             last_net_refresh: Instant::now(),
-            cached_monitors,
+            cached_monitors: Vec::new(),
             decoder_probe: Arc::default(),
             log_filter: String::new(),
             logs: Default::default(),
-            tearing_supported: true,
+            tearing_supported: false,
             privacy_display_state: PrivacyDisplayState::Off,
             mic_state: MicState::Off,
         }
@@ -271,26 +366,21 @@ impl LauncherUI {
 
         #[cfg(windows)]
         {
-            const WIN_FONTS: [(&str, &str); 2] = [
-                ("win_segoe_ui", r"C:\Windows\Fonts\segoeui.ttf"),
-                ("win_segoe_sym", r"C:\Windows\Fonts\seguisym.ttf"),
-            ];
-            for (name, path) in WIN_FONTS {
-                if let Ok(bytes) = std::fs::read(path) {
-                    fonts
-                        .font_data
-                        .insert(name.to_owned(), egui::FontData::from_owned(bytes).into());
-                    if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                        if name == "win_segoe_ui" {
-                            prop.insert(0, name.to_owned());
-                        } else {
-                            prop.push(name.to_owned());
-                        }
+            for (name, bytes) in cached_windows_fonts() {
+                fonts.font_data.insert(
+                    (*name).to_owned(),
+                    egui::FontData::from_owned(bytes.clone()).into(),
+                );
+                if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                    if *name == "win_segoe_ui" {
+                        prop.insert(0, (*name).to_owned());
+                    } else {
+                        prop.push((*name).to_owned());
                     }
-                    if name == "win_segoe_sym" {
-                        if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                            mono.push(name.to_owned());
-                        }
+                }
+                if *name == "win_segoe_sym" {
+                    if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                        mono.push((*name).to_owned());
                     }
                 }
             }
@@ -321,23 +411,34 @@ impl LauncherUI {
         let mut action = LauncherAction::None;
         let mut exit_requested = false;
 
-        if matches!(
-            self.active_tab,
-            LauncherTab::Host | LauncherTab::Diagnostics
-        ) && self.last_net_refresh.elapsed().as_secs() >= 3
-        {
-            self.cached_local_ip = get_local_ip_string();
-            self.cached_vpn_ip = get_vpn_ip_string();
+        if let Some((local_ip, vpn_ip, monitors)) = self.sys_probe.poll() {
+            self.cached_local_ip = local_ip;
+            self.cached_vpn_ip = vpn_ip;
+            if let Some(monitors) = monitors {
+                self.cached_monitors = monitors;
+            }
             self.last_net_refresh = Instant::now();
         }
+        let need_sysinfo = matches!(
+            self.active_tab,
+            LauncherTab::Host | LauncherTab::Diagnostics
+        );
+        if need_sysinfo {
+            self.sys_probe.maybe_refresh(true, true);
+        }
+        if self.active_tab != LauncherTab::Connect {
+            self.speed.cancel();
+        }
 
-        let quick_start = self.host_server_info.is_none()
+        let quick_start = self.active_tab == LauncherTab::Host
+            && self.host_server_info.is_none()
             && !self.devices.installing()
             && !self.service.owns_host()
             && self.connecting_addr.is_none()
+            && !host::port_conflict(config.host_video_port)
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5));
         if quick_start {
-            self.active_tab = LauncherTab::Host;
+            self.speed.cancel();
         }
 
         egui::SidePanel::left("launcher_nav")
@@ -393,6 +494,15 @@ impl LauncherUI {
                             theme::mix(theme::TEXT_DIM, Color32::WHITE, sel_t.max(hover_t * 0.6)),
                         );
                         if response.clicked() {
+                            if self.active_tab == LauncherTab::Settings && self.profile_dirty {
+                                config.save();
+                                self.profile_dirty = false;
+                            }
+                            if self.active_tab == LauncherTab::Connect
+                                && tab != LauncherTab::Connect
+                            {
+                                self.speed.cancel();
+                            }
                             self.recording = None;
                             self.binding_error = None;
                             self.active_tab = tab;
@@ -420,13 +530,47 @@ impl LauncherUI {
                         });
                     });
                 }
-                for message in [&self.host_error, &self.startup_error]
-                    .into_iter()
-                    .flatten()
-                {
+                if let Some(message) = self.host_error.clone() {
+                    let mut clear = false;
                     theme::banner(theme::DANGER).show(ui, |ui| {
-                        ui.label(message);
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Label::new(message).wrap());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button(RichText::new("×").size(14.0)).clicked() {
+                                        clear = true;
+                                    }
+                                },
+                            );
+                        });
                     });
+                    if clear {
+                        self.host_error = None;
+                    }
+                    ui.add_space(6.0);
+                }
+                if let Some(message) = self.startup_error.clone() {
+                    let mut clear = false;
+                    theme::banner(theme::DANGER).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Label::new(message).wrap());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button(RichText::new("×").size(14.0)).clicked() {
+                                        clear = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                    if clear {
+                        self.startup_error = None;
+                    }
+                    ui.add_space(6.0);
                 }
                 match self.active_tab {
                     LauncherTab::Connect => {
@@ -506,7 +650,7 @@ fn is_valid_hostname(host: &str) -> bool {
 /// Проверяет синтаксис адреса и нормализует его к виду `host:port` без блокирующего DNS-запроса.
 fn saved_token(config: &AppConfig, ip: &str) -> String {
     normalize_endpoint(ip)
-        .and_then(|target| config.client_tokens.get(&target))
+        .and_then(|target| config.client_token(&target))
         .map(|t| format!("{t:016x}"))
         .unwrap_or_default()
 }
@@ -517,16 +661,20 @@ pub fn normalize_endpoint(raw: &str) -> Option<String> {
     }
 
     if let Ok(addr) = input.parse::<SocketAddr>() {
-        return (addr.port() != 0).then(|| addr.to_string());
+        return (addr.port() != 0).then(|| addr.to_string().to_ascii_lowercase());
     }
 
     if let Ok(ip) = input.parse::<IpAddr>() {
-        return Some(SocketAddr::new(ip, 48001).to_string());
+        return Some(SocketAddr::new(ip, 48001).to_string().to_ascii_lowercase());
     }
 
     if let Some(inner) = input.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         let ipv6 = inner.parse::<Ipv6Addr>().ok()?;
-        return Some(SocketAddr::new(IpAddr::V6(ipv6), 48001).to_string());
+        return Some(
+            SocketAddr::new(IpAddr::V6(ipv6), 48001)
+                .to_string()
+                .to_ascii_lowercase(),
+        );
     }
     if input.starts_with('[') {
         return None;
@@ -546,7 +694,7 @@ pub fn normalize_endpoint(raw: &str) -> Option<String> {
         None => (input, 48001),
     };
 
-    is_valid_hostname(host).then(|| format!("{}:{}", host, port))
+    is_valid_hostname(host).then(|| format!("{}:{}", host.to_ascii_lowercase(), port))
 }
 
 fn draw_status_dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
@@ -717,6 +865,14 @@ mod tests {
             normalize_endpoint("gaming-pc.local:48002"),
             Some("gaming-pc.local:48002".to_string())
         );
+        assert_eq!(
+            normalize_endpoint("Gaming-PC.LOCAL:48002"),
+            Some("gaming-pc.local:48002".to_string())
+        );
+        assert_eq!(
+            normalize_endpoint("[FE80::1]:48005"),
+            Some("[fe80::1]:48005".to_string())
+        );
 
         assert_eq!(normalize_endpoint(""), None);
         assert_eq!(normalize_endpoint("192.168.1"), None);
@@ -755,11 +911,156 @@ mod tests {
             host_server::HostConfig::parse_auth_token_str(&hex),
             Some(token)
         );
-        assert_eq!(host_server::HostConfig::parse_auth_token_str("0"), None);
-        assert_eq!(
-            host_server::HostConfig::parse_auth_token_str("invalid-token"),
-            None
+        assert!(host_server::HostConfig::parse_auth_token_str("0").is_none());
+        assert!(host_server::HostConfig::parse_auth_token_str("invalid-token").is_none());
+    }
+
+    #[tokio::test]
+    async fn host_controls_lock_while_stopping_and_port_conflicts_block_start() {
+        use super::{AppConfig, HostLiveInfo, LauncherAction, LauncherTab, LauncherUI};
+        let ctx = egui::Context::default();
+        LauncherUI::setup_theme(&ctx);
+        let mut config = AppConfig {
+            lan_discovery: false,
+            host_video_port: 48001,
+            ..Default::default()
+        };
+        let mut launcher = LauncherUI::new(&config);
+        launcher.active_tab = LauncherTab::Host;
+        launcher.host_error = Some(
+            "Длинное сообщение об ошибке запуска хоста для проверки переноса строк на узком окне"
+                .into(),
         );
+        launcher.startup_error =
+            Some("Длинное сообщение об ошибке автозапуска для проверки переноса строк".into());
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(880., 580.),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::F5,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                assert!(matches!(
+                    launcher.draw_launcher(ctx, &mut config),
+                    LauncherAction::None
+                ));
+            },
+        );
+        launcher.active_tab = LauncherTab::Connect;
+        config.host_video_port = 48000;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(880., 580.),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::F5,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                assert!(matches!(
+                    launcher.draw_launcher(ctx, &mut config),
+                    LauncherAction::None
+                ));
+            },
+        );
+        launcher.active_tab = LauncherTab::Host;
+        launcher.host_server_info = Some(HostLiveInfo {
+            is_running: false,
+            is_stopping: true,
+            is_ready: false,
+            client_addr: None,
+            frames_streamed: 0,
+            auth_token: 42,
+        });
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(880., 580.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                assert!(matches!(
+                    launcher.draw_launcher(ctx, &mut config),
+                    LauncherAction::None
+                ));
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn host_card_keeps_button_visible_on_narrow_widths_and_speed_test_cancels() {
+        use super::{connect::SpeedTest, AppConfig, DiscoveredHost, LauncherUI};
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut speed = SpeedTest::default();
+        speed.start_dummy(tx);
+        assert!(speed.running());
+        speed.cancel();
+        assert!(!speed.running());
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1), rx)
+            .await
+            .is_ok());
+
+        let ctx = egui::Context::default();
+        LauncherUI::setup_theme(&ctx);
+        let config = AppConfig {
+            lan_discovery: false,
+            ..Default::default()
+        };
+        let launcher = LauncherUI::new(&config);
+        let host = DiscoveredHost {
+            beacon: core_protocol::HostBeacon {
+                server_name: "Очень длинное русское имя рабочего компьютера хоста".into(),
+                host_ip: "192.168.100.123".into(),
+                control_port: 48001,
+                video_port: 48000,
+                display_width: 3840,
+                display_height: 2160,
+                max_fps: 144,
+                gpu_name: "NVIDIA GeForce RTX 4090 Laptop GPU Extended Edition".into(),
+            },
+            sender_addr: "192.168.100.123:48002".parse().unwrap(),
+            last_seen: std::time::Instant::now(),
+        };
+        for width in [300., 360., 460.] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 320.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_width(width - 20.);
+                        assert!(launcher.draw_host_card(ui, &host, true).is_none());
+                        assert!(
+                            ctx.used_rect().width() <= width + 1.,
+                            "{width} {:?}",
+                            ctx.used_rect()
+                        );
+                    });
+                },
+            );
+        }
     }
 }
 

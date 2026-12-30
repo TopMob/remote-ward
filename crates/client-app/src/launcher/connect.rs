@@ -31,7 +31,9 @@ impl LauncherUI {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("!").size(14.0).color(theme::DANGER));
-                    ui.label(RichText::new(err).color(theme::DANGER).size(14.0));
+                    ui.add(
+                        egui::Label::new(RichText::new(err).color(theme::DANGER).size(14.0)).wrap(),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(RichText::new("×").size(14.0)).clicked() {
                             clear_error = true;
@@ -51,6 +53,7 @@ impl LauncherUI {
                 .on_hover_text(target)
                 .clicked()
             {
+                self.speed.cancel();
                 return LauncherAction::Retry;
             }
             ui.add_space(8.0);
@@ -100,13 +103,21 @@ impl LauncherUI {
         action
     }
 
-    pub(super) fn ensure_valid_auth_token(&mut self, config: &mut AppConfig, target: &str) -> bool {
+    pub(super) fn stage_valid_auth_token(&mut self, config: &mut AppConfig, target: &str) -> bool {
         if let Some(token) = host_server::HostConfig::parse_auth_token_str(&self.auth_token_input) {
-            config.client_tokens.insert(target.to_owned(), token);
-            config.save();
+            config.set_client_token(target, token);
             true
         } else {
             self.error_message = Some("Проверьте токен доступа хоста".to_string());
+            false
+        }
+    }
+
+    pub(super) fn ensure_valid_auth_token(&mut self, config: &mut AppConfig, target: &str) -> bool {
+        if self.stage_valid_auth_token(config, target) {
+            config.save();
+            true
+        } else {
             false
         }
     }
@@ -130,22 +141,22 @@ impl LauncherUI {
                 ui.label(theme::dim("Поиск компьютеров…"));
             });
         } else {
+            let can_connect = self.connecting_addr.is_none();
             for host in discovered {
-                let card_res = self.draw_host_card(ui, &host);
+                let card_res = self.draw_host_card(ui, &host, can_connect);
                 if let Some(target_addr) = card_res {
-                    if !config.client_tokens.contains_key(&target_addr)
-                        && self.parse_manual_endpoint().as_ref() != Some(&target_addr)
-                    {
-                        self.speed = SpeedTest::default();
+                    let has_saved = config.client_token(&target_addr).is_some();
+                    if !has_saved && self.parse_manual_endpoint().as_ref() != Some(&target_addr) {
+                        self.speed.cancel();
                         self.manual_ip_input = target_addr.clone();
                         self.auth_token_input.clear();
+                        self.token_endpoint = Some(target_addr);
                         self.error_message = Some("Введите токен выбранного компьютера".into());
-                    } else if config.client_tokens.contains_key(&target_addr)
-                        || self.ensure_valid_auth_token(config, &target_addr)
-                    {
+                    } else if has_saved || self.stage_valid_auth_token(config, &target_addr) {
                         self.manual_ip_input = target_addr.clone();
                         self.auth_token_input = saved_token(config, &target_addr);
-                        self.speed = SpeedTest::default();
+                        self.token_endpoint = Some(target_addr.clone());
+                        self.speed.cancel();
                         config.record_ip(&target_addr);
                         action = LauncherAction::Connect(target_addr);
                     }
@@ -176,15 +187,45 @@ impl LauncherUI {
                     .vertical_align(egui::Align::Center),
             );
             if addr.changed() {
-                self.auth_token_input = saved_token(config, &self.manual_ip_input);
+                let next_ep = self.parse_manual_endpoint();
+                let next_saved = next_ep
+                    .as_deref()
+                    .map(|ep| saved_token(config, ep))
+                    .unwrap_or_default();
+                if !next_saved.is_empty() {
+                    self.auth_token_input = next_saved;
+                    self.token_endpoint = next_ep;
+                } else if next_ep != self.token_endpoint {
+                    self.auth_token_input.clear();
+                    self.token_endpoint = next_ep;
+                }
             }
-            ui.label(theme::dim("Токен доступа"));
+            ui.horizontal(|ui| {
+                ui.label(theme::dim("Токен доступа"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let toggle_label = if self.show_token {
+                        "Скрыть"
+                    } else {
+                        "Показать"
+                    };
+                    if ui
+                        .add(egui::Button::new(RichText::new(toggle_label).size(12.0)).frame(false))
+                        .clicked()
+                    {
+                        self.show_token = !self.show_token;
+                    }
+                });
+            });
             let token = ui.add_sized(
                 [w, theme::CONTROL_HEIGHT],
                 egui::TextEdit::singleline(&mut self.auth_token_input)
+                    .password(!self.show_token)
                     .font(egui::TextStyle::Monospace)
                     .vertical_align(egui::Align::Center),
             );
+            if token.changed() {
+                self.token_endpoint = self.parse_manual_endpoint();
+            }
             ui.add_space(6.);
             let enter = (addr.lost_focus() || token.lost_focus())
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -194,9 +235,11 @@ impl LauncherUI {
             );
             highlight_focus(ui, &submit);
             if (submit.clicked() || enter) && self.connecting_addr.is_none() {
+                self.speed.cancel();
                 if let Some(target) = self.parse_manual_endpoint() {
-                    if self.ensure_valid_auth_token(config, &target) {
-                        config.record_ip(&self.manual_ip_input);
+                    if self.stage_valid_auth_token(config, &target) {
+                        self.token_endpoint = Some(target.clone());
+                        config.record_ip(&target);
                         action = LauncherAction::Connect(target);
                     }
                 } else {
@@ -205,7 +248,7 @@ impl LauncherUI {
             }
             if addr.changed() || token.changed() {
                 self.wake.cancel();
-                self.speed = SpeedTest::default();
+                self.speed.cancel();
             }
             let endpoint = self.parse_manual_endpoint().unwrap_or_default();
             let idle = self.connecting_addr.is_none() && self.speed.result.is_none();
@@ -222,8 +265,9 @@ impl LauncherUI {
             ) {
                 if let Some(target) = self.parse_manual_endpoint() {
                     if self.ensure_valid_auth_token(config, &target) {
-                        self.speed
-                            .start(target.clone(), config.client_tokens[&target]);
+                        if let Some(tok) = config.client_token(&target) {
+                            self.speed.start(target, tok);
+                        }
                     }
                 } else {
                     self.error_message = Some("Проверьте адрес компьютера".into());
@@ -235,9 +279,10 @@ impl LauncherUI {
                     ui.label(theme::dim("Недавние"));
                     for ip in &config.recent_ips {
                         if ui.button(ip.as_str()).clicked() {
-                            self.speed = SpeedTest::default();
+                            self.speed.cancel();
                             self.manual_ip_input = ip.clone();
                             self.auth_token_input = saved_token(config, ip);
+                            self.token_endpoint = normalize_endpoint(ip);
                         }
                     }
                 });
@@ -271,33 +316,38 @@ impl LauncherUI {
         &self,
         ui: &mut egui::Ui,
         host: &DiscoveredHost,
+        enabled: bool,
     ) -> Option<String> {
         let mut clicked_addr = None;
+        let port_valid = host.beacon.control_port != 0;
 
         theme::card(16.0).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                // Иконка и имя хоста
-                ui.vertical(|ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
+            let inner_w = ui.available_width();
+            ui.set_width(inner_w);
+            let render_info = |ui: &mut egui::Ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Label::new(
                             RichText::new(&host.beacon.server_name)
                                 .size(16.0)
                                 .strong()
                                 .color(theme::TEXT),
-                        );
-                        draw_status_dot(ui, theme::SUCCESS, 4.0);
-                        ui.label(
-                            RichText::new("ONLINE")
-                                .size(12.0)
-                                .strong()
-                                .color(theme::SUCCESS),
-                        );
-                    });
-
-                    ui.add_space(2.0);
-
+                        )
+                        .wrap(),
+                    );
+                    draw_status_dot(ui, theme::SUCCESS, 4.0);
                     ui.label(
+                        RichText::new("ONLINE")
+                            .size(12.0)
+                            .strong()
+                            .color(theme::SUCCESS),
+                    );
+                });
+
+                ui.add_space(2.0);
+
+                ui.add(
+                    egui::Label::new(
                         RichText::new(format!(
                             "IP: {}  |  Экран: {}x{} @ {} FPS",
                             host.beacon.host_ip,
@@ -307,32 +357,65 @@ impl LauncherUI {
                         ))
                         .size(14.0)
                         .color(theme::TEXT_DIM),
-                    );
+                    )
+                    .wrap(),
+                );
 
-                    ui.label(
+                ui.add(
+                    egui::Label::new(
                         RichText::new(format!("GPU: {}", host.beacon.gpu_name))
                             .size(14.0)
                             .color(theme::ACCENT_TEXT),
-                    );
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let btn = ui.add_sized(
-                        [120.0, 40.0],
-                        theme::action_button("Стримить", theme::ACCENT),
-                    );
-                    if btn.clicked() {
-                        if let Ok(ip) = host.beacon.host_ip.parse::<IpAddr>() {
-                            clicked_addr =
-                                Some(SocketAddr::new(ip, host.beacon.control_port).to_string());
-                        } else {
-                            let target =
-                                format!("{}:{}", host.beacon.host_ip, host.beacon.control_port);
-                            clicked_addr = normalize_endpoint(&target);
-                        }
+                    )
+                    .wrap(),
+                );
+            };
+            let resolve_target = || {
+                if !port_valid {
+                    return None;
+                }
+                if let Ok(ip) = host.beacon.host_ip.parse::<IpAddr>() {
+                    Some(SocketAddr::new(ip, host.beacon.control_port).to_string())
+                } else {
+                    let target = format!("{}:{}", host.beacon.host_ip, host.beacon.control_port);
+                    normalize_endpoint(&target)
+                }
+            };
+            if inner_w < 360.0 {
+                ui.vertical(|ui| {
+                    render_info(ui);
+                    ui.add_space(8.0);
+                    let btn = ui.add_enabled_ui(enabled && port_valid, |ui| {
+                        ui.add_sized(
+                            [ui.available_width(), 38.0],
+                            theme::action_button("Стримить", theme::ACCENT),
+                        )
+                    });
+                    if btn.inner.clicked() {
+                        clicked_addr = resolve_target();
                     }
                 });
-            });
+            } else {
+                let btn_w = 120.0;
+                let text_w = (inner_w - btn_w - 12.0).max(120.0);
+                ui.horizontal(|ui| {
+                    ui.allocate_ui(egui::vec2(text_w, 0.0), |ui| {
+                        ui.set_width(text_w);
+                        ui.vertical(render_info);
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn = ui.add_enabled_ui(enabled && port_valid, |ui| {
+                            ui.add_sized(
+                                [btn_w, 40.0],
+                                theme::action_button("Стримить", theme::ACCENT),
+                            )
+                        });
+                        if btn.inner.clicked() {
+                            clicked_addr = resolve_target();
+                        }
+                    });
+                });
+            }
         });
 
         clicked_addr
@@ -348,15 +431,33 @@ pub(super) struct SpeedTest {
 }
 impl Drop for SpeedTest {
     fn drop(&mut self) {
-        if let Some(task) = self.worker.take() {
-            task.abort();
-        }
+        self.cancel();
     }
 }
 impl SpeedTest {
-    fn start(&mut self, target: String, token: u64) {
-        let (tx, rx) = tokio::sync::oneshot::channel();
+    pub(super) fn cancel(&mut self) {
+        if let Some(task) = self.worker.take() {
+            task.abort();
+        }
+        self.result = None;
         self.latest = None;
+    }
+    #[cfg(test)]
+    pub(super) fn running(&self) -> bool {
+        self.result.is_some()
+    }
+    #[cfg(test)]
+    pub(super) fn start_dummy(&mut self, tx: tokio::sync::oneshot::Sender<SpeedResult>) {
+        let (_dummy_tx, rx) = tokio::sync::oneshot::channel();
+        self.result = Some(rx);
+        self.worker = Some(tokio::spawn(async move {
+            let _hold = tx;
+            std::future::pending::<()>().await;
+        }));
+    }
+    fn start(&mut self, target: String, token: u64) {
+        self.cancel();
+        let (tx, rx) = tokio::sync::oneshot::channel();
         self.result = Some(rx);
         self.worker = Some(tokio::spawn(async move {
             let measured = tokio::time::timeout(
@@ -380,16 +481,24 @@ impl SpeedTest {
                 Ok(m) => {
                     self.latest = Some(m);
                     self.result = None;
+                    self.worker = None;
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                    ui.spinner();
-                    ui.label("Измеряем скорость от хоста…");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        ui.label("Измеряем скорость от хоста…");
+                        if ui.button("Отмена").clicked() {
+                            self.cancel();
+                            self.latest = Some(Err("Проверка отменена".into()));
+                        }
+                    });
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_millis(100));
                     return false;
                 }
                 Err(_) => {
                     self.result = None;
+                    self.worker = None;
                     self.latest = Some(Err("Проверка прервана".into()));
                 }
             }

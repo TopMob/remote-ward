@@ -106,6 +106,12 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Launch, &'stati
         return Ok(Launch::Manual(None));
     };
     if first != STARTUP_FLAG {
+        if first.to_string_lossy().starts_with('-') {
+            return Err("Неизвестный параметр запуска");
+        }
+        if args.next().is_some() {
+            return Err("Лишние параметры запуска");
+        }
         return Ok(Launch::Manual(Some(first)));
     }
     let dir = match (args.next(), args.next(), args.next()) {
@@ -174,6 +180,8 @@ mod tests {
         )
         .is_err());
         assert!(parse(vec![STARTUP_FLAG.into()].into_iter()).is_err());
+        assert!(parse(vec!["--unknown".into()].into_iter()).is_err());
+        assert!(parse(vec!["192.168.1.4:48001".into(), "extra".into()].into_iter()).is_err());
     }
 
     #[test]

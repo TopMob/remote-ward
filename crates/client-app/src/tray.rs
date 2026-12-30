@@ -10,11 +10,11 @@ use windows::Win32::UI::Shell::{
     NOTIFYICON_VERSION_4,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, DestroyMenu, FindWindowW,
-    GetCursorPos, LoadIconW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow,
-    TrackPopupMenu, HICON, IDI_APPLICATION, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW,
-    TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU,
-    WM_LBUTTONUP, WM_NULL,
+    AllowSetForegroundWindow, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu,
+    DestroyMenu, FindWindowW, GetCursorPos, GetWindowThreadProcessId, LoadIconW, PostMessageW,
+    RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, HICON, IDI_APPLICATION, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL,
 };
 use winit::event_loop::EventLoopProxy;
 
@@ -49,23 +49,27 @@ impl Instance {
         };
         let user_sid = crate::elevation::current_user_sid()?;
         let sddl = instance_sddl(&user_sid);
-        let (handle, duplicate) = unsafe {
-            let mut sd = PSECURITY_DESCRIPTOR::default();
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                PCWSTR(sddl.as_ptr()),
-                SDDL_REVISION_1,
-                &mut sd,
-                None,
-            )?;
-            let attrs = SECURITY_ATTRIBUTES {
-                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: sd.0,
-                bInheritHandle: false.into(),
-            };
-            let result = CreateMutexW(Some(&attrs), false, MUTEX_NAME);
-            let duplicate = GetLastError() == ERROR_ALREADY_EXISTS;
-            let _ = LocalFree(HLOCAL(sd.0));
-            (result?, duplicate)
+        let (handle, duplicate) = {
+            // SAFETY: `sddl` is a null-terminated UTF-16 string; `sd` is released via `LocalFree`
+            // immediately after `CreateMutexW` consumes it.
+            unsafe {
+                let mut sd = PSECURITY_DESCRIPTOR::default();
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR(sddl.as_ptr()),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    None,
+                )?;
+                let attrs = SECURITY_ATTRIBUTES {
+                    nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: sd.0,
+                    bInheritHandle: false.into(),
+                };
+                let result = CreateMutexW(Some(&attrs), false, MUTEX_NAME);
+                let duplicate = GetLastError() == ERROR_ALREADY_EXISTS;
+                let _ = LocalFree(HLOCAL(sd.0));
+                (result?, duplicate)
+            }
         };
         let guard = Self(handle);
         if !duplicate {
@@ -73,8 +77,15 @@ impl Instance {
         }
         if activate {
             let class: Vec<_> = WINDOW_CLASS.encode_utf16().chain([0]).collect();
+            // SAFETY: `class` is null-terminated UTF-16; foreground permission is granted only
+            // to the owning PID of the matched launcher window.
             unsafe {
                 if let Ok(window) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) {
+                    let mut pid = 0u32;
+                    let _ = GetWindowThreadProcessId(window, Some(&mut pid));
+                    if pid != 0 {
+                        let _ = AllowSetForegroundWindow(pid);
+                    }
                     let msg = RegisterWindowMessageW(ACTIVATION_MESSAGE);
                     if msg != 0 {
                         let _ = PostMessageW(window, msg, WPARAM(0), LPARAM(0));
@@ -88,6 +99,7 @@ impl Instance {
 
 impl Drop for Instance {
     fn drop(&mut self) {
+        // SAFETY: `Instance` uniquely owns the mutex handle returned by `CreateMutexW`.
         unsafe {
             let _ = CloseHandle(self.0);
         }
@@ -163,18 +175,24 @@ unsafe extern "system" fn subclass(
     _id: usize,
     context: usize,
 ) -> LRESULT {
+    // SAFETY: `context` points to the heap-allocated `Callback` owned by `Tray`, which removes
+    // this subclass in `Drop` before freeing `_callback`.
     let ctx = unsafe { &*(context as *const Callback) };
+    if msg == ctx.taskbar_created {
+        let _ = ctx.proxy.send_event(Event::ExplorerRestarted);
+        // SAFETY: forward `TaskbarCreated` so downstream handlers observe shell restarts.
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    }
     let event = if msg == CALLBACK {
         match (lparam.0 as u32) & 0xFFFF {
             NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP => Some(Event::Open),
             WM_CONTEXTMENU => Some(Event::Menu),
             _ => None,
         }
-    } else if msg == ctx.taskbar_created {
-        Some(Event::ExplorerRestarted)
     } else if msg == ctx.activate {
         Some(Event::Open)
     } else {
+        // SAFETY: standard subclass chaining for unhandled messages.
         return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     };
     if let Some(event) = event {
@@ -193,6 +211,8 @@ pub struct Tray {
 
 impl Tray {
     pub fn new(hwnd: HWND, proxy: EventLoopProxy<Event>) -> windows::core::Result<Self> {
+        // SAFETY: `hwnd` is a valid launcher window on the UI thread; `_callback` stays boxed
+        // at a stable address until `RemoveWindowSubclass` runs in `Tray::drop`.
         unsafe {
             let icon = GetModuleHandleW(PCWSTR::null())
                 .and_then(|module| LoadIconW(module, PCWSTR(std::ptr::without_provenance(1))))
@@ -246,6 +266,7 @@ impl Tray {
     }
 
     pub fn ensure_registered(&mut self) -> bool {
+        // SAFETY: `self.data()` builds a valid `NOTIFYICONDATAW` with matching `cbSize`.
         if self.ready && unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data()).as_bool() } {
             return true;
         }
@@ -254,14 +275,16 @@ impl Tray {
 
     pub fn register(&mut self) -> bool {
         let mut data = self.data();
+        // SAFETY: `data` has initialized `cbSize`, valid `hwnd` and icon handle.
         self.ready = unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &data);
             Shell_NotifyIconW(NIM_ADD, &data).as_bool()
         };
         if self.ready {
             data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
+            // SAFETY: `data` matches the just-registered tray icon identifier.
+            if !unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data).as_bool() } {
+                tracing::warn!("Не удалось установить версию уведомлений значка в трее");
             }
         }
         self.ready
@@ -272,8 +295,10 @@ impl Tray {
             self.state = status;
             if self.ready {
                 let data = self.data();
-                unsafe {
-                    let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+                // SAFETY: `data` has matching `cbSize` and targets this window's tray icon.
+                if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() } {
+                    tracing::warn!("Не удалось обновить статус значка в трее");
+                    self.ready = false;
                 }
             }
         }
@@ -283,6 +308,7 @@ impl Tray {
         let menu = Popup::new()?;
         menu.append(1, "Открыть Remote-Ward", true)?;
         menu.append(2, self.state.menu_label(), self.state.can_toggle())?;
+        // SAFETY: `menu.0` is a valid HMENU owned by `Popup`.
         unsafe {
             AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
         }
@@ -294,6 +320,8 @@ impl Tray {
             uID: TRAY_ID,
             ..Default::default()
         };
+        // SAFETY: `own_icon` and `position` are initialized stack structs; `menu.0` is destroyed
+        // by `Popup::drop` after `TrackPopupMenu` returns.
         unsafe {
             if let Ok(rect) = Shell_NotifyIconGetRect(&own_icon) {
                 position.x = (rect.left + rect.right) / 2;
@@ -324,6 +352,7 @@ impl Tray {
 
 impl Drop for Tray {
     fn drop(&mut self) {
+        // SAFETY: removes the icon and subclass before `_callback` is freed.
         unsafe {
             if self.ready {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &self.data());
@@ -337,6 +366,7 @@ struct Popup(windows::Win32::UI::WindowsAndMessaging::HMENU);
 
 impl Popup {
     fn new() -> windows::core::Result<Self> {
+        // SAFETY: `CreatePopupMenu` returns an owned HMENU wrapped immediately in `Popup`.
         unsafe { CreatePopupMenu().map(Self) }
     }
 
@@ -346,12 +376,14 @@ impl Popup {
         if !enabled {
             flags |= MF_GRAYED;
         }
+        // SAFETY: `self.0` is a valid HMENU and `title` is null-terminated UTF-16 for this call.
         unsafe { AppendMenuW(self.0, flags, id, PCWSTR(title.as_ptr())) }
     }
 }
 
 impl Drop for Popup {
     fn drop(&mut self) {
+        // SAFETY: `Popup` uniquely owns the HMENU created by `CreatePopupMenu`.
         unsafe {
             let _ = DestroyMenu(self.0);
         }
@@ -380,6 +412,7 @@ mod tests {
         let sid = crate::elevation::current_user_sid().unwrap();
         let sddl = instance_sddl(&sid);
         let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `sddl` is null-terminated UTF-16; `sd` is freed immediately via `LocalFree`.
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 PCWSTR(sddl.as_ptr()),

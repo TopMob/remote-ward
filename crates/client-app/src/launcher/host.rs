@@ -1,4 +1,20 @@
 use super::*;
+
+pub(super) fn port_conflict(video_port: u16) -> bool {
+    video_port == 48001 || video_port == core_protocol::DISCOVERY_PORT
+}
+
+fn display_endpoint(bind_address: &str, detected_ip: &str) -> String {
+    let trimmed = bind_address.trim();
+    if trimmed.is_empty() || trimmed == "0.0.0.0" || trimmed == "::" {
+        format!("{detected_ip}:48001")
+    } else if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]:48001")
+    } else {
+        format!("{trimmed}:48001")
+    }
+}
+
 impl LauncherUI {
     pub(super) fn draw_host_tab(
         &mut self,
@@ -81,17 +97,20 @@ impl LauncherUI {
                     ui.add_space(14.0);
 
                     // 2. Кнопка Запуска / Остановки хоста
+                    let has_port_conflict = port_conflict(config.host_video_port);
                     if self.devices.installing() && !is_running {
                         ui.label("Дождитесь окончания установки драйвера.");
                     } else if is_stopping {
                         ui.add_enabled(false, egui::Button::new("Остановка хоста…"));
                     } else if !is_running {
-                        let start_btn = ui.add_sized(
-                            [ui.available_width(), theme::BUTTON_HEIGHT + 4.0],
-                            theme::action_button("Запустить хост    F5", theme::SUCCESS_BG),
-                        );
-                        highlight_focus(ui, &start_btn);
-                        if start_btn.clicked() {
+                        let start_btn = ui.add_enabled_ui(!has_port_conflict, |ui| {
+                            ui.add_sized(
+                                [ui.available_width(), theme::BUTTON_HEIGHT + 4.0],
+                                theme::action_button("Запустить хост    F5", theme::SUCCESS_BG),
+                            )
+                        });
+                        highlight_focus(ui, &start_btn.inner);
+                        if start_btn.inner.clicked() {
                             action = LauncherAction::ToggleHostServer;
                         }
                     } else {
@@ -112,7 +131,8 @@ impl LauncherUI {
                     ui.add_space(20.0);
 
                     // 3. Сетевые адреса и токен доступа хоста
-                    let formatted_endpoint = format!("{}:48001", self.cached_local_ip);
+                    let formatted_endpoint =
+                        display_endpoint(&config.bind_address, &self.cached_local_ip);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new("Локальная сеть")
@@ -174,8 +194,9 @@ impl LauncherUI {
                         });
                     }
 
+                    let locked = is_running || is_stopping;
                     ui.add_space(8.0);
-                    ui.add_enabled_ui(!is_running, |ui| {
+                    ui.add_enabled_ui(!locked, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Видео UDP");
                             if ui
@@ -205,6 +226,15 @@ impl LauncherUI {
                                 config.save();
                             }
                         });
+                        if has_port_conflict {
+                            ui.colored_label(
+                                theme::DANGER,
+                                format!(
+                                    "Порт видео конфликтует с портом управления (48001) или обнаружения ({})",
+                                    core_protocol::DISCOVERY_PORT
+                                ),
+                            );
+                        }
                         if ui.checkbox(&mut config.minimize_on_privacy_loss,
                             "Сворачивать окна при обрыве связи с погашенными мониторами")
                             .on_hover_text("При переподключении хост снова погасит мониторы и вернёт окна. При обычном отключении окна останутся открытыми.")
@@ -247,42 +277,58 @@ impl LauncherUI {
                     ui.add_space(14.0);
 
                     // 4. Выбор монитора и параметры захвата хоста
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Экран").size(14.0).color(theme::TEXT_DIM));
-                        let selected_label = self
-                            .cached_monitors
-                            .iter()
-                            .find(|(idx, _, _)| *idx as u32 == config.selected_monitor)
-                            .map(|(idx, w, h)| format!("Монитор #{} ({}x{})", idx, w, h))
-                            .unwrap_or_else(|| format!("Монитор #{}", config.selected_monitor));
+                    ui.add_enabled_ui(!locked, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Экран").size(14.0).color(theme::TEXT_DIM));
+                            let selected_label = self
+                                .cached_monitors
+                                .iter()
+                                .find(|(idx, _, _)| *idx as u32 == config.selected_monitor)
+                                .map(|(idx, w, h)| format!("Монитор #{} ({}x{})", idx, w, h))
+                                .unwrap_or_else(|| {
+                                    if self.cached_monitors.is_empty() {
+                                        format!(
+                                            "Монитор #{} (обновление…)",
+                                            config.selected_monitor
+                                        )
+                                    } else {
+                                        format!("Монитор #{}", config.selected_monitor)
+                                    }
+                                });
 
-                        egui::ComboBox::from_id_salt("host_monitor_combo")
-                            .selected_text(selected_label)
-                            .show_ui(ui, |ui| {
-                                if self.cached_monitors.is_empty() {
-                                    ui.selectable_value(
-                                        &mut config.selected_monitor,
-                                        0,
-                                        "Основной монитор (#0)",
-                                    );
-                                } else {
-                                    for (idx, w, h) in &self.cached_monitors {
-                                        let idx_u32 = *idx as u32;
-                                        let label = format!("Монитор #{} ({}x{})", idx, w, h);
-                                        if ui
-                                            .selectable_value(
-                                                &mut config.selected_monitor,
-                                                idx_u32,
-                                                label,
-                                            )
-                                            .clicked()
-                                        {
-                                            config.save();
+                            egui::ComboBox::from_id_salt("host_monitor_combo")
+                                .selected_text(selected_label)
+                                .show_ui(ui, |ui| {
+                                    if self.cached_monitors.is_empty() {
+                                        ui.selectable_value(
+                                            &mut config.selected_monitor,
+                                            0,
+                                            "Основной монитор (#0)",
+                                        );
+                                    } else {
+                                        for (idx, w, h) in &self.cached_monitors {
+                                            let idx_u32 = *idx as u32;
+                                            let label = format!("Монитор #{} ({}x{})", idx, w, h);
+                                            if ui
+                                                .selectable_value(
+                                                    &mut config.selected_monitor,
+                                                    idx_u32,
+                                                    label,
+                                                )
+                                                .clicked()
+                                            {
+                                                config.save();
+                                            }
                                         }
                                     }
-                                }
-                            });
+                                });
+                        });
                     });
+                    if locked {
+                        ui.label(theme::dim(
+                            "Смена настроек и экрана доступна после остановки хоста.",
+                        ));
+                    }
                 });
             });
         });

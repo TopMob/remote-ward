@@ -4,8 +4,11 @@
 
 use core_protocol::VideoCodec;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{mpsc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use winit::keyboard::{KeyCode, ModifiersState};
 
@@ -119,7 +122,7 @@ impl StreamProfile {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct AppConfig {
     #[serde(default)]
     pub menu_binding: Option<Binding>,
@@ -201,7 +204,250 @@ impl Default for AppConfig {
     }
 }
 
+impl std::fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("menu_binding", &self.menu_binding)
+            .field("monitor_binding", &self.monitor_binding)
+            .field("clipboard", &self.clipboard)
+            .field("clipboard_files", &self.clipboard_files)
+            .field("file_transfer", &self.file_transfer)
+            .field("last_host_ip", &self.last_host_ip)
+            .field("recent_ips_count", &self.recent_ips.len())
+            .field("stream", &self.stream)
+            .field("profiles_count", &self.profiles.len())
+            .field("wake_macs_count", &self.wake_macs.len())
+            .field("is_host_mode", &self.is_host_mode)
+            .field("autostart_host", &self.autostart_host)
+            .field("cas_sharpening", &self.cas_sharpening)
+            .field("fastsync_tearing", &self.fastsync_tearing)
+            .field("selected_monitor", &self.selected_monitor)
+            .field("host_auth_token_set", &(self.host_auth_token != 0))
+            .field("client_tokens_count", &self.client_tokens.len())
+            .field("bind_address", &self.bind_address)
+            .field("host_video_port", &self.host_video_port)
+            .field("stun", &self.stun)
+            .field("lan_discovery", &self.lan_discovery)
+            .field("minimize_on_privacy_loss", &self.minimize_on_privacy_loss)
+            .finish()
+    }
+}
+
+fn normalize_map_keys<T>(map: &mut std::collections::BTreeMap<String, T>) {
+    let entries = std::mem::take(map);
+    let mut mixed = Vec::new();
+    for (key, value) in entries {
+        let lower = key.to_ascii_lowercase();
+        if key == lower {
+            map.insert(lower, value);
+        } else {
+            mixed.push((lower, value));
+        }
+    }
+    for (lower, value) in mixed {
+        map.entry(lower).or_insert(value);
+    }
+}
+
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
+
+type SaveCallback<T> = dyn Fn(&T) -> anyhow::Result<()> + Send + Sync + 'static;
+
+struct WriterState<T> {
+    pending: Option<T>,
+    deadline: Option<Instant>,
+    sync_queue: VecDeque<(T, mpsc::SyncSender<anyhow::Result<()>>)>,
+    flush_waiters: Vec<mpsc::SyncSender<()>>,
+    busy: bool,
+}
+
+impl<T> Default for WriterState<T> {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            deadline: None,
+            sync_queue: VecDeque::new(),
+            flush_waiters: Vec::new(),
+            busy: false,
+        }
+    }
+}
+
+struct ConfigWriter<T: Send + 'static> {
+    shared: std::sync::Arc<(Mutex<WriterState<T>>, Condvar)>,
+    debounce: Duration,
+    fallback: std::sync::Arc<SaveCallback<T>>,
+    spawned: bool,
+}
+
+impl<T: Send + 'static> ConfigWriter<T> {
+    fn new(
+        debounce: Duration,
+        write_fn: impl Fn(&T) -> anyhow::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        let shared = std::sync::Arc::new((Mutex::new(WriterState::default()), Condvar::new()));
+        let fallback: std::sync::Arc<SaveCallback<T>> = std::sync::Arc::new(write_fn);
+        let worker_shared = std::sync::Arc::clone(&shared);
+        let worker_write = std::sync::Arc::clone(&fallback);
+        let spawned = std::thread::Builder::new()
+            .name("config-writer".into())
+            .spawn(move || Self::run(worker_shared, worker_write))
+            .is_ok();
+        Self {
+            shared,
+            debounce,
+            fallback,
+            spawned,
+        }
+    }
+
+    fn run(
+        shared: std::sync::Arc<(Mutex<WriterState<T>>, Condvar)>,
+        write_fn: std::sync::Arc<SaveCallback<T>>,
+    ) {
+        let (lock, cvar) = &*shared;
+        loop {
+            enum Work<T> {
+                Sync(T, mpsc::SyncSender<anyhow::Result<()>>),
+                Debounced(T),
+            }
+
+            let work = {
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some((value, tx)) = state.sync_queue.pop_front() {
+                        state.busy = true;
+                        break Work::Sync(value, tx);
+                    }
+                    if let Some(deadline) = state.deadline {
+                        let now = Instant::now();
+                        if !state.flush_waiters.is_empty() || now >= deadline {
+                            state.deadline = None;
+                            if let Some(value) = state.pending.take() {
+                                state.busy = true;
+                                break Work::Debounced(value);
+                            }
+                        } else {
+                            let wait = deadline.saturating_duration_since(now);
+                            let (next, _) = cvar
+                                .wait_timeout(state, wait)
+                                .unwrap_or_else(|e| e.into_inner());
+                            state = next;
+                            continue;
+                        }
+                    } else if let Some(value) = state.pending.take() {
+                        state.busy = true;
+                        break Work::Debounced(value);
+                    }
+                    if !state.flush_waiters.is_empty() {
+                        let waiters = std::mem::take(&mut state.flush_waiters);
+                        drop(state);
+                        for tx in waiters {
+                            let _ = tx.send(());
+                        }
+                        state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+
+            match work {
+                Work::Sync(value, tx) => {
+                    let result = write_fn(&value);
+                    {
+                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        state.busy = false;
+                    }
+                    let _ = tx.send(result);
+                }
+                Work::Debounced(value) => {
+                    if let Err(error) = write_fn(&value) {
+                        tracing::error!(%error, "Не удалось сохранить настройки");
+                    }
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    state.busy = false;
+                }
+            }
+        }
+    }
+
+    fn enqueue(&self, value: T) {
+        if !self.spawned {
+            if let Err(error) = (self.fallback)(&value) {
+                tracing::error!(%error, "Не удалось сохранить настройки");
+            }
+            return;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending = Some(value);
+        state.deadline = Some(Instant::now() + self.debounce);
+        cvar.notify_one();
+    }
+
+    fn save_now(&self, value: T) -> anyhow::Result<()> {
+        if !self.spawned {
+            return (self.fallback)(&value);
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending = None;
+            state.deadline = None;
+            state.sync_queue.push_back((value, tx));
+            cvar.notify_one();
+        }
+        rx.recv()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Поток сохранения настроек завершился")))
+    }
+
+    fn flush(&self) {
+        if !self.spawned {
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if state.pending.is_none() && state.sync_queue.is_empty() && !state.busy {
+                return;
+            }
+            state.deadline = None;
+            state.flush_waiters.push(tx);
+            cvar.notify_one();
+        }
+        let _ = rx.recv();
+    }
+}
+
+static CONFIG_WRITER: OnceLock<ConfigWriter<AppConfig>> = OnceLock::new();
+
+fn global_writer() -> &'static ConfigWriter<AppConfig> {
+    CONFIG_WRITER.get_or_init(|| {
+        ConfigWriter::new(SAVE_DEBOUNCE, |cfg: &AppConfig| {
+            cfg.save_to_path(&AppConfig::config_path())
+        })
+    })
+}
+
+pub(crate) fn flush_pending_saves() {
+    if let Some(writer) = CONFIG_WRITER.get() {
+        writer.flush();
+    }
+}
+
 impl AppConfig {
+    pub fn client_token(&self, endpoint: &str) -> Option<u64> {
+        self.client_tokens
+            .get(&endpoint.to_ascii_lowercase())
+            .copied()
+    }
+    pub fn set_client_token(&mut self, endpoint: &str, token: u64) {
+        self.client_tokens
+            .insert(endpoint.to_ascii_lowercase(), token);
+    }
     pub fn profile(&self, endpoint: &str) -> &StreamProfile {
         self.profiles
             .get(&endpoint.to_ascii_lowercase())
@@ -279,12 +525,24 @@ impl AppConfig {
         host_server::HostConfig::config_path()
     }
 
-    /// Приводит числовые параметры конфигурации к допустимым безопасным диапазонам.
+    /// Приводит числовые параметры и ключи конфигурации к допустимым безопасным значениям.
     pub fn sanitize(&mut self) {
+        normalize_map_keys(&mut self.profiles);
+        normalize_map_keys(&mut self.client_tokens);
         self.stream.sanitize();
         for profile in self.profiles.values_mut() {
             profile.sanitize();
         }
+        let mut deduped = Vec::with_capacity(self.recent_ips.len());
+        for raw in self.recent_ips.drain(..) {
+            if let Some(norm) = crate::launcher::normalize_endpoint(&raw) {
+                if !deduped.iter().any(|existing| existing == &norm) {
+                    deduped.push(norm);
+                }
+            }
+        }
+        deduped.truncate(10);
+        self.recent_ips = deduped;
         self.cas_sharpening = if self.cas_sharpening.is_finite() {
             self.cas_sharpening.clamp(0.0, 1.0)
         } else {
@@ -325,25 +583,22 @@ impl AppConfig {
     }
 
     pub(crate) fn set_autostart_host(&mut self, enabled: bool) -> Result<(), &'static str> {
-        let prior = self.autostart_host;
-        self.autostart_host = enabled;
-        self.save();
-        let observed = fs::read_to_string(Self::config_path())
-            .ok()
-            .and_then(|text| serde_json::from_str::<Self>(&text).ok())
-            .map(|saved| saved.autostart_host);
-        if observed == Some(enabled) {
-            Ok(())
-        } else {
-            self.autostart_host = prior;
-            Err("Не удалось сохранить настройку запуска хоста")
+        let mut next = self.clone();
+        next.autostart_host = enabled;
+        match global_writer().save_now(next) {
+            Ok(()) => {
+                self.autostart_host = enabled;
+                Ok(())
+            }
+            Err(error) => {
+                tracing::error!(%error, "Не удалось сохранить настройку запуска хоста");
+                Err("Не удалось сохранить настройку запуска хоста")
+            }
         }
     }
 
     pub fn save(&self) {
-        if let Err(error) = self.save_to_path(&Self::config_path()) {
-            tracing::error!(%error, "Не удалось сохранить настройки");
-        }
+        global_writer().enqueue(self.clone());
     }
 
     pub(crate) fn set_wake_mac(
@@ -357,7 +612,7 @@ impl AppConfig {
         } else {
             next.wake_macs.remove(target);
         }
-        next.save_to_path(&Self::config_path())?;
+        global_writer().save_now(next.clone())?;
         self.wake_macs = next.wake_macs;
         Ok(())
     }
@@ -367,18 +622,25 @@ impl AppConfig {
         host_server::credentials::write_config(path, &bytes)
     }
 
-    pub fn record_ip(&mut self, ip: &str) {
-        let ip = ip.trim().to_string();
-        if ip.is_empty() {
+    pub fn record_ip_unsaved(&mut self, ip: &str) {
+        let Some(norm) = crate::launcher::normalize_endpoint(ip) else {
             return;
-        }
-        self.last_host_ip = ip.clone();
-        self.recent_ips.retain(|x| x != &ip);
-        self.recent_ips.insert(0, ip);
+        };
+        self.last_host_ip = norm.clone();
+        self.recent_ips.retain(|x| x != &norm);
+        self.recent_ips.insert(0, norm);
         if self.recent_ips.len() > 10 {
             self.recent_ips.truncate(10);
         }
-        self.save();
+    }
+
+    pub fn record_ip(&mut self, ip: &str) {
+        let before_last = self.last_host_ip.clone();
+        let before_recent = self.recent_ips.clone();
+        self.record_ip_unsaved(ip);
+        if self.last_host_ip != before_last || self.recent_ips != before_recent {
+            self.save();
+        }
     }
 }
 
@@ -522,7 +784,6 @@ mod tests {
             std::env::temp_dir().join(format!("rw_cfg_test_{}_{}", std::process::id(), unique));
         fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("remote_ward_config.json");
-        let tmp_path = dir.join("remote_ward_config.json.tmp");
 
         let raw_json = r#"{
             "last_host_ip": "10.0.0.2",
@@ -553,7 +814,14 @@ mod tests {
 
         loaded.save_to_path(&cfg_path).unwrap();
         assert!(cfg_path.exists());
-        assert!(!tmp_path.exists());
+        let has_tmp = fs::read_dir(&dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        });
+        assert!(!has_tmp);
 
         let reloaded = AppConfig::load_from_path(&cfg_path).unwrap();
         assert!(reloaded.stream.auto_codec);
@@ -564,5 +832,84 @@ mod tests {
         assert_eq!(reloaded.host_auth_token, 42);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_normalizes_token_and_profile_case_and_recent_ips() {
+        let mut cfg = AppConfig::default();
+        cfg.client_tokens.insert("MyPC:48001".into(), 111);
+        cfg.client_tokens.insert("mypc:48001".into(), 222);
+        cfg.client_tokens.insert("OtherHost:48001".into(), 333);
+        cfg.profiles.insert(
+            "MyPC:48001".into(),
+            StreamProfile {
+                target_fps: 90,
+                ..Default::default()
+            },
+        );
+        cfg.profiles.insert(
+            "mypc:48001".into(),
+            StreamProfile {
+                target_fps: 120,
+                ..Default::default()
+            },
+        );
+        cfg.recent_ips = vec![
+            "192.168.1.4".into(),
+            "192.168.1.4:48001".into(),
+            "MyPC".into(),
+            "mypc:48001".into(),
+        ];
+        cfg.sanitize();
+        assert_eq!(cfg.client_token("MYPC:48001"), Some(222));
+        assert_eq!(cfg.client_token("otherhost:48001"), Some(333));
+        assert_eq!(cfg.profile("MYPC:48001").target_fps, 120);
+        assert_eq!(cfg.recent_ips, vec!["192.168.1.4:48001", "mypc:48001"]);
+        cfg.record_ip_unsaved("MYPC:48001");
+        assert_eq!(cfg.last_host_ip, "mypc:48001");
+        assert_eq!(cfg.recent_ips, vec!["mypc:48001", "192.168.1.4:48001"]);
+    }
+
+    #[test]
+    fn debug_redacts_secrets_and_writer_coalesces_and_preserves_order() {
+        let mut cfg = AppConfig {
+            host_auth_token: 0x1122_3344_5566_7788,
+            ..Default::default()
+        };
+        cfg.set_client_token("peer:48001", 0x99aa_bbcc_ddee_ff00);
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("1122334455667788"));
+        assert!(!debug.contains("99aabbccddeeff00"));
+        assert!(!debug.contains("peer:48001"));
+
+        let written = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&written);
+        let writer = ConfigWriter::new(Duration::from_millis(80), move |v: &u32| {
+            sink.lock().unwrap().push(*v);
+            Ok(())
+        });
+        for i in 1..=20u32 {
+            writer.enqueue(i);
+        }
+        writer.flush();
+        assert_eq!(*written.lock().unwrap(), vec![20]);
+
+        writer.enqueue(100);
+        writer.save_now(200).unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(*written.lock().unwrap(), vec![20, 200]);
+
+        let failing_last = std::sync::Arc::new(Mutex::new(10u32));
+        let last_ref = std::sync::Arc::clone(&failing_last);
+        let failing_writer = ConfigWriter::new(Duration::from_millis(20), move |v: &u32| {
+            if *v == 99 {
+                anyhow::bail!("simulated disk error");
+            }
+            *last_ref.lock().unwrap() = *v;
+            Ok(())
+        });
+        failing_writer.enqueue(99);
+        failing_writer.flush();
+        assert_eq!(*failing_last.lock().unwrap(), 10);
     }
 }

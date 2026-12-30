@@ -24,6 +24,21 @@ impl LauncherUI {
                 }
                 if self.startup_registration == Some(Registration::Other) {
                     ui.label("Запись принадлежит другой копии Remote-Ward или отличается от ожидаемой. Эта копия её не меняет.");
+                } else if self.startup_registration == Some(Registration::Current) {
+                    let disabled = match self.last_approved_check {
+                        Some((at, flag)) if at.elapsed() < std::time::Duration::from_secs(2) => flag,
+                        _ => {
+                            let flag = crate::windows_startup::is_disabled_in_task_manager();
+                            self.last_approved_check = Some((Instant::now(), flag));
+                            flag
+                        }
+                    };
+                    if disabled {
+                        ui.colored_label(
+                            theme::WARNING,
+                            "Автозапуск отключён в диспетчере задач Windows (StartupApproved).",
+                        );
+                    }
                 }
             });
             ui.add_space(12.0);
@@ -99,7 +114,7 @@ impl LauncherUI {
             ui.add_space(12.0);
             theme::card(theme::CARD_PADDING).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(theme::section_title("Звук и обмен данными"));
+                ui.label(theme::section_title("Звук профиля"));
                 ui.add_space(8.0);
                 ui.checkbox(
                         &mut profile.audio_enabled,
@@ -111,6 +126,14 @@ impl LauncherUI {
                         "Передавать микрофон клиента на хост при подключении",
                     )
                     .on_hover_text("Автоматически запускать передачу микрофона с этого устройства при подключении.");
+                let audio_kbps = host_server::audio::reserve_kbps(profile.audio_enabled, profile.mic_auto_enable);
+                ui.label(theme::dim(format!("Резерв для аудио · {audio_kbps} кбит/с")));
+            });
+            ui.add_space(12.0);
+            theme::card(theme::CARD_PADDING).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(theme::section_title("Обмен данными (общие настройки)"));
+                ui.add_space(8.0);
                 if ui
                     .checkbox(&mut config.clipboard, "Общий буфер обмена (включите на обоих ПК)")
                     .on_hover_text("Текст и изображения будут автоматически доступны на другом ПК. Включайте только для доверенного соединения.")
@@ -125,8 +148,6 @@ impl LauncherUI {
                 if ui.checkbox(&mut config.file_transfer, "Файлы и папки с подтверждением")
                     .on_hover_text("Включите на обоих ПК и перезапустите хост. Только для доверенного сеанса. До 64 ГиБ за передачу.")
                     .changed() { config.save(); }
-                let audio_kbps = host_server::audio::reserve_kbps(profile.audio_enabled, profile.mic_auto_enable);
-                ui.label(theme::dim(format!("Резерв для аудио · {audio_kbps} кбит/с")));
             });
             if config.profile(&target) != &profile {
                 *config.profile_mut(&target) = profile;
@@ -171,30 +192,7 @@ impl LauncherUI {
                                 .selectable_value(&mut config.quality_preset, p.to_string(), p)
                                 .clicked()
                             {
-                                match p {
-                                    "Ultra (45 Mbps, 60 FPS)" => {
-                                        config.bitrate_mbps = 45;
-                                        config.target_fps = 60;
-                                        config.preferred_codec = core_protocol::VideoCodec::H264;
-                                    }
-                                    "Competitive (30 Mbps, 120 FPS)" => {
-                                        config.bitrate_mbps = 30;
-                                        config.target_fps = 120;
-                                        config.preferred_codec = core_protocol::VideoCodec::H264;
-                                    }
-                                    "Balanced (25 Mbps, 60 FPS)" => {
-                                        config.bitrate_mbps = 25;
-                                        config.target_fps = 60;
-                                        config.preferred_codec = core_protocol::VideoCodec::H264;
-                                    }
-                                    "Efficiency (15 Mbps, 60 FPS, HEVC)" => {
-                                        config.bitrate_mbps = 15;
-                                        config.target_fps = 60;
-                                        config.auto_codec = false;
-                                        config.preferred_codec = core_protocol::VideoCodec::HEVC;
-                                    }
-                                    _ => {}
-                                }
+                                apply_preset(config, p);
                             }
                         }
                     });
@@ -264,8 +262,19 @@ impl LauncherUI {
                         ui.selectable_value(&mut config.stream_size, size, label);
                     }
                 });
-                ui.checkbox(&mut config.adaptive_resolution, "Подстраивать разрешение под сеть")
-                    .on_hover_text("При длительных потерях снижаем разрешение до 720p или 540p. После стабилизации возвращаемся к выбранному пределу.");
+                let can_adapt = config.stream_size != core_protocol::StreamSize::P540;
+                ui.add_enabled(
+                    can_adapt,
+                    egui::Checkbox::new(
+                        &mut config.adaptive_resolution,
+                        "Подстраивать разрешение под сеть",
+                    ),
+                )
+                .on_hover_text(if can_adapt {
+                    "При длительных потерях снижаем разрешение до 720p или 540p. После стабилизации возвращаемся к выбранному пределу."
+                } else {
+                    "Уже выбран минимум 540p — дополнительное снижение разрешения недоступно."
+                });
             });
     }
 
@@ -282,7 +291,10 @@ impl LauncherUI {
                 "FastSync недоступен"
             };
             if ui
-                .checkbox(&mut config.fastsync_tearing, fs_label)
+                .add_enabled(
+                    self.tearing_supported,
+                    egui::Checkbox::new(&mut config.fastsync_tearing, fs_label),
+                )
                 .changed()
             {
                 config.save();
@@ -294,12 +306,79 @@ impl LauncherUI {
                 ui.label(theme::dim("CAS резкость"));
                 let resp = ui.add(
                     egui::Slider::new(&mut config.cas_sharpening, 0.0..=1.0)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .custom_parser(parse_percent_unit),
                 );
                 if resp.drag_stopped() || resp.lost_focus() {
                     config.save();
                 }
             });
         });
+    }
+}
+
+fn apply_preset(config: &mut crate::config::StreamProfile, preset: &str) {
+    match preset {
+        "Ultra (45 Mbps, 60 FPS)" => {
+            config.bitrate_mbps = 45;
+            config.target_fps = 60;
+            config.auto_codec = true;
+            config.preferred_codec = core_protocol::VideoCodec::H264;
+        }
+        "Competitive (30 Mbps, 120 FPS)" => {
+            config.bitrate_mbps = 30;
+            config.target_fps = 120;
+            config.auto_codec = true;
+            config.preferred_codec = core_protocol::VideoCodec::H264;
+        }
+        "Balanced (25 Mbps, 60 FPS)" => {
+            config.bitrate_mbps = 25;
+            config.target_fps = 60;
+            config.auto_codec = true;
+            config.preferred_codec = core_protocol::VideoCodec::H264;
+        }
+        "Efficiency (15 Mbps, 60 FPS, HEVC)" => {
+            config.bitrate_mbps = 15;
+            config.target_fps = 60;
+            config.auto_codec = false;
+            config.preferred_codec = core_protocol::VideoCodec::HEVC;
+        }
+        _ => {}
+    }
+}
+
+fn parse_percent_unit(text: &str) -> Option<f64> {
+    let cleaned = text.trim().trim_end_matches('%').trim().replace(',', ".");
+    let value = cleaned.parse::<f64>().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    Some((value / 100.0).clamp(0.0, 1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_reset_auto_codec_and_percent_parser_handles_cas_input() {
+        let mut profile = crate::config::StreamProfile::default();
+        apply_preset(&mut profile, "Efficiency (15 Mbps, 60 FPS, HEVC)");
+        assert!(!profile.auto_codec);
+        assert_eq!(profile.preferred_codec, core_protocol::VideoCodec::HEVC);
+        for preset in [
+            "Ultra (45 Mbps, 60 FPS)",
+            "Competitive (30 Mbps, 120 FPS)",
+            "Balanced (25 Mbps, 60 FPS)",
+        ] {
+            apply_preset(&mut profile, "Efficiency (15 Mbps, 60 FPS, HEVC)");
+            apply_preset(&mut profile, preset);
+            assert!(profile.auto_codec, "{preset}");
+            assert_eq!(profile.preferred_codec, core_protocol::VideoCodec::H264);
+        }
+        assert_eq!(parse_percent_unit("55%"), Some(0.55));
+        assert_eq!(parse_percent_unit(" 120 % "), Some(1.0));
+        assert_eq!(parse_percent_unit("12,5"), Some(0.125));
+        assert_eq!(parse_percent_unit("NaN"), None);
     }
 }

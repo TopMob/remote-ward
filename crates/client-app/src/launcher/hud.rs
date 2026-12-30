@@ -64,6 +64,8 @@ pub(crate) struct Hud {
     last_probe: Option<Instant>,
     last_devices: Option<Instant>,
     last_sample: Option<Instant>,
+    last_monitor_switch: Option<Instant>,
+    video_stale: bool,
     history: VecDeque<(Instant, f32, u32)>,
     metrics: [String; 4],
     stats: [String; 6],
@@ -79,9 +81,6 @@ impl Hud {
 
     pub fn close_panel(&mut self) -> bool {
         self.sound.meter.store(false, Release);
-        self.last_probe = None;
-        self.last_sample = None;
-        self.history.clear();
         self.panel.take().is_some()
     }
     pub fn probe(&mut self) -> Option<bool> {
@@ -104,6 +103,14 @@ impl Hud {
         }
         let now = Instant::now();
         self.last_sample = Some(now);
+        let receiver_stale = net
+            .received_at
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(2));
+        self.video_stale = self.recovery.is_some()
+            || (fps == 0
+                && net.video_kbps == 0
+                && (receiver_stale || (net.assembled == 0 && net.received_at.is_some())));
+        let decode_missing = self.video_stale || (fps == 0 && net.decoded == 0);
         let (w, h) = net.dimensions;
         self.metrics = [
             format!("{fps} FPS"),
@@ -115,6 +122,15 @@ impl Hud {
                 format!("{mbps:.1} Мбит/с")
             },
         ];
+        self.history
+            .retain(|(at, _, _)| now.duration_since(*at) < Duration::from_secs(30));
+        if self
+            .history
+            .back()
+            .is_none_or(|(at, _, _)| now.duration_since(*at) >= Duration::from_millis(950))
+        {
+            self.history.push_back((now, rtt, fps));
+        }
         if self.panel == Some(Panel::Stats) {
             let path = if self.gpu { "D3D11" } else { "CPU" };
             let codec = match net.codec {
@@ -122,13 +138,26 @@ impl Hud {
                 Some(_) => "H.264",
                 None => "—",
             };
+            let display_net = if self.video_stale {
+                NetworkSample {
+                    render_us: 0,
+                    ..net
+                }
+            } else {
+                net
+            };
+            let decode_text = if decode_missing {
+                "—".into()
+            } else {
+                format!("{decode:.2} мс")
+            };
             self.stats = [
                 format!("Принято UDP   видео {} кбит/с   ·   звук {} кбит/с   ·   аудиопакетов {}", net.video_kbps, net.audio_kbps, net.audio_packets),
                 format!("Кадры   собрано {}   ·   декодировано {}   ·   показано {}   ·   вытеснено {}", net.assembled, net.decoded, net.presented, net.evicted),
-                net.timings(),
+                display_net.timings(),
                 net.summary(),
                 format!(
-                    "{codec}  ·  {path}  ·  Декодирование {decode:.2} мс  ·  Запрошено через NACK {}",
+                    "{codec}  ·  {path}  ·  Декодирование {decode_text}  ·  Запрошено через NACK {}",
                     net.nacks
                 ),
                 if net.audio_packets == 0 {
@@ -137,15 +166,6 @@ impl Hud {
                     format!("Наибольший интервал между аудиопакетами   {} мс", net.audio_gap_ms)
                 },
             ];
-            self.history
-                .retain(|(at, _, _)| now.duration_since(*at) < Duration::from_secs(30));
-            if self
-                .history
-                .back()
-                .is_none_or(|(at, _, _)| now.duration_since(*at) >= Duration::from_millis(950))
-            {
-                self.history.push_back((now, rtt, fps));
-            }
         }
         let peak = self.sound.peak.swap(0, Relaxed);
         self.level = (peak as f32 / 32768.).max(self.level * 0.55);
@@ -159,6 +179,7 @@ impl Hud {
         mouse: &mut bool,
     ) -> LauncherAction {
         let mut action = LauncherAction::None;
+        let popup_was_open = ctx.memory(|m| m.any_popup_open());
         let screen = ctx.screen_rect();
         let width = (screen.width() - 48.).clamp(170., 654.);
         let cols = if width >= 600. {
@@ -229,8 +250,15 @@ impl Hud {
             ui.spacing_mut().button_padding = vec2(4., 4.);
             let (row, _) = ui.allocate_exact_size(vec2(width, 34.), egui::Sense::hover());
             let y = row.center().y;
+            let status_color = if self.recovery.is_some() {
+                theme::DANGER
+            } else if self.video_stale {
+                theme::WARNING
+            } else {
+                theme::SUCCESS
+            };
             ui.painter()
-                .circle_filled(Pos2::new(row.left() + 5., y), 4., theme::SUCCESS);
+                .circle_filled(Pos2::new(row.left() + 5., y), 4., status_color);
             for (i, (x, space)) in [(17., 70.), (93., 105.), (209., 95.), (316., 123.)]
                 .into_iter()
                 .enumerate()
@@ -246,7 +274,7 @@ impl Hud {
                         &self.metrics[i],
                         FontId::monospace(13.),
                         if i == 0 {
-                            theme::SUCCESS
+                            status_color
                         } else {
                             theme::TEXT_DIM
                         },
@@ -365,31 +393,41 @@ impl Hud {
                     .inner_margin(12.)
                     .show(ui, draw_contents);
             });
-        if area.response.clicked_elsewhere() && !ctx.memory(|m| m.any_popup_open()) {
+        if area.response.clicked_elsewhere()
+            && !popup_was_open
+            && !ctx.memory(|m| m.any_popup_open())
+        {
             self.close_panel();
         }
         action
     }
 
-    fn screen(&self, ui: &mut Ui, privacy: &PrivacyDisplayState, action: &mut LauncherAction) {
+    fn screen(&mut self, ui: &mut Ui, privacy: &PrivacyDisplayState, action: &mut LauncherAction) {
         let physical = privacy.physical();
+        let can_switch = self
+            .last_monitor_switch
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
         if physical {
-            ui.horizontal_wrapped(|ui| {
-                for (i, (w, h)) in self.details.monitors.iter().enumerate() {
-                    if ui
-                        .selectable_label(
-                            i as u32 == self.monitor,
-                            format!("Экран {}  ·  {w}×{h}", i + 1),
-                        )
-                        .clicked()
-                    {
-                        *action = LauncherAction::SelectMonitor(i as u32);
+            ui.add_enabled_ui(can_switch, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (i, (w, h)) in self.details.monitors.iter().enumerate() {
+                        if ui
+                            .selectable_label(
+                                i as u32 == self.monitor,
+                                format!("Экран {}  ·  {w}×{h}", i + 1),
+                            )
+                            .clicked()
+                        {
+                            self.last_monitor_switch = Some(Instant::now());
+                            *action = LauncherAction::SelectMonitor(i as u32);
+                        }
                     }
-                }
-                if self.details.monitors.is_empty() && ui.button("Следующий монитор").clicked()
-                {
-                    *action = LauncherAction::SwitchMonitor;
-                }
+                    if self.details.monitors.is_empty() && ui.button("Следующий монитор").clicked()
+                    {
+                        self.last_monitor_switch = Some(Instant::now());
+                        *action = LauncherAction::SwitchMonitor;
+                    }
+                });
             });
         }
         let title = if matches!(privacy, PrivacyDisplayState::Switching) {
@@ -467,8 +505,11 @@ impl Hud {
         } else if enabled && !sound.ready.load(Acquire) {
             ui.colored_label(theme::WARNING, "Ожидание устройства вывода");
         }
-        let devices = sound.devices.lock();
-        device_menu(ui, "Выход", &devices.outputs, &sound.output);
+        let (outputs, inputs) = {
+            let devices = sound.devices.lock();
+            (devices.outputs.clone(), devices.inputs.clone())
+        };
+        device_menu(ui, "Выход", &outputs, &sound.output);
         ui.separator();
         let on = matches!(mic, MicState::On | MicState::Waiting(_));
         audio_row(ui, |ui| {
@@ -481,7 +522,7 @@ impl Hud {
             );
         });
         ui.add_enabled_ui(!on && *mic != MicState::Switching, |ui| {
-            device_menu(ui, "Вход", &devices.inputs, &sound.input)
+            device_menu(ui, "Вход", &inputs, &sound.input)
         });
         if on {
             ui.label(theme::dim("Выключите микрофон для смены входа."));
@@ -597,11 +638,7 @@ impl Hud {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 6., theme::INPUT_BG);
         let graph = rect.shrink(5.);
-        let max = self
-            .history
-            .iter()
-            .map(|(_, r, f)| r.max(*f as f32))
-            .fold(60., f32::max);
+        let (fps_max, rtt_max) = graph_scales(&self.history);
         for n in 1..=3 {
             let y = graph.bottom() - graph.height() * n as f32 / 3.;
             painter.hline(graph.x_range(), y, Stroke::new(1.0_f32, theme::SURFACE_HI));
@@ -610,8 +647,14 @@ impl Hud {
             let mut prev = None;
             for &(at, rtt, fps) in &self.history {
                 let x = graph.right() - now.duration_since(at).as_secs_f32() / 30. * graph.width();
-                let point = |v: f32| egui::pos2(x, graph.bottom() - v / max * graph.height());
-                let (r, f) = (point(rtt), point(fps as f32));
+                let r = egui::pos2(
+                    x,
+                    graph.bottom() - (rtt / rtt_max).clamp(0.0, 1.0) * graph.height(),
+                );
+                let f = egui::pos2(
+                    x,
+                    graph.bottom() - (fps as f32 / fps_max).clamp(0.0, 1.0) * graph.height(),
+                );
                 if let Some((last, a, b)) = prev {
                     if at.duration_since(last) < Duration::from_secs(2) {
                         painter.line_segment([a, r], Stroke::new(1.7_f32, theme::INFO));
@@ -624,11 +667,30 @@ impl Hud {
         painter.text(
             graph.left_top(),
             Align2::LEFT_TOP,
-            format!("{max:.0}"),
+            format!("{fps_max:.0} FPS"),
             FontId::monospace(11.),
-            theme::TEXT_DIM,
+            theme::SUCCESS,
+        );
+        painter.text(
+            graph.right_top(),
+            Align2::RIGHT_TOP,
+            format!("{rtt_max:.0} мс"),
+            FontId::monospace(11.),
+            theme::INFO,
         );
     }
+}
+
+fn graph_scales(history: &VecDeque<(Instant, f32, u32)>) -> (f32, f32) {
+    let fps_max = history
+        .iter()
+        .map(|(_, _, f)| *f as f32)
+        .fold(60.0_f32, f32::max);
+    let rtt_max = history
+        .iter()
+        .map(|(_, r, _)| if r.is_finite() { *r } else { 0.0 })
+        .fold(50.0_f32, f32::max);
+    (fps_max, rtt_max)
 }
 
 fn audio_row(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
@@ -645,7 +707,8 @@ fn device_menu(
     devices: &[(String, String)],
     state: &parking_lot::Mutex<Option<String>>,
 ) {
-    let mut choice = state.lock().clone();
+    let original = state.lock().clone();
+    let mut choice = original.clone();
     let default = "По умолчанию Windows";
     let name = choice.as_ref().map_or(default, |id| {
         devices
@@ -666,7 +729,9 @@ fn device_menu(
                 }
             });
     });
-    *state.lock() = choice;
+    if choice != original {
+        *state.lock() = choice;
+    }
 }
 
 #[cfg(test)]
@@ -951,5 +1016,85 @@ mod tests {
         assert!(!PrivacyDisplayState::from_ack(true, Some("ошибка".into())).physical());
         assert!(PrivacyDisplayState::from_ack(false, Some("ошибка".into())).physical());
         assert!(!PrivacyDisplayState::Error(String::new(), None).physical());
+    }
+
+    #[test]
+    fn close_panel_preserves_probe_throttle_and_stats_history() {
+        let mut hud = Hud {
+            panel: Some(Panel::Screen),
+            ..Default::default()
+        };
+        assert_eq!(hud.probe(), Some(true));
+        assert_eq!(hud.probe(), None);
+        hud.sample(12.5, 60, 4.0, 15.0, NetworkSample::default());
+        assert_eq!(hud.history.len(), 1);
+        assert!(hud.close_panel());
+        assert_eq!(hud.probe(), None);
+        assert_eq!(hud.history.len(), 1);
+
+        let mut stale_hud = Hud {
+            panel: Some(Panel::Stats),
+            recovery: Some(("Нет кадров", "Запрос ключевого кадра")),
+            ..Default::default()
+        };
+        stale_hud.sample(
+            180.0,
+            0,
+            19.5,
+            0.0,
+            NetworkSample {
+                received_at: Some(Instant::now() - Duration::from_secs(3)),
+                render_us: 9000,
+                dimensions: (1920, 1080),
+                ..Default::default()
+            },
+        );
+        assert!(stale_hud.video_stale);
+        assert!(stale_hud.stats[2].contains("Отрисовка —"));
+        assert!(stale_hud.stats[4].contains("Декодирование —"));
+        assert_eq!(graph_scales(&stale_hud.history), (60.0, 180.0));
+    }
+
+    #[test]
+    fn sound_combobox_selection_outside_hud_rect_keeps_panel_open() {
+        let ctx = Context::default();
+        LauncherUI::setup_theme(&ctx);
+        let mut hud = Hud {
+            panel: Some(Panel::Sound),
+            last_devices: Some(Instant::now()),
+            ..Default::default()
+        };
+        hud.sound.devices.lock().outputs = vec![("dev1".into(), "Наушники Studio".into())];
+        frame(&ctx, &mut hud, 910., 1., false, vec![]);
+        let popup_id = egui::Id::new("Выход").with("popup");
+        ctx.memory_mut(|m| m.open_popup(popup_id));
+        let click = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let outside = egui::pos2(850., 380.);
+        frame(
+            &ctx,
+            &mut hud,
+            910.,
+            1.,
+            false,
+            vec![Event::PointerMoved(outside), click(outside, true)],
+        );
+        frame(&ctx, &mut hud, 910., 1., false, vec![click(outside, false)]);
+        assert_eq!(hud.panel, Some(Panel::Sound));
+        ctx.memory_mut(|m| m.close_popup());
+        frame(
+            &ctx,
+            &mut hud,
+            910.,
+            1.,
+            false,
+            vec![Event::PointerMoved(outside), click(outside, true)],
+        );
+        frame(&ctx, &mut hud, 910., 1., false, vec![click(outside, false)]);
+        assert_eq!(hud.panel, None);
     }
 }

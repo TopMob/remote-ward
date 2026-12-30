@@ -1,15 +1,19 @@
 use crate::launch_options::run_command;
 pub use crate::launch_options::Registration;
 use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_UNSUPPORTED_TYPE, WIN32_ERROR,
 };
 use windows::Win32::System::Registry::{
-    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
+    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ,
+    RRF_RT_REG_BINARY, RRF_RT_REG_SZ,
 };
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const APPROVED_KEY: PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
 const VALUE_NAME: PCWSTR = w!("Remote-Ward Launcher");
 
 fn io(message: &str, code: WIN32_ERROR) -> String {
@@ -19,17 +23,51 @@ fn io(message: &str, code: WIN32_ERROR) -> String {
     )
 }
 
-fn command() -> Result<Vec<u16>, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let dir = std::env::current_dir().map_err(|e| e.to_string())?;
+fn command_for_exe(exe: &Path) -> Result<Vec<u16>, String> {
+    let dir = exe
+        .parent()
+        .ok_or_else(|| "Не найдена папка приложения".to_owned())?;
     let exe: Vec<_> = exe.as_os_str().encode_wide().collect();
     let dir: Vec<_> = dir.as_os_str().encode_wide().collect();
     run_command(&exe, &dir).map_err(str::to_owned)
 }
 
+fn command() -> Result<Vec<u16>, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    command_for_exe(&exe)
+}
+
+pub fn approved_enabled(raw: &[u8]) -> bool {
+    raw.first().is_none_or(|flag| flag & 1 == 0)
+}
+
+pub fn is_disabled_in_task_manager() -> bool {
+    let mut data = [0u8; 32];
+    let mut bytes = std::mem::size_of_val(&data) as u32;
+    // SAFETY: `data` is a live writable stack buffer whose byte length is passed in `bytes`.
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            APPROVED_KEY,
+            VALUE_NAME,
+            RRF_RT_REG_BINARY,
+            None,
+            Some(data.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if code == WIN32_ERROR(0) {
+        let len = (bytes as usize).min(data.len());
+        !approved_enabled(&data[..len])
+    } else {
+        false
+    }
+}
+
 fn read() -> Result<Option<Vec<u16>>, String> {
     let mut data = [0u16; 260];
     let mut bytes = std::mem::size_of_val(&data) as u32;
+    // SAFETY: `data` is a live writable UTF-16 buffer whose exact byte capacity is passed in `bytes`.
     let code = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
@@ -69,6 +107,8 @@ pub fn set(enabled: bool) -> Result<(), String> {
     }
     let code = if enabled {
         let command = command()?;
+        // SAFETY: `command` is null-terminated UTF-16 and lives for the duration of the call;
+        // the byte count matches `command.len() * size_of::<u16>()`.
         unsafe {
             RegSetKeyValueW(
                 HKEY_CURRENT_USER,
@@ -80,6 +120,7 @@ pub fn set(enabled: bool) -> Result<(), String> {
             )
         }
     } else {
+        // SAFETY: static null-terminated key and value names with HKCU root handle.
         unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, VALUE_NAME) }
     };
     if code != WIN32_ERROR(0) {
@@ -88,5 +129,30 @@ pub fn set(enabled: bool) -> Result<(), String> {
     match (enabled, status()?) {
         (true, Registration::Current) | (false, Registration::Missing) => Ok(()),
         _ => Err("Не удалось подтвердить изменение автозапуска Windows".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_uses_exe_parent_regardless_of_cwd() {
+        let exe = Path::new(r"C:\Apps\Remote-Ward\client-app.exe");
+        let cmd = command_for_exe(exe).unwrap();
+        let text = String::from_utf16(&cmd[..cmd.len() - 1]).unwrap();
+        assert_eq!(
+            text,
+            r#""C:\Apps\Remote-Ward\client-app.exe" --autostart --config-dir "C:\Apps\Remote-Ward""#
+        );
+        assert_eq!(command_for_exe(exe).unwrap(), cmd);
+    }
+
+    #[test]
+    fn approved_enabled_parses_startup_approved_flags() {
+        assert!(approved_enabled(&[]));
+        assert!(approved_enabled(&[0x02, 0, 0, 0]));
+        assert!(!approved_enabled(&[0x03, 0, 0, 0]));
+        assert!(!approved_enabled(&[0x01]));
     }
 }

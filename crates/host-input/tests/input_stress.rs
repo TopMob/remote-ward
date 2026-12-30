@@ -52,7 +52,10 @@ fn test_input_serialization_and_injection_stress() {
         assert_eq!(parsed.sequence, i as u32);
 
         // Inject into OS via WindowsInputInjector
-        let _ = injector.inject(&parsed.event);
+        match injector.inject(&parsed.event) {
+            Ok(()) | Err(InputError::SendInputFailed { .. }) => {}
+            Err(e) => panic!("Unexpected mouse inject error: {e:?}"),
+        }
         mouse_latencies.push(t0.elapsed());
     }
 
@@ -89,7 +92,10 @@ fn test_input_serialization_and_injection_stress() {
         let bytes = pkt.to_packet().expect("Serialization failed");
         let parsed = InputPacket::from_packet(&bytes).expect("Deserialization failed");
 
-        let _ = injector.inject(&parsed.event);
+        match injector.inject(&parsed.event) {
+            Ok(()) | Err(InputError::SendInputFailed { .. }) => {}
+            Err(e) => panic!("Unexpected keyboard inject error: {e:?}"),
+        }
         keyboard_latencies.push(t0.elapsed());
     }
 
@@ -302,7 +308,7 @@ fn test_scancode_validation_and_cap_regression() {
     let injector = WindowsInputInjector::with_dimensions(1920, 1080);
 
     // Невалидные скан-коды отклоняются без изменения pressed_keys
-    for bad in [0u16, 0xE0, 0xE1, 0x0100, 0xFFFF] {
+    for bad in [0u16, 0x80, 0xE0, 0xE1, 0xFF, 0x0100, 0xFFFF] {
         let res = injector.inject(&InputEvent::Keyboard {
             scan_code: bad,
             is_extended: false,
@@ -358,6 +364,10 @@ fn test_concurrent_region_switch_never_tears_geometry() {
         for i in 0..10_000usize {
             let (ox, oy, w, h) = profiles[i % profiles.len()];
             writer_inj.update_region(ox, oy, w, h);
+            if i % 4 == 0 {
+                writer_inj.update_region(999, -999, 0, h);
+                writer_inj.update_region(999, -999, w, 0);
+            }
         }
     });
 

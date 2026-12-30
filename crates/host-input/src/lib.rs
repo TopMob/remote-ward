@@ -11,6 +11,7 @@ mod tests {
     use windows::Win32::UI::Input::KeyboardAndMouse::INPUT;
 
     #[test]
+    #[ignore = "injects real Win32 input, use an isolated test desktop"]
     fn test_injector_creation() {
         println!("size_of::<INPUT>: {}", std::mem::size_of::<INPUT>());
         let injector = WindowsInputInjector::with_dimensions(2560, 1440);

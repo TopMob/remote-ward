@@ -2,15 +2,25 @@ use super::*;
 
 pub(super) type TimedInput = (Option<Instant>, InputEvent);
 
+const INPUT_QUEUE_CAPACITY: usize = 512;
+const INPUT_MOVE_DEPTH_LIMIT: usize = 256;
+
+fn is_move_event(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::MouseMoveRelative { .. } | InputEvent::MouseMoveAbsolute { .. }
+    )
+}
+
 #[derive(Clone)]
 pub struct InputSender {
-    tx: mpsc::UnboundedSender<TimedInput>,
+    tx: mpsc::Sender<TimedInput>,
     measure: bool,
 }
 
 impl InputSender {
-    pub(super) fn channel() -> (Self, mpsc::UnboundedReceiver<TimedInput>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    pub(super) fn channel() -> (Self, mpsc::Receiver<TimedInput>) {
+        let (tx, rx) = mpsc::channel(INPUT_QUEUE_CAPACITY);
         (
             Self {
                 tx,
@@ -21,9 +31,23 @@ impl InputSender {
     }
 
     pub fn send(&self, event: InputEvent) -> Result<(), mpsc::error::SendError<InputEvent>> {
+        if self.tx.is_closed() {
+            return Err(mpsc::error::SendError(event));
+        }
+        let is_move = is_move_event(&event);
+        if is_move {
+            let queued = INPUT_QUEUE_CAPACITY.saturating_sub(self.tx.capacity());
+            if queued >= INPUT_MOVE_DEPTH_LIMIT {
+                return Ok(());
+            }
+        }
         self.tx
-            .send((self.measure.then(Instant::now), event))
-            .map_err(|e| mpsc::error::SendError(e.0 .1))
+            .try_send((self.measure.then(Instant::now), event))
+            .or_else(|err| match err {
+                mpsc::error::TrySendError::Full(_) if is_move && !self.tx.is_closed() => Ok(()),
+                mpsc::error::TrySendError::Full(timed)
+                | mpsc::error::TrySendError::Closed(timed) => Err(mpsc::error::SendError(timed.1)),
+            })
     }
 }
 
@@ -77,6 +101,68 @@ fn disconnect_drains_releases_in_order_and_reconnect_starts_empty() {
     let (_, mut new_rx) = InputSender::channel();
     assert!(tx.send(button(ButtonState::Pressed)).is_err());
     assert!(new_rx.try_recv().is_err());
+}
+
+#[test]
+fn bounded_input_drops_excess_moves_and_preserves_discrete_and_release_events() {
+    let (tx, mut rx) = InputSender::channel();
+    for i in 0..INPUT_MOVE_DEPTH_LIMIT {
+        let ev = if i % 2 == 0 {
+            InputEvent::MouseMoveRelative { dx: 1, dy: 0 }
+        } else {
+            InputEvent::MouseMoveAbsolute {
+                x: i as u32,
+                y: i as u32,
+            }
+        };
+        tx.send(ev).unwrap();
+    }
+    tx.send(InputEvent::MouseMoveRelative { dx: 5, dy: 5 })
+        .unwrap();
+    tx.send(InputEvent::MouseMoveAbsolute { x: 999, y: 999 })
+        .unwrap();
+
+    for i in 0..(INPUT_QUEUE_CAPACITY - INPUT_MOVE_DEPTH_LIMIT - 2) {
+        let ev = match i % 3 {
+            0 => InputEvent::keyboard(0x1e, true, false),
+            1 => InputEvent::MouseButton {
+                button: MouseButton::Left,
+                state: ButtonState::Pressed,
+            },
+            _ => InputEvent::MouseWheel {
+                delta_y: 120,
+                delta_x: 0,
+            },
+        };
+        tx.send(ev).unwrap();
+    }
+    tx.send(InputEvent::keyboard(0x1e, false, false)).unwrap();
+    tx.send(InputEvent::Snapshot(Default::default())).unwrap();
+    assert!(tx.send(InputEvent::keyboard(0x1f, true, false)).is_err());
+
+    let mut moves = 0usize;
+    let mut discrete = 0usize;
+    let mut last = None;
+    while let Ok((_, ev)) = rx.try_recv() {
+        if is_move_event(&ev) {
+            moves += 1;
+        } else {
+            discrete += 1;
+        }
+        last = Some(ev);
+    }
+    assert_eq!(moves, INPUT_MOVE_DEPTH_LIMIT);
+    assert_eq!(discrete, INPUT_QUEUE_CAPACITY - INPUT_MOVE_DEPTH_LIMIT);
+    assert_eq!(last, Some(InputEvent::Snapshot(Default::default())));
+
+    for _ in 0..INPUT_MOVE_DEPTH_LIMIT {
+        tx.send(InputEvent::MouseMoveRelative { dx: 1, dy: 1 })
+            .unwrap();
+    }
+    drop(rx);
+    assert!(tx
+        .send(InputEvent::MouseMoveRelative { dx: 2, dy: 2 })
+        .is_err());
 }
 
 #[derive(Default)]

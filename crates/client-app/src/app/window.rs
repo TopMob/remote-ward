@@ -275,36 +275,36 @@ impl RemoteWardClientApp {
         screen_h: u32,
         draw_data: Option<EguiDrawData>,
         context: &str,
-    ) -> bool {
+    ) -> Option<crate::renderer::PresentOutcome> {
+        use crate::renderer::PresentOutcome;
         if let Some(data) = draw_data {
             let clipped = self.egui_ctx.tessellate(data.shapes, data.pixels_per_point);
-            let paint_res = if let Some(ref mut d3d11) = self.renderer {
+            let paint_res = {
+                let d3d11 = self.renderer.as_mut()?;
                 if let Err(e) = d3d11.update_egui_textures(&data.textures_delta) {
                     tracing::debug!("Ошибка обновления текстур egui ({}): {:?}", context, e);
                 }
                 let result = d3d11.paint_egui(screen_w, screen_h, data.pixels_per_point, &clipped);
                 d3d11.free_egui_textures(&data.textures_delta.free);
                 result
-            } else {
-                return false;
             };
 
             if let Err(e) = paint_res {
                 if self.handle_renderer_error(context, &e) {
-                    return false;
+                    return None;
                 }
                 log_egui_paint_error(&mut self.last_egui_paint_err_log, context, &e);
             }
         }
 
-        let present_res = match self.renderer.as_ref() {
-            Some(d3d11) => d3d11.submit(),
-            None => return false,
-        };
+        let present_res = self.renderer.as_ref()?.submit();
         match present_res {
-            Ok(result) => {
-                self.visibility.dxgi_occluded = result == crate::renderer::PresentResult::Occluded;
-                result == crate::renderer::PresentResult::Submitted
+            Ok(outcome) => {
+                self.visibility.dxgi_occluded = outcome == PresentOutcome::Occluded;
+                if outcome == PresentOutcome::StillDrawing {
+                    self.needs_redraw = true;
+                }
+                Some(outcome)
             }
             Err(e) => {
                 self.visibility.dxgi_occluded = false;
@@ -314,7 +314,7 @@ impl RemoteWardClientApp {
                         .present_failed(session.recovery_epoch.load(Ordering::Acquire));
                 }
                 self.handle_renderer_error(context, &e);
-                false
+                None
             }
         }
     }
@@ -448,19 +448,18 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
             }
             tray::Event::Menu => {
                 self.update_host_status();
-                let action = self.tray.as_ref().and_then(|tray| {
-                    tray.menu()
-                        .inspect_err(|error| {
-                            tracing::warn!(%error, "tray menu failed");
-                        })
-                        .ok()
-                        .flatten()
-                });
+                if let Some(tray) = self.tray.as_ref() {
+                    if let Err(error) = tray.open_menu() {
+                        tracing::warn!(%error, "tray menu failed");
+                    }
+                }
+            }
+            tray::Event::Action(action) => {
+                self.update_host_status();
                 match action {
-                    Some(tray::MenuAction::Open) => self.show_launcher(),
-                    Some(tray::MenuAction::ToggleHost) => self.toggle_host(),
-                    Some(tray::MenuAction::Exit) => self.request_exit(event_loop),
-                    None => {}
+                    tray::MenuAction::Open => self.show_launcher(),
+                    tray::MenuAction::ToggleHost => self.toggle_host(),
+                    tray::MenuAction::Exit => self.request_exit(event_loop),
                 }
             }
         }
@@ -1115,69 +1114,84 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                     }
                     self.suspend_video_input();
                 }
-                if self.renderer.is_some()
-                    && self.paint_egui_and_present(
+                if self.renderer.is_some() {
+                    match self.paint_egui_and_present(
                         screen_w,
                         screen_h,
                         overlay_draw_data,
                         "HUD over video",
-                    )
-                {
-                    self.needs_redraw = false;
-                    self.last_hud_present = Instant::now();
-                    if drew_frame {
-                        if let Some(session) = &mut self.session {
-                            if !session.recovery.accepts_frame(
-                                frame.queued_at,
-                                frame.recovery_epoch,
-                                session.recovery_epoch.load(Ordering::Acquire),
-                            ) {
-                                return;
+                    ) {
+                        Some(crate::renderer::PresentOutcome::Presented) => {
+                            self.needs_redraw = false;
+                            self.last_hud_present = Instant::now();
+                            if drew_frame {
+                                if let Some(session) = &mut self.session {
+                                    if !session.recovery.accepts_frame(
+                                        frame.queued_at,
+                                        frame.recovery_epoch,
+                                        session.recovery_epoch.load(Ordering::Acquire),
+                                    ) {
+                                        return;
+                                    }
+                                    self.frames_rendered += 1;
+                                    session.metrics.presented.fetch_add(1, Ordering::Relaxed);
+                                    if !session.recovery.has_presented() {
+                                        let now = Instant::now();
+                                        let timing = session.startup.summary(now);
+                                        session.metrics.startup_us.store(
+                                            (now - session.startup.started).as_micros() as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                        tracing::info!(
+                                            %timing,
+                                            session_id = session.session_id,
+                                            width = frame.width,
+                                            height = frame.height,
+                                            "first frame presented"
+                                        );
+                                        self.launcher_ui.hud.startup = Some(timing);
+                                    }
+                                    let was_live = session.accepts_input();
+                                    session
+                                        .recovery
+                                        .present(session.recovery.epoch(), Instant::now());
+                                    let live = session.recovery.status() == Status::Live
+                                        && session.is_running.load(Ordering::Acquire);
+                                    if live {
+                                        self.auto_reconnect = None;
+                                    }
+                                    self.clear_stream_notice = !was_live && live;
+                                    session.input_suspended.store(!live, Ordering::Release);
+                                    let render_us =
+                                        render_start.elapsed().as_micros().min(u32::MAX as u128)
+                                            as u32;
+                                    session
+                                        .metrics
+                                        .render_us
+                                        .store(render_us, Ordering::Relaxed);
+                                    session.metrics.decode_us.store(
+                                        frame.latency_us.min(u32::MAX as u64) as u32,
+                                        Ordering::Relaxed,
+                                    );
+                                    tracing::trace!(
+                                        render_us,
+                                        decode_us = frame.latency_us,
+                                        "present submitted"
+                                    );
+                                }
                             }
-                            self.frames_rendered += 1;
-                            session.metrics.presented.fetch_add(1, Ordering::Relaxed);
-                            if !session.recovery.has_presented() {
-                                let now = Instant::now();
-                                let timing = session.startup.summary(now);
-                                session.metrics.startup_us.store(
-                                    (now - session.startup.started).as_micros() as u64,
-                                    Ordering::Relaxed,
-                                );
-                                tracing::info!(
-                                    %timing,
-                                    session_id = session.session_id,
-                                    width = frame.width,
-                                    height = frame.height,
-                                    "first frame presented"
-                                );
-                                self.launcher_ui.hud.startup = Some(timing);
+                        }
+                        Some(crate::renderer::PresentOutcome::StillDrawing) => {
+                            self.needs_redraw = true;
+                            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                                Instant::now() + Duration::from_millis(4),
+                            ));
+                        }
+                        Some(crate::renderer::PresentOutcome::Occluded) => {}
+                        None => {
+                            if !self.visibility.dxgi_occluded {
+                                self.suspend_video_input();
                             }
-                            let was_live = session.accepts_input();
-                            session
-                                .recovery
-                                .present(session.recovery.epoch(), Instant::now());
-                            let live = session.recovery.status() == Status::Live
-                                && session.is_running.load(Ordering::Acquire);
-                            if live {
-                                self.auto_reconnect = None;
-                            }
-                            self.clear_stream_notice = !was_live && live;
-                            session.input_suspended.store(!live, Ordering::Release);
-                            let render_us =
-                                render_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
-                            session
-                                .metrics
-                                .render_us
-                                .store(render_us, Ordering::Relaxed);
-                            session.metrics.decode_us.store(
-                                frame.latency_us.min(u32::MAX as u64) as u32,
-                                Ordering::Relaxed,
-                            );
-                            tracing::trace!(
-                                render_us,
-                                decode_us = frame.latency_us,
-                                "present submitted"
-                            );
                         }
                     }
                 } else if !self.visibility.dxgi_occluded {
@@ -1221,17 +1235,26 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                     }
                 }
 
-                if self.renderer.is_some()
-                    && self.paint_egui_and_present(
+                if self.renderer.is_some() {
+                    match self.paint_egui_and_present(
                         screen_w,
                         screen_h,
                         overlay_draw_data,
                         "HUD idle",
-                    )
-                {
-                    self.clear_stream_notice = false;
-                    self.needs_redraw = false;
-                    self.last_hud_present = Instant::now();
+                    ) {
+                        Some(crate::renderer::PresentOutcome::Presented) => {
+                            self.clear_stream_notice = false;
+                            self.needs_redraw = false;
+                            self.last_hud_present = Instant::now();
+                        }
+                        Some(crate::renderer::PresentOutcome::StillDrawing) => {
+                            self.needs_redraw = true;
+                            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                                Instant::now() + Duration::from_millis(4),
+                            ));
+                        }
+                        Some(crate::renderer::PresentOutcome::Occluded) | None => {}
+                    }
                 }
             }
 
@@ -1325,7 +1348,13 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                 // Очистка SwapChain глубоким обсидиановым фоном #0c0a14
                 d3d11.clear([0.047, 0.039, 0.078, 1.0]);
             }
-            if self.paint_egui_and_present(screen_w, screen_h, launcher_draw_data, "launcher")
+            let outcome =
+                self.paint_egui_and_present(screen_w, screen_h, launcher_draw_data, "launcher");
+            if outcome == Some(crate::renderer::PresentOutcome::StillDrawing) {
+                let deadline = draw_started + Duration::from_millis(4);
+                self.launcher_next_draw = Some(deadline);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            } else if outcome == Some(crate::renderer::PresentOutcome::Presented)
                 && self.egui_ctx.input(launcher_scrolling)
             {
                 let deadline = draw_started + Duration::from_millis(8);

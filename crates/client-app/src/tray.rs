@@ -1,6 +1,9 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS, HANDLE, HINSTANCE,
+    HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW};
 use windows::Win32::UI::Shell::{
@@ -11,19 +14,24 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu,
-    DestroyMenu, FindWindowW, GetCursorPos, GetWindowThreadProcessId, LoadIconW, PostMessageW,
-    RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, HICON, IDI_APPLICATION, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL,
+    CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, FindWindowW, GetCursorPos,
+    GetWindowThreadProcessId, LoadIconW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, TrackPopupMenu, HICON, IDI_APPLICATION, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MSGFLT_ALLOW, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
+    WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use winit::event_loop::EventLoopProxy;
 
 #[cfg(debug_assertions)]
 pub const WINDOW_CLASS: &str = "RemoteWard.Launcher.Window.Debug.v1";
 #[cfg(debug_assertions)]
+const MENU_WINDOW_CLASS: PCWSTR = w!("RemoteWard.TrayMenu.Debug.v1");
+#[cfg(debug_assertions)]
 const MUTEX_NAME: PCWSTR = w!("Local\\RemoteWard.Launcher.Instance.Debug.v1");
 #[cfg(not(debug_assertions))]
 pub const WINDOW_CLASS: &str = "RemoteWard.Launcher.Window.v1";
+#[cfg(not(debug_assertions))]
+const MENU_WINDOW_CLASS: PCWSTR = w!("RemoteWard.TrayMenu.v1");
 #[cfg(not(debug_assertions))]
 const MUTEX_NAME: PCWSTR = w!("Local\\RemoteWard.Launcher.Instance.v1");
 const ACTIVATION_MESSAGE: PCWSTR = w!("RemoteWard.Launcher.Activate.v1");
@@ -111,12 +119,13 @@ pub enum Event {
     Wake,
     Open,
     Menu,
+    Action(MenuAction),
     ExplorerRestarted,
     HostChanged,
     Service(remote_ward_service::ServiceStatus),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MenuAction {
     Open,
     ToggleHost,
@@ -206,6 +215,8 @@ pub struct Tray {
     icon: HICON,
     ready: bool,
     state: HostStatus,
+    proxy: EventLoopProxy<Event>,
+    menu_open: Arc<AtomicBool>,
     _callback: Box<Callback>,
 }
 
@@ -218,7 +229,7 @@ impl Tray {
                 .and_then(|module| LoadIconW(module, PCWSTR(std::ptr::without_provenance(1))))
                 .or_else(|_| LoadIconW(None, IDI_APPLICATION))?;
             let context = Box::new(Callback {
-                proxy,
+                proxy: proxy.clone(),
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                 activate: RegisterWindowMessageW(ACTIVATION_MESSAGE),
             });
@@ -240,6 +251,8 @@ impl Tray {
                 icon,
                 ready: false,
                 state: HostStatus::Off,
+                proxy,
+                menu_open: Arc::new(AtomicBool::new(false)),
                 _callback: context,
             })
         }
@@ -304,15 +317,10 @@ impl Tray {
         }
     }
 
-    pub fn menu(&self) -> windows::core::Result<Option<MenuAction>> {
-        let menu = Popup::new()?;
-        menu.append(1, "Открыть Remote-Ward", true)?;
-        menu.append(2, self.state.menu_label(), self.state.can_toggle())?;
-        // SAFETY: `menu.0` is a valid HMENU owned by `Popup`.
-        unsafe {
-            AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+    pub fn open_menu(&self) -> windows::core::Result<bool> {
+        if self.menu_open.load(Ordering::Acquire) {
+            return Ok(false);
         }
-        menu.append(3, "Выход", true)?;
         let mut position = POINT::default();
         let own_icon = NOTIFYICONIDENTIFIER {
             cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
@@ -320,8 +328,7 @@ impl Tray {
             uID: TRAY_ID,
             ..Default::default()
         };
-        // SAFETY: `own_icon` and `position` are initialized stack structs; `menu.0` is destroyed
-        // by `Popup::drop` after `TrackPopupMenu` returns.
+        // SAFETY: `own_icon` and `position` are initialized stack structs queried on the owning UI thread.
         unsafe {
             if let Ok(rect) = Shell_NotifyIconGetRect(&own_icon) {
                 position.x = (rect.left + rect.right) / 2;
@@ -329,24 +336,24 @@ impl Tray {
             } else {
                 GetCursorPos(&mut position)?;
             }
-            let _ = SetForegroundWindow(self.hwnd);
-            let result = TrackPopupMenu(
-                menu.0,
-                TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                position.x,
-                position.y,
-                0,
-                self.hwnd,
-                None,
-            );
-            let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-            Ok(match result.0 {
-                1 => Some(MenuAction::Open),
-                2 if self.state.can_toggle() => Some(MenuAction::ToggleHost),
-                3 => Some(MenuAction::Exit),
-                _ => None,
-            })
         }
+        let state = self.state;
+        let proxy = self.proxy.clone();
+        spawn_menu_guarded(&self.menu_open, move || {
+            match run_popup_menu(state, position) {
+                Ok(action) => {
+                    route_menu_action(action, |event| {
+                        let _ = proxy.send_event(event);
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "tray menu worker failed");
+                }
+            }
+        })
+        .map_err(|error| {
+            windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
+        })
     }
 }
 
@@ -359,6 +366,137 @@ impl Drop for Tray {
             }
             let _ = RemoveWindowSubclass(self.hwnd, Some(subclass), SUBCLASS_ID);
         }
+    }
+}
+
+struct MenuOpenGuard(Arc<AtomicBool>);
+
+impl MenuOpenGuard {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(Arc::clone(flag)))
+    }
+}
+
+impl Drop for MenuOpenGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn spawn_menu_guarded(
+    flag: &Arc<AtomicBool>,
+    run: impl FnOnce() + Send + 'static,
+) -> std::io::Result<bool> {
+    let Some(guard) = MenuOpenGuard::try_acquire(flag) else {
+        return Ok(false);
+    };
+    std::thread::Builder::new()
+        .name("tray-menu".into())
+        .spawn(move || {
+            let _guard = guard;
+            run();
+        })?;
+    Ok(true)
+}
+
+fn menu_action_from_cmd(cmd: i32, state: HostStatus) -> Option<MenuAction> {
+    match cmd {
+        1 => Some(MenuAction::Open),
+        2 if state.can_toggle() => Some(MenuAction::ToggleHost),
+        3 => Some(MenuAction::Exit),
+        _ => None,
+    }
+}
+
+fn route_menu_action(action: Option<MenuAction>, send: impl FnOnce(Event)) -> Option<Event> {
+    let event = Event::Action(action?);
+    send(event);
+    Some(event)
+}
+
+unsafe extern "system" fn menu_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: Forwards all messages for the temporary popup owner window to Win32 default handling.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+struct TempWindow(HWND);
+
+impl TempWindow {
+    fn create(position: POINT) -> windows::core::Result<Self> {
+        // SAFETY: Registers a lightweight popup class using `menu_wnd_proc` and creates a hidden
+        // top-level tool window owned by the calling worker thread.
+        unsafe {
+            let module = GetModuleHandleW(PCWSTR::null())?;
+            let instance = HINSTANCE(module.0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(menu_wnd_proc),
+                hInstance: instance,
+                lpszClassName: MENU_WINDOW_CLASS,
+                ..Default::default()
+            };
+            if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                return Err(windows::core::Error::from_win32());
+            }
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                MENU_WINDOW_CLASS,
+                w!(""),
+                WS_POPUP,
+                position.x,
+                position.y,
+                0,
+                0,
+                None,
+                None,
+                instance,
+                None,
+            )?;
+            Ok(Self(hwnd))
+        }
+    }
+}
+
+impl Drop for TempWindow {
+    fn drop(&mut self) {
+        // SAFETY: `TempWindow` uniquely owns the temporary HWND created on this thread.
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
+fn run_popup_menu(state: HostStatus, position: POINT) -> windows::core::Result<Option<MenuAction>> {
+    let owner = TempWindow::create(position)?;
+    let menu = Popup::new()?;
+    menu.append(1, "Открыть Remote-Ward", true)?;
+    menu.append(2, state.menu_label(), state.can_toggle())?;
+    // SAFETY: `menu.0` is a valid HMENU owned by `Popup`.
+    unsafe {
+        AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+    }
+    menu.append(3, "Выход", true)?;
+    // SAFETY: `owner.0` is a valid top-level window created on this thread and `menu.0` stays
+    // alive until `Popup::drop` after `TrackPopupMenu` returns.
+    unsafe {
+        let _ = SetForegroundWindow(owner.0);
+        let result = TrackPopupMenu(
+            menu.0,
+            TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            position.x,
+            position.y,
+            0,
+            owner.0,
+            None,
+        );
+        let _ = PostMessageW(owner.0, WM_NULL, WPARAM(0), LPARAM(0));
+        Ok(menu_action_from_cmd(result.0, state))
     }
 }
 
@@ -405,6 +543,67 @@ mod tests {
         assert!(!HostStatus::Stopping.can_toggle());
         assert!(HostStatus::Off.can_toggle());
         assert!(HostStatus::Connected.can_toggle());
+    }
+
+    #[test]
+    fn menu_open_guard_prevents_duplicates_and_releases_after_worker_exit() {
+        let menu_open = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        assert!(spawn_menu_guarded(&menu_open, move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        })
+        .unwrap());
+        entered_rx.recv().unwrap();
+
+        assert!(!spawn_menu_guarded(&menu_open, || {
+            panic!("duplicate menu worker must not spawn");
+        })
+        .unwrap());
+
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while menu_open.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline, "menu_open stayed set");
+            std::thread::yield_now();
+        }
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        assert!(spawn_menu_guarded(&menu_open, move || {
+            let _ = done_tx.send(());
+        })
+        .unwrap());
+        done_rx.recv().unwrap();
+    }
+
+    #[test]
+    fn menu_command_mapping_and_event_routing() {
+        assert_eq!(
+            menu_action_from_cmd(1, HostStatus::Off),
+            Some(MenuAction::Open)
+        );
+        assert_eq!(
+            menu_action_from_cmd(2, HostStatus::Off),
+            Some(MenuAction::ToggleHost)
+        );
+        assert_eq!(menu_action_from_cmd(2, HostStatus::Service), None);
+        assert_eq!(menu_action_from_cmd(2, HostStatus::Stopping), None);
+        assert_eq!(
+            menu_action_from_cmd(3, HostStatus::Ready),
+            Some(MenuAction::Exit)
+        );
+        assert_eq!(menu_action_from_cmd(0, HostStatus::Off), None);
+
+        let mut sent = Vec::new();
+        assert_eq!(route_menu_action(None, |ev| sent.push(ev)), None);
+        assert!(sent.is_empty());
+        assert_eq!(
+            route_menu_action(Some(MenuAction::ToggleHost), |ev| sent.push(ev)),
+            Some(Event::Action(MenuAction::ToggleHost))
+        );
+        assert_eq!(sent, [Event::Action(MenuAction::ToggleHost)]);
     }
 
     #[test]

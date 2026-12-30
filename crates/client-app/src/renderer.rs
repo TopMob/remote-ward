@@ -7,8 +7,9 @@
 //! 2. Аппаратное масштабирование и конвертация цвета на GPU через пиксельный шейдер.
 //! 3. Полное отсутствие разрывов кадров (tearing) и нулевая нагрузка на CPU при выводе.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::{s, Interface};
-use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, HWND};
+use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, HWND, S_OK};
 use windows::Win32::Graphics::Direct3D::{
     D3D11_SRV_DIMENSION_TEXTURE2D, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN,
     D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
@@ -31,18 +32,43 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, IDXGIAdapter, IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGIFactory5,
     IDXGISwapChain1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
-    DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
-    DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAS_STILL_DRAWING, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_PRESENT_DO_NOT_WAIT,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PresentResult {
-    Submitted,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PresentOutcome {
+    Presented,
     Occluded,
-    Skipped,
+    StillDrawing,
+}
+
+fn present_params(use_tearing: bool, combine_do_not_wait: bool) -> (u32, DXGI_PRESENT) {
+    match (use_tearing, combine_do_not_wait) {
+        (true, true) => (0, DXGI_PRESENT_ALLOW_TEARING | DXGI_PRESENT_DO_NOT_WAIT),
+        (true, false) => (0, DXGI_PRESENT_ALLOW_TEARING),
+        (false, true) => (1, DXGI_PRESENT_DO_NOT_WAIT),
+        (false, false) => (1, DXGI_PRESENT(0)),
+    }
+}
+
+fn classify_present_status(
+    status: windows::core::HRESULT,
+) -> Result<PresentOutcome, windows::core::Error> {
+    if status == S_OK {
+        Ok(PresentOutcome::Presented)
+    } else if status == windows::Win32::Foundation::DXGI_STATUS_OCCLUDED {
+        Ok(PresentOutcome::Occluded)
+    } else if status == DXGI_ERROR_WAS_STILL_DRAWING {
+        Ok(PresentOutcome::StillDrawing)
+    } else if status.is_ok() {
+        Ok(PresentOutcome::Occluded)
+    } else {
+        Err(windows::core::Error::from(status))
+    }
 }
 
 const VS_HLSL: &str = r#"
@@ -160,6 +186,7 @@ pub struct D3D11Renderer {
     cas_cb: ID3D11Buffer,
     cas_strength: f32,
     fastsync_enabled: bool,
+    tearing_do_not_wait: AtomicBool,
     // NV12 текстуры на GPU (CPU upload path)
     tex_y: Option<ID3D11Texture2D>,
     tex_uv: Option<ID3D11Texture2D>,
@@ -680,6 +707,7 @@ impl D3D11Renderer {
             cas_cb,
             cas_strength: 0.55,
             fastsync_enabled: allow_tearing,
+            tearing_do_not_wait: AtomicBool::new(true),
             tex_y: None,
             tex_uv: None,
             srv_y: None,
@@ -817,7 +845,7 @@ impl D3D11Renderer {
 
     /// Аппаратный вывод содержимого буфера на экран (Flip Model, FastSync / VSync)
     pub fn present(&self) -> Result<bool, windows::core::Error> {
-        Ok(self.submit()? == PresentResult::Submitted)
+        Ok(self.submit()? == PresentOutcome::Presented)
     }
 
     pub(crate) fn still_occluded(&self) -> Result<bool, windows::core::Error> {
@@ -830,30 +858,28 @@ impl D3D11Renderer {
         Ok(status == windows::Win32::Foundation::DXGI_STATUS_OCCLUDED)
     }
 
-    pub(crate) fn submit(&self) -> Result<PresentResult, windows::core::Error> {
+    pub(crate) fn submit(&self) -> Result<PresentOutcome, windows::core::Error> {
         if self.render_target.is_none() {
-            return Ok(PresentResult::Skipped);
+            return Ok(PresentOutcome::StillDrawing);
         }
         let use_tearing = self.tearing_supported && self.fastsync_enabled;
-        let (sync_interval, present_flags) = if use_tearing {
-            (0, DXGI_PRESENT_ALLOW_TEARING)
-        } else {
-            (1, DXGI_PRESENT(0))
-        };
+        let combine_do_not_wait = !use_tearing || self.tearing_do_not_wait.load(Ordering::Relaxed);
+        let (sync_interval, present_flags) = present_params(use_tearing, combine_do_not_wait);
         // SAFETY: self.swap_chain — валидный COM-указатель IDXGISwapChain1, созданный для окна HWND
-        unsafe {
-            let status = self.swap_chain.Present(sync_interval, present_flags);
-            status.ok()?;
-            Ok(
-                if status == windows::Win32::Foundation::DXGI_STATUS_OCCLUDED {
-                    PresentResult::Occluded
-                } else if status.0 == 0 {
-                    PresentResult::Submitted
-                } else {
-                    PresentResult::Skipped
-                },
-            )
+        let mut status = unsafe { self.swap_chain.Present(sync_interval, present_flags) };
+        if use_tearing && combine_do_not_wait && status == DXGI_ERROR_INVALID_CALL {
+            let (fallback_interval, fallback_flags) = present_params(true, false);
+            // SAFETY: Retry without DO_NOT_WAIT on the same valid swap chain when the driver rejects the combined flags.
+            let fallback = unsafe { self.swap_chain.Present(fallback_interval, fallback_flags) };
+            if fallback != DXGI_ERROR_INVALID_CALL {
+                self.tearing_do_not_wait.store(false, Ordering::Relaxed);
+                tracing::warn!(
+                    "Swap chain rejected DXGI_PRESENT_ALLOW_TEARING | DXGI_PRESENT_DO_NOT_WAIT; falling back to DXGI_PRESENT_ALLOW_TEARING"
+                );
+            }
+            status = fallback;
         }
+        classify_present_status(status)
     }
 
     /// Подготовка и отрисовка видеокадра NV12 (без вызова Present)
@@ -1205,6 +1231,39 @@ fn failed_resize_retries_old_size_after_each_surface_error() {
         rebuild_target(&mut target, old, old, || Ok::<_, ()>(3)).unwrap();
         assert_eq!(target, Some(3));
     }
+}
+
+#[test]
+fn present_outcome_classifies_dxgi_statuses_and_errors() {
+    assert_eq!(
+        classify_present_status(S_OK).unwrap(),
+        PresentOutcome::Presented
+    );
+    assert_eq!(
+        classify_present_status(windows::Win32::Foundation::DXGI_STATUS_OCCLUDED).unwrap(),
+        PresentOutcome::Occluded
+    );
+    assert_eq!(
+        classify_present_status(DXGI_ERROR_WAS_STILL_DRAWING).unwrap(),
+        PresentOutcome::StillDrawing
+    );
+    assert_eq!(
+        classify_present_status(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED)
+            .unwrap_err()
+            .code(),
+        windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED
+    );
+}
+
+#[test]
+fn present_params_select_expected_flags() {
+    assert_eq!(
+        present_params(true, true),
+        (0, DXGI_PRESENT_ALLOW_TEARING | DXGI_PRESENT_DO_NOT_WAIT)
+    );
+    assert_eq!(present_params(true, false), (0, DXGI_PRESENT_ALLOW_TEARING));
+    assert_eq!(present_params(false, true), (1, DXGI_PRESENT_DO_NOT_WAIT));
+    assert_eq!(present_params(false, false), (1, DXGI_PRESENT(0)));
 }
 
 #[test]

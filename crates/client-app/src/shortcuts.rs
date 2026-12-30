@@ -827,7 +827,7 @@ mod tests {
     use super::*;
     fn setup() -> (
         Arc<Capture>,
-        tokio::sync::mpsc::UnboundedReceiver<super::super::TimedInput>,
+        tokio::sync::mpsc::Receiver<super::super::TimedInput>,
     ) {
         let (tx, rx) = InputSender::channel();
         let capture = Arc::new(Capture::default());

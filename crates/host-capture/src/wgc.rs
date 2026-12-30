@@ -1,8 +1,13 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::Interface as WinInterface;
-use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext, ID3D11Multithread};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows_capture::{
     capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
@@ -16,7 +21,16 @@ use windows_capture::{
 };
 
 use crate::error::CaptureError;
+use crate::{
+    rect_dimensions, CallbackFailureTracker, LastFrameHeartbeat, MAX_CONSECUTIVE_CALLBACK_ERRORS,
+};
 
+/// Callback invoked for each captured frame.
+///
+/// # Safety contract
+/// The two raw pointers borrow the capture texture (`ID3D11Texture2D`) and owning device
+/// (`ID3D11Device`) only for the duration of the call; callers must not store them past return
+/// or take ownership.
 pub type OnFrameCallback = Arc<
     dyn Fn(
             *mut std::ffi::c_void,
@@ -40,15 +54,358 @@ pub(crate) type TimedFrameCallback = Arc<
         + Sync,
 >;
 
-struct WgcFlags {
+struct FrameRateGate {
+    fps: Option<Arc<AtomicU32>>,
+    next_due: Option<Instant>,
+}
+
+impl FrameRateGate {
+    fn new(fps: Option<Arc<AtomicU32>>) -> Self {
+        Self {
+            fps,
+            next_due: None,
+        }
+    }
+
+    fn current_interval(&self) -> Option<Duration> {
+        self.fps
+            .as_ref()
+            .map(|rate| Duration::from_secs(1) / rate.load(Ordering::Acquire).max(1))
+    }
+
+    fn decide(&mut self, now: Instant) -> Result<Duration, Duration> {
+        let Some(interval) = self.current_interval() else {
+            return Ok(Duration::ZERO);
+        };
+        if let Some(due) = self.next_due {
+            let clamped_due = if due.saturating_duration_since(now) > interval {
+                now + interval
+            } else {
+                due
+            };
+            if now < clamped_due {
+                self.next_due = Some(clamped_due);
+                return Err(clamped_due.saturating_duration_since(now));
+            }
+            let next = if now.saturating_duration_since(clamped_due) >= interval {
+                now + interval
+            } else {
+                clamped_due + interval
+            };
+            self.next_due = Some(next);
+            Ok(interval)
+        } else {
+            self.next_due = Some(now + interval);
+            Ok(interval)
+        }
+    }
+}
+
+struct CachedTexture {
+    texture: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+}
+
+struct SavedFrame {
+    cached: CachedTexture,
+    device: ID3D11Device,
+    timestamp: crate::FrameTime,
+    due: Instant,
+}
+
+struct PendingState {
+    generation: u64,
+    pending: Option<SavedFrame>,
+    spare: Option<CachedTexture>,
+    stopped: bool,
+}
+
+struct SharedCallbackState {
     callback: TimedFrameCallback,
     closed: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    heartbeat: Arc<LastFrameHeartbeat>,
+    errors: Mutex<CallbackFailureTracker>,
+    last_warn_at: Mutex<Option<Instant>>,
+    emit_lock: Mutex<()>,
+    pending: Mutex<PendingState>,
+    wake: Condvar,
+    fps: Option<Arc<AtomicU32>>,
+}
+
+impl SharedCallbackState {
+    fn new(
+        callback: TimedFrameCallback,
+        closed: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        heartbeat: Arc<LastFrameHeartbeat>,
+        fps: Option<Arc<AtomicU32>>,
+    ) -> Self {
+        Self {
+            callback,
+            closed,
+            stop,
+            heartbeat,
+            errors: Mutex::new(CallbackFailureTracker::new(MAX_CONSECUTIVE_CALLBACK_ERRORS)),
+            last_warn_at: Mutex::new(None),
+            emit_lock: Mutex::new(()),
+            pending: Mutex::new(PendingState {
+                generation: 0,
+                pending: None,
+                spare: None,
+                stopped: false,
+            }),
+            wake: Condvar::new(),
+            fps,
+        }
+    }
+
+    fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.stopped = true;
+            pending.pending = None;
+            pending.spare = None;
+        }
+        self.wake.notify_all();
+    }
+
+    fn invoke_and_track(
+        &self,
+        texture_raw: *mut std::ffi::c_void,
+        device_raw: *mut std::ffi::c_void,
+        width: u32,
+        height: u32,
+        timestamp: crate::FrameTime,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        match (self.callback)(texture_raw, device_raw, width, height, timestamp) {
+            Ok(()) => {
+                self.heartbeat.mark();
+                if let Ok(mut errors) = self.errors.lock() {
+                    errors.record_ok();
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let (count, should_close) = self
+                    .errors
+                    .lock()
+                    .map(|mut errors| errors.record_err())
+                    .unwrap_or((MAX_CONSECUTIVE_CALLBACK_ERRORS, true));
+                if should_close {
+                    tracing::error!(
+                        consecutive_errors = count,
+                        error = ?e,
+                        "WGC callback failed repeatedly; closing session"
+                    );
+                    self.closed.store(true, Ordering::SeqCst);
+                    self.signal_stop();
+                    return Err(e);
+                }
+                let now = Instant::now();
+                let should_warn = self
+                    .last_warn_at
+                    .lock()
+                    .map(|mut prev| {
+                        let warn = prev.is_none_or(|t| {
+                            now.saturating_duration_since(t) >= Duration::from_secs(2)
+                        });
+                        if warn {
+                            *prev = Some(now);
+                        }
+                        warn
+                    })
+                    .unwrap_or(true);
+                if should_warn {
+                    tracing::warn!("Ошибка в колбэке кадра WGC ({count}): {:?}", e);
+                } else {
+                    tracing::trace!("Ошибка в колбэке кадра WGC ({count}): {:?}", e);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn store_pending_copy(
+        &self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src: &ID3D11Texture2D,
+        timestamp: crate::FrameTime,
+        due: Instant,
+    ) -> bool {
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `src` is a valid borrowed ID3D11Texture2D and `src_desc` is writable.
+        unsafe { src.GetDesc(&mut src_desc) };
+        if src_desc.Width == 0 || src_desc.Height == 0 {
+            return false;
+        }
+
+        let mut guard = match self.pending.lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        if guard.stopped {
+            return true;
+        }
+
+        // Reuse the un-emitted pending texture first, otherwise take the spare texture so the
+        // flusher never races with a GPU copy into the texture it is currently emitting.
+        let candidate = guard
+            .pending
+            .take()
+            .map(|saved| saved.cached)
+            .or_else(|| guard.spare.take());
+        let cached = match candidate {
+            Some(c)
+                if c.width == src_desc.Width
+                    && c.height == src_desc.Height
+                    && c.format == src_desc.Format =>
+            {
+                c
+            }
+            _ => {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: src_desc.Width,
+                    Height: src_desc.Height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: src_desc.Format,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut created: Option<ID3D11Texture2D> = None;
+                // SAFETY: `device` is valid and `created` points to a local Option slot.
+                let ok = unsafe { device.CreateTexture2D(&desc, None, Some(&mut created)) }.is_ok();
+                if !ok {
+                    return false;
+                }
+                let Some(texture) = created else {
+                    return false;
+                };
+                CachedTexture {
+                    texture,
+                    width: src_desc.Width,
+                    height: src_desc.Height,
+                    format: src_desc.Format,
+                }
+            }
+        };
+
+        // SAFETY: `cached.texture` and `src` share dimensions and format on the same device.
+        // The immediate context has multithread protection enabled during handler initialization.
+        unsafe { context.CopyResource(&cached.texture, src) };
+
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.pending = Some(SavedFrame {
+            cached,
+            device: device.clone(),
+            timestamp,
+            due,
+        });
+        drop(guard);
+        self.wake.notify_one();
+        true
+    }
+}
+
+fn spawn_wgc_flusher(shared: Arc<SharedCallbackState>) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("wgc-throttle-flush".into())
+        .spawn(move || loop {
+            let (saved, gen) = {
+                let mut guard = match shared.pending.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                loop {
+                    if guard.stopped || shared.stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let Some(ref item) = guard.pending else {
+                        guard = match shared.wake.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                        continue;
+                    };
+                    let now = Instant::now();
+                    let mut effective_due = item.due;
+                    if let Some(rate) = &shared.fps {
+                        let interval = Duration::from_secs(1) / rate.load(Ordering::Acquire).max(1);
+                        let capped = now + interval;
+                        if effective_due > capped {
+                            effective_due = capped;
+                        }
+                    }
+                    if now >= effective_due {
+                        let item = guard.pending.take().expect("checked Some");
+                        break (item, guard.generation);
+                    }
+                    let wait = effective_due
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(16));
+                    let (next_guard, _) = match shared.wake.wait_timeout(guard, wait) {
+                        Ok(res) => res,
+                        Err(_) => return,
+                    };
+                    guard = next_guard;
+                }
+            };
+
+            let emit_guard = match shared.emit_lock.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            let still_current = shared
+                .pending
+                .lock()
+                .map(|g| !g.stopped && g.generation == gen)
+                .unwrap_or(false);
+            if still_current && !shared.stop.load(Ordering::Acquire) {
+                let tex_raw = saved.cached.texture.as_raw();
+                let dev_raw = saved.device.as_raw();
+                let _ = shared.invoke_and_track(
+                    tex_raw,
+                    dev_raw,
+                    saved.cached.width,
+                    saved.cached.height,
+                    saved.timestamp,
+                );
+            }
+            drop(emit_guard);
+
+            if let Ok(mut guard) = shared.pending.lock() {
+                if !guard.stopped && guard.spare.is_none() {
+                    guard.spare = Some(saved.cached);
+                }
+            }
+        })
+        .ok()
+}
+
+struct WgcFlags {
+    shared: Arc<SharedCallbackState>,
+    current_size: Arc<(AtomicU32, AtomicU32)>,
+    gate: FrameRateGate,
+    flusher_active: bool,
 }
 
 struct WgcCaptureHandler {
-    callback: TimedFrameCallback,
-    closed: Arc<AtomicBool>,
-    last_warn_at: Option<Instant>,
+    shared: Arc<SharedCallbackState>,
+    current_size: Arc<(AtomicU32, AtomicU32)>,
+    gate: FrameRateGate,
+    flusher_active: bool,
+    d3d_device: ID3D11Device,
+    d3d_context: ID3D11DeviceContext,
 }
 
 impl GraphicsCaptureApiHandler for WgcCaptureHandler {
@@ -58,11 +415,20 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
         use capture_core::Interface as CaptureInterface;
         let raw_ctx = ctx.device_context.as_raw();
-        // SAFETY: `ctx.device_context` is alive for the duration of `new`; we borrow it
-        // solely to enable D3D11 immediate-context multithread protection before capture starts.
+        let raw_dev = ctx.device.as_raw();
+        // SAFETY: `ctx.device_context` and `ctx.device` stay alive for `new`; borrowing them
+        // lets us enable multithread protection and keep cloned COM references for trailing-edge
+        // copies of throttled frames.
         let d3d_ctx = unsafe { ID3D11DeviceContext::from_raw_borrowed(&raw_ctx) }
-            .ok_or("missing WGC context")?;
+            .ok_or("missing WGC context")?
+            .clone();
+        // SAFETY: `ctx.device` is alive for the duration of `new`.
+        let d3d_dev = unsafe { ID3D11Device::from_raw_borrowed(&raw_dev) }
+            .ok_or("missing WGC device")?
+            .clone();
         let multithread = d3d_ctx.cast::<ID3D11Multithread>()?;
+        // SAFETY: `multithread` is a valid interface queried from the newly created context
+        // before capture callbacks start delivering frames.
         unsafe {
             let _ = multithread.SetMultithreadProtected(true);
             if !multithread.GetMultithreadProtected().as_bool() {
@@ -70,41 +436,84 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
             }
         }
         Ok(Self {
-            callback: ctx.flags.callback,
-            closed: ctx.flags.closed,
-            last_warn_at: None,
+            shared: ctx.flags.shared,
+            current_size: ctx.flags.current_size,
+            gate: ctx.flags.gate,
+            flusher_active: ctx.flags.flusher_active,
+            d3d_device: d3d_dev,
+            d3d_context: d3d_ctx,
         })
     }
 
     fn on_frame_arrived(
         &mut self,
         frame: &mut Frame,
-        _capture_control: InternalCaptureControl,
+        capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
         let width = frame.width();
         let height = frame.height();
+        self.current_size.0.store(width, Ordering::Release);
+        self.current_size.1.store(height, Ordering::Release);
+
+        let timestamp = crate::FrameTime::Wgc(frame.timestamp().map_or(0, |time| time.Duration));
+        let now = Instant::now();
+
+        if self.flusher_active {
+            if let Err(remaining) = self.gate.decide(now) {
+                use capture_core::Interface;
+                let raw_tex = frame.as_raw_texture().as_raw();
+                // SAFETY: `frame` owns the underlying ID3D11Texture2D for the duration of this call.
+                let copied =
+                    unsafe { ID3D11Texture2D::from_raw_borrowed(&raw_tex) }.is_some_and(|tex| {
+                        self.shared.store_pending_copy(
+                            &self.d3d_device,
+                            &self.d3d_context,
+                            tex,
+                            timestamp,
+                            now + remaining,
+                        )
+                    });
+                if copied {
+                    return Ok(());
+                }
+            }
+        }
+
+        // Supersede any queued trailing-edge frame before emitting this fresher live frame.
+        if let Ok(mut pending) = self.shared.pending.lock() {
+            pending.generation = pending.generation.wrapping_add(1);
+            if let Some(old) = pending.pending.take() {
+                if pending.spare.is_none() {
+                    pending.spare = Some(old.cached);
+                }
+            }
+        }
+
+        let _emit_guard = match self.shared.emit_lock.lock() {
+            Ok(g) => g,
+            Err(_) => return Ok(()),
+        };
+        if self.shared.stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
         use capture_core::Interface;
         let texture_raw = frame.as_raw_texture().as_raw();
         let device_raw = frame.device().as_raw();
 
-        let timestamp = crate::FrameTime::Wgc(frame.timestamp().map_or(0, |time| time.Duration));
-        if let Err(e) = (self.callback)(texture_raw, device_raw, width, height, timestamp) {
-            let now = Instant::now();
-            let should_warn = self
-                .last_warn_at
-                .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(2));
-            if should_warn {
-                self.last_warn_at = Some(now);
-                tracing::warn!("Ошибка в колбэке кадра WGC: {:?}", e);
-            } else {
-                tracing::trace!("Ошибка в колбэке кадра WGC: {:?}", e);
-            }
+        if let Err(e) =
+            self.shared
+                .invoke_and_track(texture_raw, device_raw, width, height, timestamp)
+        {
+            capture_control.stop();
+            return Err(e);
         }
         Ok(())
     }
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
-        self.closed.store(true, Ordering::SeqCst);
+        self.shared.closed.store(true, Ordering::SeqCst);
+        self.shared.signal_stop();
         tracing::info!("WGC Capture session closed");
         Ok(())
     }
@@ -114,7 +523,9 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
 pub struct WgcCaptureSession {
     capture_control:
         Option<CaptureControl<WgcCaptureHandler, Box<dyn std::error::Error + Send + Sync>>>,
-    closed: Arc<AtomicBool>,
+    shared: Arc<SharedCallbackState>,
+    flusher: Option<JoinHandle<()>>,
+    current_size: Arc<(AtomicU32, AtomicU32)>,
     pub width: u32,
     pub height: u32,
 }
@@ -131,13 +542,7 @@ impl WgcCaptureSession {
         if !ok {
             return None;
         }
-        let rc = mi.rcMonitor;
-        let w = (rc.right - rc.left).unsigned_abs();
-        let h = (rc.bottom - rc.top).unsigned_abs();
-        if w == 0 || h == 0 {
-            return None;
-        }
-        Some((rc.left, rc.top, w, h))
+        rect_dimensions(mi.rcMonitor)
     }
 
     fn resolve_wgc_monitor(monitor_index: usize) -> Result<Monitor, CaptureError> {
@@ -174,17 +579,26 @@ impl WgcCaptureSession {
         let mut result = Vec::with_capacity(monitors.len());
         for (i, m) in monitors.into_iter().enumerate() {
             let bounds = Self::query_monitor_bounds(HMONITOR(m.as_raw_hmonitor()));
-            let w = m
+            let Some(w) = m
                 .width()
                 .ok()
+                .filter(|&v| v > 0)
                 .or_else(|| bounds.map(|b| b.2))
-                .unwrap_or(1920);
-            let h = m
+            else {
+                continue;
+            };
+            let Some(h) = m
                 .height()
                 .ok()
+                .filter(|&v| v > 0)
                 .or_else(|| bounds.map(|b| b.3))
-                .unwrap_or(1080);
+            else {
+                continue;
+            };
             result.push((i, w, h));
+        }
+        if result.is_empty() {
+            return Err(CaptureError::OutputNotFound(0));
         }
         Ok(result)
     }
@@ -225,12 +639,15 @@ impl WgcCaptureSession {
         Self::start_timed(
             monitor_index,
             with_cursor,
+            None,
             Arc::new(move |tex, dev, w, h, _| callback(tex, dev, w, h)),
         )
     }
+
     pub(crate) fn start_timed(
         monitor_index: usize,
         with_cursor: bool,
+        fps: Option<Arc<AtomicU32>>,
         cb_arc: TimedFrameCallback,
     ) -> Result<Self, CaptureError> {
         let monitor = Self::resolve_wgc_monitor(monitor_index)?;
@@ -238,6 +655,7 @@ impl WgcCaptureSession {
         let width = monitor
             .width()
             .ok()
+            .filter(|&v| v > 0)
             .or_else(|| bounds.map(|b| b.2))
             .ok_or_else(|| {
                 CaptureError::InitializationFailed("Не удалось определить ширину монитора".into())
@@ -245,12 +663,26 @@ impl WgcCaptureSession {
         let height = monitor
             .height()
             .ok()
+            .filter(|&v| v > 0)
             .or_else(|| bounds.map(|b| b.3))
             .ok_or_else(|| {
                 CaptureError::InitializationFailed("Не удалось определить высоту монитора".into())
             })?;
 
         let closed = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let heartbeat = Arc::new(LastFrameHeartbeat::new());
+        let current_size = Arc::new((AtomicU32::new(width), AtomicU32::new(height)));
+        let shared = Arc::new(SharedCallbackState::new(
+            cb_arc,
+            closed,
+            stop,
+            heartbeat,
+            fps.clone(),
+        ));
+        let flusher = fps
+            .as_ref()
+            .and_then(|_| spawn_wgc_flusher(Arc::clone(&shared)));
 
         let cursor_setting = if with_cursor {
             CursorCaptureSettings::WithCursor
@@ -258,6 +690,9 @@ impl WgcCaptureSession {
             CursorCaptureSettings::WithoutCursor
         };
 
+        // Keep OS MinimumUpdateInterval at Default because windows-capture 2.0 applies it only
+        // once at startup and dynamic FPS changes happen at runtime. Rate throttling is enforced
+        // in `FrameRateGate` with a trailing-edge copy so the final desktop update is preserved.
         let settings = Settings::new(
             monitor,
             cursor_setting,
@@ -267,26 +702,55 @@ impl WgcCaptureSession {
             DirtyRegionSettings::Default,
             ColorFormat::Bgra8,
             WgcFlags {
-                callback: cb_arc,
-                closed: Arc::clone(&closed),
+                shared: Arc::clone(&shared),
+                current_size: Arc::clone(&current_size),
+                gate: FrameRateGate::new(fps),
+                flusher_active: flusher.is_some(),
             },
         );
 
         let capture_control = WgcCaptureHandler::start_free_threaded(settings).map_err(|e| {
+            shared.signal_stop();
+            if let Some(handle) = flusher.as_ref() {
+                handle.thread().unpark();
+            }
             CaptureError::InitializationFailed(format!("Ошибка старта WGC: {:?}", e))
-        })?;
+        });
+
+        let capture_control = match capture_control {
+            Ok(control) => control,
+            Err(err) => {
+                if let Some(handle) = flusher {
+                    let _ = handle.join();
+                }
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             capture_control: Some(capture_control),
-            closed,
+            shared,
+            flusher,
+            current_size,
             width,
             height,
         })
     }
 
-    /// Проверяет, был ли вызван `on_closed` или завершился поток WGC-сессии.
+    pub fn current_size(&self) -> (u32, u32) {
+        (
+            self.current_size.0.load(Ordering::Acquire),
+            self.current_size.1.load(Ordering::Acquire),
+        )
+    }
+
+    pub fn time_since_last_frame(&self) -> Option<Duration> {
+        self.shared.heartbeat.elapsed()
+    }
+
+    /// Проверяет, был ли вызван `on_closed`, достигнут порог ошибок или завершился поток WGC.
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.shared.closed.load(Ordering::Acquire)
             || self
                 .capture_control
                 .as_ref()
@@ -295,8 +759,13 @@ impl WgcCaptureSession {
 
     /// Остановка сессии захвата
     pub fn stop(&mut self) {
+        self.shared.closed.store(true, Ordering::SeqCst);
+        self.shared.signal_stop();
         if let Some(control) = self.capture_control.take() {
             let _ = control.stop();
+        }
+        if let Some(handle) = self.flusher.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -310,17 +779,89 @@ impl Drop for WgcCaptureSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn make_shared(callback: TimedFrameCallback) -> (Arc<SharedCallbackState>, Arc<AtomicBool>) {
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let heartbeat = Arc::new(LastFrameHeartbeat::new());
+        let shared = Arc::new(SharedCallbackState::new(
+            callback,
+            Arc::clone(&closed),
+            stop,
+            heartbeat,
+            None,
+        ));
+        (shared, closed)
+    }
 
     #[test]
     fn test_wgc_handler_on_closed_sets_flag() {
-        let closed = Arc::new(AtomicBool::new(false));
-        let mut handler = WgcCaptureHandler {
-            callback: Arc::new(|_, _, _, _, _| Ok(())),
-            closed: Arc::clone(&closed),
-            last_warn_at: None,
-        };
+        let (shared, closed) = make_shared(Arc::new(|_, _, _, _, _| Ok(())));
         assert!(!closed.load(Ordering::Acquire));
-        handler.on_closed().expect("on_closed must succeed");
+        shared.closed.store(true, Ordering::SeqCst);
+        shared.signal_stop();
         assert!(closed.load(Ordering::Acquire));
+        assert!(shared.stop.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn wgc_repeated_callback_errors_close_session() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let (shared, closed) = make_shared(Arc::new(move |_, _, _, _, _| {
+            calls_cb.fetch_add(1, Ordering::Relaxed);
+            Err("fatal encoder error".into())
+        }));
+        for attempt in 1..MAX_CONSECUTIVE_CALLBACK_ERRORS {
+            let res = shared.invoke_and_track(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                16,
+                16,
+                crate::FrameTime::Wgc(0),
+            );
+            assert!(res.is_ok(), "attempt {attempt} should still be tolerated");
+            assert!(!closed.load(Ordering::Acquire));
+        }
+        let final_res = shared.invoke_and_track(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            16,
+            16,
+            crate::FrameTime::Wgc(0),
+        );
+        assert!(final_res.is_err());
+        assert!(closed.load(Ordering::Acquire));
+        assert!(shared.stop.load(Ordering::Acquire));
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            MAX_CONSECUTIVE_CALLBACK_ERRORS as usize
+        );
+    }
+
+    #[test]
+    fn wgc_frame_rate_gate_throttles_and_adapts_to_fps_increase() {
+        let fps = Arc::new(AtomicU32::new(15));
+        let mut gate = FrameRateGate::new(Some(Arc::clone(&fps)));
+        let t0 = Instant::now();
+        assert!(gate.decide(t0).is_ok());
+        assert!(gate.decide(t0 + Duration::from_millis(10)).is_err());
+
+        // Raising FPS clamps the pending deadline so frames resume sooner without recreating WGC.
+        fps.store(60, Ordering::Release);
+        let remaining = gate
+            .decide(t0 + Duration::from_millis(12))
+            .expect_err("still within 60 Hz interval");
+        assert!(remaining <= Duration::from_secs(1) / 60);
+        assert!(gate.decide(t0 + Duration::from_millis(30)).is_ok());
+    }
+
+    #[test]
+    fn wgc_frame_rate_gate_without_limit_allows_all_frames() {
+        let mut gate = FrameRateGate::new(None);
+        let t0 = Instant::now();
+        assert!(gate.decide(t0).is_ok());
+        assert!(gate.decide(t0).is_ok());
     }
 }

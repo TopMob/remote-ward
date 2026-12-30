@@ -304,14 +304,14 @@ mod tests {
         assert_eq!(map.len(), MAX_HOSTS_PER_IP);
 
         let large = HostBeacon {
-            server_name: "h".repeat(1200),
+            server_name: "😀".repeat(128),
             host_ip: "192.0.2.20".into(),
             control_port: 48001,
             video_port: 48000,
             display_width: 1920,
             display_height: 1080,
             max_fps: 60,
-            gpu_name: "g".repeat(200),
+            gpu_name: "😀".repeat(128),
         };
         let bytes = large.to_bytes().unwrap();
         assert!(bytes.len() > 1024 && bytes.len() <= MAX_BEACON_PACKET_SIZE);

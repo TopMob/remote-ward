@@ -1,13 +1,25 @@
 use super::{Kind, Meta};
 use clipboard_win::{formats::*, is_format_avail, raw, seq_num, Clipboard};
-use std::io::{Read, Write};
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::num::NonZeroU32;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
+use windows::{
+    core::PCWSTR,
+    Win32::{Foundation::HANDLE, Storage::FileSystem::*},
+};
 
 const MIB: usize = 1024 * 1024;
 const WIRE: usize = 20 * MIB;
 const FILE_COUNT: usize = 64;
+const IO_CHUNK: usize = 64 * 1024;
+const DISALLOWED_FILE_ATTRS: u32 = FILE_ATTRIBUTE_DIRECTORY.0
+    | FILE_ATTRIBUTE_REPARSE_POINT.0
+    | FILE_ATTRIBUTE_OFFLINE.0
+    | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
+    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
 
 fn limit(kind: Kind) -> usize {
     match kind {
@@ -44,6 +56,7 @@ pub(super) fn pack(kind: Kind, raw: Vec<u8>, id: u64, base: u64) -> Option<(Meta
             .and_then(|mut codec| codec.compress_to_buffer(&raw, &mut compressed))
             .is_ok()
         {
+            compressed.shrink_to_fit();
             compressed
         } else {
             raw
@@ -53,6 +66,165 @@ pub(super) fn pack(kind: Kind, raw: Vec<u8>, id: u64, base: u64) -> Option<(Meta
     };
     meta.size = bytes.len() as u32;
     allowed(meta, true).then_some((meta, bytes))
+}
+
+struct BoundedWriter {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for BoundedWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.limit.saturating_sub(self.bytes.len()) {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct StreamPacker {
+    raw_len: usize,
+    crc: crc32fast::Hasher,
+    hash: blake3::Hasher,
+    raw_backup: Option<Vec<u8>>,
+    encoder: Option<zstd::stream::write::Encoder<'static, BoundedWriter>>,
+    max_raw: usize,
+    max_wire: usize,
+}
+
+impl StreamPacker {
+    fn new(max_raw: usize, max_wire: usize) -> Option<Self> {
+        let writer = BoundedWriter {
+            bytes: Vec::new(),
+            limit: max_wire,
+        };
+        let encoder = zstd::stream::write::Encoder::new(writer, 1).ok()?;
+        Some(Self {
+            raw_len: 0,
+            crc: crc32fast::Hasher::new(),
+            hash: blake3::Hasher::new(),
+            raw_backup: Some(Vec::new()),
+            encoder: Some(encoder),
+            max_raw,
+            max_wire,
+        })
+    }
+
+    fn feed(&mut self, chunk: &[u8]) -> Option<()> {
+        let next = self.raw_len.checked_add(chunk.len())?;
+        if next > self.max_raw {
+            return None;
+        }
+        self.raw_len = next;
+        self.crc.update(chunk);
+        self.hash.update(chunk);
+        if let Some(backup) = &mut self.raw_backup {
+            if next <= self.max_wire {
+                backup.extend_from_slice(chunk);
+            } else {
+                self.raw_backup = None;
+            }
+        }
+        if let Some(encoder) = &mut self.encoder {
+            if encoder.write_all(chunk).is_err() {
+                self.encoder = None;
+                self.raw_backup.as_ref()?;
+            }
+        }
+        Some(())
+    }
+
+    fn finish(self, kind: Kind, id: u64, base: u64) -> Option<(Meta, Vec<u8>, blake3::Hash)> {
+        if self.raw_len == 0 {
+            return None;
+        }
+        let crc = self.crc.finalize();
+        let hash = self.hash.finalize();
+        let bytes = if self.raw_len >= 4096 {
+            let compressed = self
+                .encoder
+                .and_then(|encoder| encoder.finish().ok())
+                .map(|writer| writer.bytes)
+                .filter(|bytes| bytes.len() <= self.raw_len * 95 / 100);
+            if let Some(mut compressed) = compressed {
+                compressed.shrink_to_fit();
+                compressed
+            } else {
+                self.raw_backup?
+            }
+        } else {
+            self.raw_backup?
+        };
+        let meta = Meta {
+            id,
+            base,
+            kind,
+            raw: self.raw_len as u32,
+            size: bytes.len() as u32,
+            crc,
+        };
+        allowed(meta, true).then_some((meta, bytes, hash))
+    }
+}
+
+pub(super) fn pack_files(
+    paths: Vec<PathBuf>,
+    valid: &impl Fn() -> bool,
+) -> Option<(Meta, Vec<u8>, blake3::Hash)> {
+    if !(1..=FILE_COUNT).contains(&paths.len()) || !valid() {
+        return None;
+    }
+    let mut packer = StreamPacker::new(limit(Kind::Files), WIRE)?;
+    let mut seen_names = HashSet::new();
+    let mut buf = vec![0u8; IO_CHUNK];
+    for path in paths {
+        if !valid() {
+            return None;
+        }
+        let name = path.file_name()?.to_str()?;
+        if !safe_name(name) || !seen_names.insert(name.to_lowercase()) {
+            return None;
+        }
+        let (mut file, _parents) = open_local_file(&path)?;
+        let info = file.metadata().ok()?;
+        let size = usize::try_from(info.len()).ok()?;
+        if !info.is_file()
+            || size > limit(Kind::Files)
+            || packer
+                .raw_len
+                .checked_add(6)?
+                .checked_add(name.len())?
+                .checked_add(size)?
+                > limit(Kind::Files)
+        {
+            return None;
+        }
+        packer.feed(&(name.len() as u16).to_le_bytes())?;
+        packer.feed(&(size as u32).to_le_bytes())?;
+        packer.feed(name.as_bytes())?;
+        let mut remaining = size;
+        while remaining > 0 {
+            if !valid() {
+                return None;
+            }
+            let want = remaining.min(buf.len());
+            let read = file.read(&mut buf[..want]).ok()?;
+            if read == 0 {
+                return None;
+            }
+            packer.feed(&buf[..read])?;
+            remaining -= read;
+        }
+        if file.read(&mut [0]).ok()? != 0 {
+            return None;
+        }
+    }
+    valid().then(|| packer.finish(Kind::Files, 1, 0)).flatten()
 }
 
 pub(super) fn unpack(meta: Meta, bytes: Vec<u8>, files: bool) -> Option<Vec<u8>> {
@@ -65,6 +237,130 @@ pub(super) fn unpack(meta: Meta, bytes: Vec<u8>, files: bool) -> Option<Vec<u8>>
         bytes
     };
     (raw.len() == meta.raw as usize && crc32fast::hash(&raw) == meta.crc).then_some(raw)
+}
+
+fn read_exact_bounded<R: Read>(
+    reader: &mut R,
+    dst: &mut [u8],
+    raw_len: &mut usize,
+    raw_limit: usize,
+    crc: &mut crc32fast::Hasher,
+    hash: &mut blake3::Hasher,
+) -> Option<()> {
+    let mut filled = 0;
+    while filled < dst.len() {
+        let n = reader.read(&mut dst[filled..]).ok()?;
+        if n == 0 {
+            return None;
+        }
+        *raw_len = raw_len.checked_add(n)?;
+        if *raw_len > raw_limit {
+            return None;
+        }
+        crc.update(&dst[filled..filled + n]);
+        hash.update(&dst[filled..filled + n]);
+        filled += n;
+    }
+    Some(())
+}
+
+pub(super) fn unpack_and_stage(
+    meta: Meta,
+    bytes: Vec<u8>,
+    files_enabled: bool,
+    valid: &impl Fn() -> bool,
+) -> Option<(tempfile::TempDir, Vec<String>, blake3::Hash)> {
+    if meta.kind != Kind::Files
+        || !allowed(meta, files_enabled)
+        || bytes.len() != meta.size as usize
+        || !valid()
+    {
+        return None;
+    }
+    let raw_limit = meta.raw as usize;
+    if meta.size < meta.raw {
+        let mut decoder = zstd::stream::read::Decoder::new(&bytes[..]).ok()?;
+        stage_reader(&mut decoder, raw_limit, meta.crc, valid)
+    } else {
+        let mut cursor = &bytes[..];
+        stage_reader(&mut cursor, raw_limit, meta.crc, valid)
+    }
+}
+
+fn stage_reader<R: Read>(
+    reader: &mut R,
+    raw_limit: usize,
+    expected_crc: u32,
+    valid: &impl Fn() -> bool,
+) -> Option<(tempfile::TempDir, Vec<String>, blake3::Hash)> {
+    let dir = tempfile::Builder::new()
+        .prefix("remote-ward-")
+        .tempdir()
+        .ok()?;
+    let mut files = Vec::new();
+    let mut seen_names = HashSet::new();
+    let mut raw_len = 0usize;
+    let mut crc = crc32fast::Hasher::new();
+    let mut hash = blake3::Hasher::new();
+    let mut buf = vec![0u8; IO_CHUNK];
+    while raw_len < raw_limit {
+        if !valid() || files.len() >= FILE_COUNT {
+            return None;
+        }
+        let mut header = [0u8; 6];
+        read_exact_bounded(
+            reader,
+            &mut header,
+            &mut raw_len,
+            raw_limit,
+            &mut crc,
+            &mut hash,
+        )?;
+        let len = u16::from_le_bytes([header[0], header[1]]) as usize;
+        let size = u32::from_le_bytes([header[2], header[3], header[4], header[5]]) as usize;
+        if len == 0 || len > 1020 || len > raw_limit - raw_len || size > raw_limit - raw_len {
+            return None;
+        }
+        let mut name_bytes = vec![0u8; len];
+        read_exact_bounded(
+            reader,
+            &mut name_bytes,
+            &mut raw_len,
+            raw_limit,
+            &mut crc,
+            &mut hash,
+        )?;
+        let name = std::str::from_utf8(&name_bytes).ok()?;
+        if !safe_name(name) || !seen_names.insert(name.to_lowercase()) {
+            return None;
+        }
+        let path = dir.path().join(name);
+        let mut file = File::create_new(&path).ok()?;
+        let mut remaining = size;
+        while remaining > 0 {
+            if !valid() {
+                return None;
+            }
+            let want = remaining.min(buf.len());
+            read_exact_bounded(
+                reader,
+                &mut buf[..want],
+                &mut raw_len,
+                raw_limit,
+                &mut crc,
+                &mut hash,
+            )?;
+            file.write_all(&buf[..want]).ok()?;
+            remaining -= want;
+        }
+        files.push(path.to_str()?.to_owned());
+    }
+    let mut extra = [0u8; 1];
+    if reader.read(&mut extra).ok()? != 0 {
+        return None;
+    }
+    (raw_len == raw_limit && crc.finalize() == expected_crc && !files.is_empty() && valid())
+        .then_some((dir, files, hash.finalize()))
 }
 
 fn dib_len(data: &[u8], kind: Kind) -> Option<usize> {
@@ -83,22 +379,32 @@ fn dib_len(data: &[u8], kind: Kind) -> Option<usize> {
     let height = (dword(8) as i32).unsigned_abs() as usize;
     let depth = u16::from_le_bytes([data[14], data[15]]) as usize;
     let format = dword(16);
+    let clr_used = dword(32) as usize;
     if !(1..=32768).contains(&width)
         || !(1..=32768).contains(&height)
         || data[12..14] != [1, 0]
         || !matches!(depth, 24 | 32)
         || !(format == 0 || format == 3 && depth == 32)
-        || dword(32) != 0
+        || clr_used > 256
         || (header >= 108 && matches!(dword(56), 0x4c494e4b | 0x4d424544))
         || (header == 124 && (dword(112) != 0 || dword(116) != 0))
     {
         return None;
     }
-    let pixels = (width * depth).div_ceil(32) * 4 * height;
+    let pixels = width
+        .checked_mul(depth)?
+        .div_ceil(32)
+        .checked_mul(4)?
+        .checked_mul(height)?;
     if dword(20) != 0 && dword(20) as usize != pixels {
         return None;
     }
-    let size = header + if header == 40 && format == 3 { 12 } else { 0 } + pixels;
+    let masks = if header == 40 && format == 3 { 12 } else { 0 };
+    let palette = clr_used.checked_mul(4)?;
+    let size = header
+        .checked_add(masks)?
+        .checked_add(palette)?
+        .checked_add(pixels)?;
     (size <= data.len()).then_some(size)
 }
 
@@ -113,9 +419,13 @@ pub(crate) fn safe_name(name: &str) -> bool {
         && name.encode_utf16().count() <= 255
         && !name.ends_with(['.', ' '])
         && !name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
-        && !name
-            .chars()
-            .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        && !name.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
         && !matches!(
             stem.as_str(),
             "CON" | "PRN" | "NUL" | "AUX" | "CONIN$" | "CONOUT$"
@@ -126,29 +436,81 @@ pub(crate) fn safe_name(name: &str) -> bool {
         })
 }
 
-fn local_file(path: &Path) -> bool {
-    let Some(Component::Prefix(prefix)) = path.components().next() else {
-        return false;
-    };
-    path.is_absolute()
-        && matches!(prefix.kind(), Prefix::Disk(_))
-        && path.ancestors().all(|p| {
-            p.symlink_metadata()
-                .is_ok_and(|m| m.file_attributes() & 0x400 == 0)
-        })
+fn drive_type_allowed(drive: u32) -> bool {
+    matches!(drive, 2 | 3 | 6)
 }
 
+fn file_attrs_allowed(attrs: u32) -> bool {
+    attrs & DISALLOWED_FILE_ATTRS == 0
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+fn open_directory_handle(path: &Path) -> Option<File> {
+    let dir = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode(3)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: dir owns a live handle and info is writable for the call.
+    unsafe { GetFileInformationByHandle(HANDLE(dir.as_raw_handle()), &mut info) }.ok()?;
+    (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+        && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
+        .then_some(dir)
+}
+
+fn open_local_file(path: &Path) -> Option<(File, Vec<File>)> {
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
+    };
+    if !path.is_absolute() || !matches!(prefix.kind(), Prefix::Disk(_)) {
+        return None;
+    }
+    let parent = path.parent()?;
+    let ancestors: Vec<_> = parent.ancestors().collect();
+    let root = ancestors.last()?;
+    let root_wide = wide_path(root);
+    // SAFETY: root_wide is NUL-terminated and lives throughout the call.
+    let drive = unsafe { GetDriveTypeW(PCWSTR(root_wide.as_ptr())) };
+    if !drive_type_allowed(drive) {
+        return None;
+    }
+    let mut parents = Vec::with_capacity(ancestors.len());
+    for ancestor in ancestors.into_iter().rev() {
+        parents.push(open_directory_handle(ancestor)?);
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file owns a live handle and info is writable for the call.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+    if !file_attrs_allowed(info.dwFileAttributes) {
+        return None;
+    }
+    Some((file, parents))
+}
+
+#[cfg(test)]
 fn collect(paths: Vec<PathBuf>) -> Option<Vec<u8>> {
     if !(1..=FILE_COUNT).contains(&paths.len()) {
         return None;
     }
     let mut bytes = Vec::new();
+    let mut seen_names = HashSet::new();
     for path in paths {
         let name = path.file_name()?.to_str()?;
-        if !safe_name(name) || !local_file(&path) {
+        if !safe_name(name) || !seen_names.insert(name.to_lowercase()) {
             return None;
         }
-        let mut file = std::fs::File::open(&path).ok()?;
+        let (mut file, _parents) = open_local_file(&path)?;
         let info = file.metadata().ok()?;
         let size = usize::try_from(info.len()).ok()?;
         if !info.is_file()
@@ -170,29 +532,11 @@ fn collect(paths: Vec<PathBuf>) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn stage(mut bytes: &[u8]) -> Option<(tempfile::TempDir, Vec<String>)> {
-    let dir = tempfile::Builder::new()
-        .prefix("remote-ward-")
-        .tempdir()
-        .ok()?;
-    let mut files = Vec::new();
-    while !bytes.is_empty() {
-        if files.len() >= FILE_COUNT {
-            return None;
-        }
-        let header = bytes.split_off(..6)?;
-        let len = u16::from_le_bytes(header[..2].try_into().ok()?) as usize;
-        let size = u32::from_le_bytes(header[2..].try_into().ok()?) as usize;
-        let name = std::str::from_utf8(bytes.split_off(..len)?).ok()?;
-        if !safe_name(name) {
-            return None;
-        }
-        let path = dir.path().join(name);
-        let mut file = std::fs::File::create_new(&path).ok()?;
-        file.write_all(bytes.split_off(..size)?).ok()?;
-        files.push(path.to_str()?.to_owned());
-    }
-    (!files.is_empty()).then_some((dir, files))
+#[cfg(test)]
+fn stage(bytes: &[u8]) -> Option<(tempfile::TempDir, Vec<String>)> {
+    let mut cursor = bytes;
+    let crc = crc32fast::hash(bytes);
+    stage_reader(&mut cursor, bytes.len(), crc, &|| true).map(|(dir, files, _)| (dir, files))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -223,10 +567,10 @@ impl Marker {
     }
 }
 
+#[cfg(test)]
 pub(super) enum Snapshot {
     Own,
     Copy(Kind, Vec<u8>),
-    Unsupported,
 }
 
 struct PrivacyFormats {
@@ -265,18 +609,33 @@ impl PrivacyFormats {
     }
 }
 
-pub(super) fn snapshot(
+pub(super) enum ReadOutcome {
+    Busy,
+    Own,
+    Unsupported,
+    Files(Vec<PathBuf>),
+    Bytes(Kind, Vec<u8>),
+}
+
+pub(super) enum StagedPayload {
+    Files(tempfile::TempDir, Vec<String>),
+    Bytes(Kind, Vec<u8>),
+}
+
+pub(super) fn snapshot_item(
     expected: NonZeroU32,
     files: bool,
     marker: Option<Marker>,
-) -> Option<Snapshot> {
+) -> Option<ReadOutcome> {
     let formats = PrivacyFormats::registered();
-    let guard = Clipboard::new_attempts(5).ok()?;
+    let Ok(guard) = Clipboard::new_attempts(5) else {
+        return Some(ReadOutcome::Busy);
+    };
     if seq_num() != Some(expected) {
         return None;
     }
     if marker.is_some_and(Marker::matches) {
-        return Some(Snapshot::Own);
+        return Some(ReadOutcome::Own);
     }
     if !formats.is_some_and(|formats| {
         formats.permits_copy(is_format_avail, |id| {
@@ -284,69 +643,64 @@ pub(super) fn snapshot(
             (raw::get(id, &mut value).ok()? == value.len()).then(|| u32::from_le_bytes(value))
         })
     }) {
-        return Some(Snapshot::Unsupported);
+        return Some(ReadOutcome::Unsupported);
     }
-    Some(match read(guard, files) {
-        Some((kind, bytes)) => Snapshot::Copy(kind, bytes),
-        None => Snapshot::Unsupported,
-    })
+    Some(read_item(guard, files))
 }
 
-fn read(guard: Clipboard, files: bool) -> Option<(Kind, Vec<u8>)> {
+fn read_item(guard: Clipboard, files: bool) -> ReadOutcome {
     let bounded = |fmt, max| clipboard_win::size(fmt).is_some_and(|n| n.get() <= max);
     if is_format_avail(CF_HDROP) {
         if !files || !bounded(CF_HDROP, MIB) {
-            return None;
+            return ReadOutcome::Unsupported;
         }
-        let paths = clipboard_win::get::<Vec<PathBuf>, _>(FileList).ok()?;
+        let Ok(paths) = clipboard_win::get::<Vec<PathBuf>, _>(FileList) else {
+            return ReadOutcome::Unsupported;
+        };
         drop(guard);
-        return Some((Kind::Files, collect(paths)?));
+        return ReadOutcome::Files(paths);
     }
     for (fmt, kind) in [(CF_DIBV5, Kind::DibV5), (CF_DIB, Kind::Dib)] {
         if is_format_avail(fmt) && bounded(fmt, limit(kind)) {
             if let Ok(mut data) = clipboard_win::get::<Vec<u8>, _>(RawData(fmt)) {
                 if let Some(size) = dib_len(&data, kind) {
                     data.truncate(size);
-                    return Some((kind, data));
+                    return ReadOutcome::Bytes(kind, data);
                 }
             }
         }
     }
     if is_format_avail(CF_UNICODETEXT) && bounded(CF_UNICODETEXT, 2 * MIB + 16) {
-        let text = clipboard_win::get::<String, _>(Unicode).ok()?;
-        return Some((Kind::Text, text.into_bytes()));
+        if let Ok(text) = clipboard_win::get::<String, _>(Unicode) {
+            return ReadOutcome::Bytes(Kind::Text, text.into_bytes());
+        }
     }
-    None
+    ReadOutcome::Unsupported
 }
 
-pub(super) fn publish(
-    kind: Kind,
-    raw: &[u8],
+pub(super) fn publish_prepared(
+    payload: StagedPayload,
     expected: Option<NonZeroU32>,
     valid: impl Fn() -> bool,
 ) -> Option<(NonZeroU32, Option<Marker>)> {
     if !valid() {
         return None;
     }
-    let staged = if kind == Kind::Files {
-        Some(stage(raw)?)
-    } else {
-        None
-    };
     let guard = Clipboard::new_attempts(10).ok()?;
     if !valid() || seq_num() != expected {
         return None;
     }
-    match kind {
-        Kind::Text => {
-            let text = std::str::from_utf8(raw).ok()?;
+    let staged_dir = match payload {
+        StagedPayload::Bytes(Kind::Text, raw) => {
+            let text = std::str::from_utf8(&raw).ok()?;
             if text.contains('\0') {
                 return None;
             }
             clipboard_win::set(Unicode, text).ok()?;
+            None
         }
-        Kind::Dib | Kind::DibV5 => {
-            if dib_len(raw, kind)? != raw.len() {
+        StagedPayload::Bytes(kind @ (Kind::Dib | Kind::DibV5), raw) => {
+            if dib_len(&raw, kind)? != raw.len() {
                 return None;
             }
             raw::set(
@@ -355,61 +709,81 @@ pub(super) fn publish(
                 } else {
                     CF_DIB
                 },
-                raw,
+                &raw,
             )
             .ok()?;
+            None
         }
-        Kind::Files => {
-            raw::set_file_list_with(&staged.as_ref()?.1, clipboard_win::options::DoClear).ok()?;
+        StagedPayload::Bytes(Kind::Files, _) => return None,
+        StagedPayload::Files(dir, paths) => {
+            raw::set_file_list_with(&paths, clipboard_win::options::DoClear).ok()?;
+            Some(dir)
         }
-    }
+    };
     let marker = Marker::write();
     let seq = seq_num()?;
     drop(guard);
-    if let Some((dir, _)) = staged {
+    if let Some(dir) = staged_dir {
         keep_until_replaced(dir, seq);
     }
     Some((seq, marker))
 }
 
 struct StagedFiles {
+    id: u64,
     dir: tempfile::TempDir,
     seq: NonZeroU32,
 }
 
 fn keep_until_replaced(dir: tempfile::TempDir, seq: NonZeroU32) {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     static ACTIVE: parking_lot::Mutex<Option<StagedFiles>> = parking_lot::Mutex::new(None);
+    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut current = ACTIVE.lock();
     let running = current.is_some();
-    *current = Some(StagedFiles { dir, seq });
+    *current = Some(StagedFiles { id, dir, seq });
+    drop(current);
     if !running {
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("clipboard-cleanup".into())
             .spawn(|| loop {
                 std::thread::sleep(std::time::Duration::from_secs(2));
-                let mut active = ACTIVE.lock();
-                let Some(files) = active.as_mut() else { break };
-                if seq_num() == Some(files.seq) {
+                let (id, dir_path, seq) = {
+                    let active = ACTIVE.lock();
+                    let Some(files) = active.as_ref() else {
+                        break;
+                    };
+                    (files.id, files.dir.path().to_owned(), files.seq)
+                };
+                if seq_num() == Some(seq) {
                     continue;
                 }
                 let Ok(guard) = Clipboard::new() else {
                     continue;
                 };
-                if is_format_avail(CF_HDROP)
+                let still_ours = is_format_avail(CF_HDROP)
                     && clipboard_win::size(CF_HDROP).is_some_and(|n| n.get() <= MIB)
-                    && clipboard_win::get::<Vec<PathBuf>, _>(FileList).is_ok_and(|paths| {
-                        paths.iter().any(|path| path.starts_with(files.dir.path()))
-                    })
-                {
-                    if let Some(seq) = seq_num() {
-                        files.seq = seq;
-                    }
+                    && clipboard_win::get::<Vec<PathBuf>, _>(FileList)
+                        .is_ok_and(|paths| paths.iter().any(|path| path.starts_with(&dir_path)));
+                let refreshed_seq = still_ours.then(seq_num).flatten();
+                drop(guard);
+                let mut active = ACTIVE.lock();
+                let Some(files) = active.as_mut() else {
+                    break;
+                };
+                if files.id != id {
                     continue;
                 }
-                drop(guard);
-                active.take();
-                break;
+                if let Some(new_seq) = refreshed_seq {
+                    files.seq = new_seq;
+                } else if !still_ours {
+                    active.take();
+                    break;
+                }
             });
+        if let Err(err) = spawned {
+            tracing::warn!(error = %err, "Failed to start clipboard cleanup thread");
+        }
     }
 }
 
@@ -533,5 +907,128 @@ mod tests {
             std::fs::read(&path).unwrap()
         );
         assert!(collect(vec![src.path().to_owned()]).is_none());
+    }
+
+    #[test]
+    fn dib_with_optional_palette_validates_bounds() {
+        for (kind, header, format, depth) in [
+            (Kind::Dib, 40u32, 0u32, 24u16),
+            (Kind::Dib, 40, 0, 32),
+            (Kind::Dib, 40, 3, 32),
+            (Kind::DibV5, 124, 0, 32),
+            (Kind::DibV5, 124, 3, 32),
+        ] {
+            let masks = if header == 40 && format == 3 { 12 } else { 0 };
+            let pixels = (8usize * usize::from(depth)).div_ceil(32) * 4 * 4;
+            for clr_used in [0u32, 16, 256] {
+                let palette = clr_used as usize * 4;
+                let total = header as usize + masks + palette + pixels;
+                let mut data = vec![0u8; total];
+                data[..4].copy_from_slice(&header.to_le_bytes());
+                data[4..8].copy_from_slice(&8i32.to_le_bytes());
+                data[8..12].copy_from_slice(&(-4i32).to_le_bytes());
+                data[12..14].copy_from_slice(&1u16.to_le_bytes());
+                data[14..16].copy_from_slice(&depth.to_le_bytes());
+                data[16..20].copy_from_slice(&format.to_le_bytes());
+                data[20..24].copy_from_slice(&(pixels as u32).to_le_bytes());
+                data[32..36].copy_from_slice(&clr_used.to_le_bytes());
+                assert_eq!(dib_len(&data, kind), Some(total));
+                let mut truncated = data.clone();
+                truncated.pop();
+                assert!(dib_len(&truncated, kind).is_none());
+                data[32..36].copy_from_slice(&257u32.to_le_bytes());
+                assert!(dib_len(&data, kind).is_none());
+                data[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+                assert!(dib_len(&data, kind).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_names_bidi_marks_and_remote_drives_are_rejected() {
+        for name in [
+            "a\u{200e}b.txt",
+            "a\u{200f}b.txt",
+            "a\u{061c}b.txt",
+            "a\u{202e}txt.exe",
+            "a\u{2066}b.txt",
+        ] {
+            assert!(!safe_name(name));
+        }
+        assert!(drive_type_allowed(2));
+        assert!(drive_type_allowed(3));
+        assert!(drive_type_allowed(6));
+        assert!(!drive_type_allowed(0));
+        assert!(!drive_type_allowed(1));
+        assert!(!drive_type_allowed(4));
+        assert!(!drive_type_allowed(5));
+        assert!(!file_attrs_allowed(FILE_ATTRIBUTE_OFFLINE.0));
+        assert!(!file_attrs_allowed(FILE_ATTRIBUTE_REPARSE_POINT.0));
+        assert!(!file_attrs_allowed(FILE_ATTRIBUTE_RECALL_ON_OPEN.0));
+        assert!(!file_attrs_allowed(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0));
+        assert!(file_attrs_allowed(FILE_ATTRIBUTE_ARCHIVE.0));
+
+        let d1 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+        let f1 = d1.path().join("Report.txt");
+        let f2 = d2.path().join("report.txt");
+        std::fs::write(&f1, b"one").unwrap();
+        std::fs::write(&f2, b"two").unwrap();
+        assert!(collect(vec![f1.clone(), f2.clone()]).is_none());
+        assert!(pack_files(vec![f1, f2], &|| true).is_none());
+
+        let mut dup_blob = Vec::new();
+        for name in ["dup.txt", "DUP.TXT"] {
+            dup_blob.extend((name.len() as u16).to_le_bytes());
+            dup_blob.extend(1u32.to_le_bytes());
+            dup_blob.extend_from_slice(name.as_bytes());
+            dup_blob.push(b'x');
+        }
+        assert!(stage(&dup_blob).is_none());
+    }
+
+    #[test]
+    fn streaming_file_pack_and_stage_roundtrip_and_cancel() {
+        let src = tempfile::tempdir().unwrap();
+        let large = src.path().join("large.bin");
+        let small = src.path().join("small.txt");
+        std::fs::write(&large, vec![7u8; WIRE + 1024]).unwrap();
+        std::fs::write(&small, b"hello").unwrap();
+        let (meta, wire, hash) = pack_files(vec![large.clone(), small.clone()], &|| true).unwrap();
+        assert!(meta.size < 16 * 1024);
+        assert!(wire.capacity() <= 16 * 1024);
+        assert!(meta.raw as usize > WIRE);
+        let raw_ref = unpack(meta, wire.clone(), true).unwrap();
+        assert_eq!(blake3::hash(&raw_ref), hash);
+
+        let (dir, files, staged_hash) =
+            unpack_and_stage(meta, wire.clone(), true, &|| true).unwrap();
+        assert_eq!(staged_hash, hash);
+        assert_eq!(files.len(), 2);
+        assert_eq!(Path::new(&files[0]).parent(), Some(dir.path()));
+        assert_eq!(
+            std::fs::read(&files[0]).unwrap(),
+            std::fs::read(&large).unwrap()
+        );
+        assert_eq!(std::fs::read(&files[1]).unwrap(), b"hello");
+
+        assert!(pack_files(vec![large.clone()], &|| false).is_none());
+        assert!(unpack_and_stage(meta, wire.clone(), true, &|| false).is_none());
+        assert!(unpack_and_stage(meta, wire, false, &|| true).is_none());
+
+        let incompressible = src.path().join("noise.bin");
+        let mut noise = vec![0u8; WIRE + 4096];
+        getrandom::getrandom(&mut noise).unwrap();
+        std::fs::write(&incompressible, &noise).unwrap();
+        assert!(pack_files(vec![incompressible], &|| true).is_none());
+
+        let tiny = src.path().join("tiny.txt");
+        std::fs::write(&tiny, b"abc").unwrap();
+        let (meta, wire, tiny_hash) = pack_files(vec![tiny], &|| true).unwrap();
+        assert_eq!(meta.size, meta.raw);
+        let (dir, files, staged_hash) = unpack_and_stage(meta, wire, true, &|| true).unwrap();
+        assert_eq!(staged_hash, tiny_hash);
+        assert_eq!(std::fs::read(&files[0]).unwrap(), b"abc");
+        assert!(Path::new(&files[0]).starts_with(dir.path()));
     }
 }

@@ -9,6 +9,7 @@ pub(super) struct Outgoing {
     pub meta: Meta,
     bytes: Vec<u8>,
     sent: Vec<Option<Instant>>,
+    retries: Vec<u8>,
     next: usize,
     mask: u64,
     pub progress: Instant,
@@ -18,9 +19,11 @@ pub(super) struct Outgoing {
 
 impl Outgoing {
     pub fn new(meta: Meta, bytes: Vec<u8>, now: Instant) -> Self {
+        let chunks = bytes.len().div_ceil(CHUNK);
         Self {
             meta,
-            sent: vec![None; bytes.len().div_ceil(CHUNK)],
+            sent: vec![None; chunks],
+            retries: vec![0; chunks],
             bytes,
             next: 0,
             mask: 0,
@@ -30,10 +33,13 @@ impl Outgoing {
         }
     }
     pub fn percent(&self) -> u32 {
-        (self.next * 100 / self.sent.len()) as u32
+        if self.sent.is_empty() {
+            return 0;
+        }
+        (self.next.min(self.sent.len()) * 100 / self.sent.len()) as u32
     }
     pub fn ack(&mut self, next: usize, mask: u64, now: Instant) {
-        if next < self.next || next >= self.sent.len() {
+        if next < self.next || next > self.sent.len() {
             return;
         }
         if next > self.next {
@@ -41,10 +47,14 @@ impl Outgoing {
             self.next = next;
             self.progress = now;
         }
-        self.mask |= mask & !1;
+        if next == self.sent.len() {
+            self.mask = 0;
+        } else {
+            self.mask |= mask & !1;
+        }
     }
     pub fn burst(&mut self, now: Instant, kbps: u32, congested: bool, send: &impl Fn(Packet)) {
-        if now < self.pace {
+        if kbps == 0 || self.next >= self.sent.len() || now < self.pace {
             return;
         }
         let slow = congested
@@ -53,18 +63,22 @@ impl Outgoing {
                 .is_some_and(|at| now.duration_since(at) < Duration::from_secs(1));
         let rate = if slow { kbps.min(1000) } else { kbps };
         let interval = Duration::from_micros((WIRE_BITS * 1000).div_ceil(u64::from(rate.max(1))));
-        self.pace = self
-            .pace
-            .max(now - interval.min(Duration::from_millis(4)) * 3);
+        let floor = now
+            .checked_sub(interval.min(Duration::from_millis(4)) * 3)
+            .unwrap_or(now);
+        self.pace = self.pace.max(floor);
         let mut budget = if slow { 1 } else { 4 };
         for i in self.next..self.sent.len().min(self.next + WINDOW) {
             if self.mask & (1 << (i - self.next)) != 0 {
                 continue;
             }
             if let Some(at) = self.sent[i] {
-                if now.duration_since(at) < Duration::from_millis(if slow { 350 } else { 130 }) {
+                let base = if slow { 350u64 } else { 130 };
+                let rto = Duration::from_millis((base << self.retries[i].min(4)).min(2_000));
+                if now.duration_since(at) < rto {
                     continue;
                 }
+                self.retries[i] = self.retries[i].saturating_add(1);
                 self.last_loss = Some(now);
             }
             self.sent[i] = Some(now);
@@ -102,14 +116,20 @@ impl Incoming {
         }
     }
     pub fn percent(&self) -> u32 {
-        (self.next * 100 / (self.meta.size as usize).div_ceil(CHUNK)) as u32
+        let chunks = (self.meta.size as usize).div_ceil(CHUNK);
+        if chunks == 0 {
+            return 0;
+        }
+        (self.next.min(chunks) * 100 / chunks) as u32
     }
     pub fn push(&mut self, index: usize, bytes: &[u8], now: Instant) -> bool {
         if index < self.next || index >= self.next + WINDOW {
             return false;
         }
         let total = self.meta.size as usize;
-        let start = index * CHUNK;
+        let Some(start) = index.checked_mul(CHUNK) else {
+            return false;
+        };
         let bit = 1 << (index - self.next);
         if self.mask & bit != 0 || start >= total || bytes.len() != CHUNK.min(total - start) {
             return false;
@@ -314,6 +334,120 @@ mod tests {
         }
         assert!(done);
         assert_eq!(rx.bytes, bytes);
+    }
+
+    #[test]
+    fn ack_at_end_stops_retransmits_and_rto_backs_off() {
+        let now = Instant::now();
+        let bytes = vec![5u8; CHUNK * 2 + 17];
+        let meta = Meta {
+            id: 2,
+            base: 0,
+            size: bytes.len() as u32,
+            raw: bytes.len() as u32,
+            crc: 0,
+            kind: Kind::Text,
+        };
+        let mut tx = Outgoing::new(meta, bytes, now);
+        let sent = RefCell::new(Vec::new());
+        tx.burst(now, 0, false, &|p| sent.borrow_mut().push(p));
+        assert!(sent.borrow().is_empty());
+
+        tx.burst(now, 8000, false, &|p| sent.borrow_mut().push(p));
+        assert_eq!(sent.borrow().len(), 1);
+        sent.borrow_mut().clear();
+
+        let t1 = now + Duration::from_millis(2);
+        tx.burst(t1, 8000, false, &|p| sent.borrow_mut().push(p));
+        assert_eq!(sent.borrow().len(), 1);
+        sent.borrow_mut().clear();
+
+        let t2 = now + Duration::from_millis(4);
+        tx.burst(t2, 8000, false, &|p| sent.borrow_mut().push(p));
+        assert_eq!(sent.borrow().len(), 1);
+        sent.borrow_mut().clear();
+
+        // Acknowledge chunks 1 and 2 via mask so only chunk 0 remains in flight.
+        tx.ack(0, 0b110, t2);
+        tx.burst(now + Duration::from_millis(129), 8000, false, &|p| {
+            sent.borrow_mut().push(p)
+        });
+        assert!(sent.borrow().is_empty());
+
+        let rtx1 = now + Duration::from_millis(131);
+        tx.burst(rtx1, 8000, false, &|p| sent.borrow_mut().push(p));
+        assert_eq!(sent.borrow().len(), 1);
+        assert!(matches!(sent.borrow()[0], Packet::Data { index: 0, .. }));
+        sent.borrow_mut().clear();
+
+        // Second retransmit waits for doubled RTO (260ms, and slow floor is 350ms after loss).
+        tx.burst(rtx1 + Duration::from_millis(699), 8000, false, &|p| {
+            sent.borrow_mut().push(p)
+        });
+        assert!(sent.borrow().is_empty());
+        tx.burst(rtx1 + Duration::from_millis(701), 8000, false, &|p| {
+            sent.borrow_mut().push(p)
+        });
+        assert_eq!(sent.borrow().len(), 1);
+        assert!(matches!(sent.borrow()[0], Packet::Data { index: 0, .. }));
+        sent.borrow_mut().clear();
+
+        let ack_time = rtx1 + Duration::from_millis(750);
+        tx.ack(4, 0, ack_time);
+        assert_eq!(tx.percent(), 0);
+        tx.ack(3, 0, ack_time);
+        assert_eq!(tx.percent(), 100);
+        assert_eq!(tx.progress, ack_time);
+        tx.ack(1, 0, ack_time + Duration::from_secs(1));
+        assert_eq!(tx.percent(), 100);
+        tx.burst(ack_time + Duration::from_secs(5), 8000, false, &|p| {
+            sent.borrow_mut().push(p)
+        });
+        assert!(sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn incoming_boundary_indices_and_high_window_bit() {
+        let now = Instant::now();
+        let total = CHUNK * WINDOW + 11;
+        let meta = Meta {
+            id: 3,
+            base: 0,
+            size: total as u32,
+            raw: total as u32,
+            crc: 0,
+            kind: Kind::Files,
+        };
+        let mut rx = Incoming::new(meta, now);
+        assert!(!rx.push(WINDOW, &[1; CHUNK], now));
+        assert!(!rx.push(WINDOW - 1, &[9; CHUNK], now));
+        assert!(matches!(
+            rx.ack(),
+            Packet::Ack {
+                next: 0,
+                mask,
+                ..
+            } if mask == (1u64 << (WINDOW - 1))
+        ));
+        assert!(!rx.push(WINDOW + 1, &[1; 11], now));
+        for i in 0..WINDOW - 1 {
+            assert!(!rx.push(i, &[i as u8; CHUNK], now));
+        }
+        assert!(matches!(
+            rx.ack(),
+            Packet::Ack {
+                next,
+                mask: 0,
+                ..
+            } if next == WINDOW as u32
+        ));
+        assert!(!rx.push(WINDOW, &[1; 10], now));
+        assert!(!rx.push(WINDOW, &[1; 12], now));
+        assert!(rx.push(WINDOW, &[7; 11], now));
+        assert_eq!(rx.percent(), 100);
+        assert_eq!(rx.bytes.len(), total);
+        assert_eq!(rx.bytes[(WINDOW - 1) * CHUNK], 9);
+        assert_eq!(rx.bytes[WINDOW * CHUNK], 7);
     }
 
     #[test]

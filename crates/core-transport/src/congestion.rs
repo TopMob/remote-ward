@@ -361,6 +361,7 @@ impl CongestionController {
         } else {
             0
         };
+        let previous_divisor = self.capture_divisor;
         if active && raw_loss_rate >= 0.05 {
             self.capture_divisor = (self.capture_divisor * 2).min(4);
             self.clean_capture_reports = 0;
@@ -381,7 +382,10 @@ impl CongestionController {
         }
         if self.previous_backoff {
             self.current_bitrate_kbps = target.max(floor);
-        } else if can_grow && old_bitrate < self.config.max_bitrate_kbps {
+        } else if can_grow
+            && self.capture_divisor == previous_divisor
+            && old_bitrate < self.config.max_bitrate_kbps
+        {
             let step = (self.config.max_bitrate_kbps / 20).clamp(1, 1_000);
             let queue_us = smoothed_rtt.saturating_sub(self.min_rtt_us);
             let increment =
@@ -441,7 +445,12 @@ mod tests {
             assert_eq!(cc.capture_fps(30), 15);
         }
         for fps in [36, 36, 36, 72, 72, 72, 72, 144] {
+            let previous_fps = cc.capture_fps(144);
+            let before = cc.current_bitrate_kbps();
             cc.update_feedback(3000, 0.);
+            if fps > previous_fps {
+                assert_eq!(cc.current_bitrate_kbps(), before);
+            }
             assert_eq!(cc.capture_fps(144), fps);
         }
     }

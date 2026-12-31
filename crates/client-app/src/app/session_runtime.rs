@@ -2067,9 +2067,9 @@ pub(super) async fn spawn_streaming_pipeline(
                         loss_rate,
                     ));
                     probe_sequence += 1;
-                    let limit = adaptive.as_mut().map(|ctl| {
-                        ctl.observe(total_pkts, loss_rate, window.jitter_us.round() as u32)
-                    });
+                    let limit = adaptive
+                        .as_mut()
+                        .map(|ctl| ctl.observe(&network, loss_rate, fresh_rtt));
                     let _ = control_cmd_tx_rx.send(ControlMessage::StreamProbe {
                         session_id,
                         sequence: probe_sequence,

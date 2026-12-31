@@ -59,6 +59,7 @@ const DXGI_POOL_CAPACITY: usize = 4;
 const DXGI_POOL_MAX_LIVE: usize = 8;
 
 mod bitstream;
+mod rate;
 use bitstream::{finish_unit, MAX_UNIT};
 
 struct Request {
@@ -1266,6 +1267,7 @@ impl EncoderFactory for Factory {
                     // SAFETY: The capture device is retained for the life of the worker.
                     let ctx = unsafe { device.GetImmediateContext()? };
                     let mut current = settings;
+                    let mut feedback = rate::RateFeedback::default();
                     let mut rate_retry_after: Option<Instant> = None;
                     for job in requests {
                         if worker_cancel.is_cancelled() {
@@ -1273,33 +1275,39 @@ impl EncoderFactory for Factory {
                         }
                         let mut refresh = job.refresh;
                         let now = Instant::now();
-                        if job.settings.fps != current.fps {
+                        let requested = if job.settings.fps != current.fps {
+                            feedback = rate::RateFeedback::default();
+                            job.settings
+                        } else {
+                            feedback.adjusted(job.settings)
+                        };
+                        if requested.fps != current.fps {
                             // Drop the previous transform before opening a replacement so two
                             // live encoder sessions never overlap in the driver.
                             drop(codec.take());
                             codec = Some(Transform::open(
                                 hardware,
                                 size,
-                                job.settings,
+                                requested,
                                 dxgi,
                                 adapter,
                                 &worker_cancel,
                             )?);
-                            current = job.settings;
+                            current = requested;
                             rate_retry_after = None;
                             refresh = true;
-                        } else if job.settings.bitrate_kbps != current.bitrate_kbps {
+                        } else if requested.bitrate_kbps != current.bitrate_kbps {
                             let rate_ok = codec
                                 .as_ref()
                                 .ok_or(EncodeError::WorkerStopped)?
-                                .rate(job.settings)
+                                .rate(requested)
                                 .is_ok();
                             if rate_ok {
-                                current.bitrate_kbps = job.settings.bitrate_kbps;
+                                current.bitrate_kbps = requested.bitrate_kbps;
                                 rate_retry_after = None;
                             } else if should_reopen_after_rate_error(
                                 current.bitrate_kbps,
-                                job.settings.bitrate_kbps,
+                                requested.bitrate_kbps,
                                 rate_retry_after,
                                 now,
                             ) {
@@ -1307,12 +1315,12 @@ impl EncoderFactory for Factory {
                                 codec = Some(Transform::open(
                                     hardware,
                                     size,
-                                    job.settings,
+                                    requested,
                                     dxgi,
                                     adapter,
                                     &worker_cancel,
                                 )?);
-                                current = job.settings;
+                                current = requested;
                                 rate_retry_after = Some(now + RATE_REOPEN_COOLDOWN);
                                 refresh = true;
                             }
@@ -1361,7 +1369,12 @@ impl EncoderFactory for Factory {
                                 Ok(())
                             });
                         let reply = match frame_result {
-                            Ok((bytes, key)) => Reply::Frame(bytes, key),
+                            Ok((bytes, key)) => {
+                                if hardware && requested.bitrate_kbps == current.bitrate_kbps {
+                                    feedback.observe(Instant::now(), bytes.len(), job.settings);
+                                }
+                                Reply::Frame(bytes, key)
+                            }
                             Err(EncodeError::Busy) => Reply::NeedMoreInput(Vec::new()),
                             Err(e) => return Err(e),
                         };
@@ -1380,6 +1393,8 @@ impl EncoderFactory for Factory {
                                 tracing::info!(
                                     ?mode,
                                     codec = ?current.codec,
+                                    budget_kbps = job.settings.bitrate_kbps,
+                                    encoder_kbps = current.bitrate_kbps,
                                     map_us = p95[0],
                                     copy_us = p95[1],
                                     processing_us = p95[2],

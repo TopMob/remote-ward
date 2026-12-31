@@ -37,6 +37,45 @@ fn annex_b(bytes: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+fn start_code(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    let pos = from + bytes.get(from..)?.windows(3).position(|w| w == [0, 0, 1])?;
+    let extra = usize::from(pos > from && bytes[pos - 1] == 0);
+    Some((pos - extra, pos + 3))
+}
+
+fn is_filler(codec: VideoCodec, nal: &[u8]) -> bool {
+    let rbsp = match (codec, nal) {
+        (VideoCodec::H264, [12, body @ ..]) => body,
+        (VideoCodec::HEVC, [76, tid, body @ ..]) if (1..=7).contains(tid) => body,
+        _ => return false,
+    };
+    matches!(rbsp.split_last(), Some((0x80, padding)) if padding.iter().all(|&b| b == 0xff))
+}
+
+fn strip_filler(codec: VideoCodec, bytes: &mut Vec<u8>) -> Result<()> {
+    let Some((mut start, mut header)) = start_code(bytes, 0) else {
+        return Err(EncodeError::Unsupported("missing MFT NAL"));
+    };
+    let mut write = start;
+    loop {
+        let next = start_code(bytes, header);
+        let end = next.map_or(bytes.len(), |(pos, _)| pos);
+        if !is_filler(codec, &bytes[header..end]) {
+            if write != start {
+                bytes.copy_within(start..end, write);
+            }
+            write += end - start;
+        }
+        let Some(pair) = next else { break };
+        (start, header) = pair;
+    }
+    if write == 0 {
+        return Err(EncodeError::Busy);
+    }
+    bytes.truncate(write);
+    Ok(())
+}
+
 pub(super) fn finish_unit(
     codec: VideoCodec,
     mut bytes: Vec<u8>,
@@ -47,6 +86,7 @@ pub(super) fn finish_unit(
         return Err(EncodeError::Unsupported("invalid MFT frame size"));
     }
     annex_b(&mut bytes)?;
+    strip_filler(codec, &mut bytes)?;
     let mut key = crate::nvenc::has_refresh_headers(codec, &bytes);
     if refresh && !key && !headers.is_empty() {
         if headers.len() > MAX_UNIT - bytes.len() {
@@ -71,6 +111,34 @@ mod tests {
     use VideoCodec::HEVC;
 
     const HEADERS: &[u8] = &[0, 0, 1, 64, 1, 4, 0, 0, 1, 66, 1, 4, 0, 0, 1, 68, 1, 4];
+
+    #[test]
+    fn removes_only_valid_filler_without_touching_slices_or_headers() {
+        for (codec, filler, slice) in [
+            (
+                VideoCodec::H264,
+                &[12, 255, 128][..],
+                &[65, 0, 0, 3, 1, 128][..],
+            ),
+            (HEVC, &[76, 1, 255, 128][..], &[2, 1, 128][..]),
+        ] {
+            let pad = [&[0, 0, 1][..], filler].concat();
+            let picture = [&[0, 0, 0, 1][..], slice].concat();
+            let bad = [&pad[..], &[42]].concat();
+            let mut unit = [&pad[..], &picture, &pad, &bad, &pad].concat();
+            strip_filler(codec, &mut unit).unwrap();
+            assert_eq!(unit, [picture, bad].concat());
+            assert!(matches!(
+                finish_unit(codec, pad, &[], false),
+                Err(EncodeError::Busy)
+            ));
+        }
+        let idr = [0, 0, 0, 1, 38, 1, 128];
+        let sample = [0, 0, 0, 4, 76, 1, 255, 128, 0, 0, 0, 3, 38, 1, 128];
+        let (unit, key) = finish_unit(HEVC, sample.to_vec(), HEADERS, true).unwrap();
+        assert!(key);
+        assert_eq!(unit, [HEADERS, &idr].concat());
+    }
 
     #[test]
     fn hevc_refresh_requires_all_parameter_sets_before_the_first_idr() {

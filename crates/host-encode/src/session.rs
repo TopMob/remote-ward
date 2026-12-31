@@ -49,6 +49,10 @@ pub type Output = Arc<dyn Fn(AccessUnit<'_>) -> bool + Send + Sync>;
 /// A blocking backend owns its resources until encode returns. A backend
 /// with deferred completion must retain its own input until the driver releases it.
 pub trait Encoder<T>: Send {
+    fn can_resume(&self) -> bool {
+        true
+    }
+
     fn adapter_luid(&self) -> Option<i64> {
         None
     }
@@ -95,6 +99,13 @@ pub(crate) struct Session<T> {
 }
 
 impl<T> Session<T> {
+    pub(crate) fn can_resume(&self) -> bool {
+        self.consecutive_busy == 0
+            && self.missed_refresh == 0
+            && self.retry_update.is_none()
+            && self.encoder.can_resume()
+    }
+
     pub fn new(encoder: Box<dyn Encoder<T>>, applied: Settings) -> Self {
         Self {
             encoder,
@@ -315,11 +326,13 @@ mod tests {
                     &sink,
                 )
                 .unwrap();
+            assert_eq!(session.can_resume(), i != 0);
         }
         assert_eq!(*requests.lock().unwrap(), [true, true, true, false]);
         let now = Instant::now();
         let bad = Settings { fps: 90, ..initial };
         session.update(bad, now).unwrap();
+        assert!(!session.can_resume());
         session.update(bad, now + Duration::from_secs(1)).unwrap();
         assert_eq!(session.applied, initial);
         let good = Settings {
@@ -329,6 +342,7 @@ mod tests {
         session.update(good, now + Duration::from_secs(2)).unwrap();
         assert_eq!(*updates.lock().unwrap(), [bad, good]);
         assert_eq!(session.applied, good);
+        assert!(session.can_resume());
     }
 
     #[test]

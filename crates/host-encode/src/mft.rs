@@ -36,7 +36,11 @@ pub enum Factory {
 type Result<T> = std::result::Result<T, EncodeError>;
 
 enum Reply {
-    Frame(Vec<u8>, bool),
+    Frame {
+        bytes: Vec<u8>,
+        key: bool,
+        drained: bool,
+    },
     NeedMoreInput(Vec<u8>),
     Error(EncodeError),
 }
@@ -1009,6 +1013,7 @@ impl Drop for DxgiSurfacePool {
 }
 
 struct Handle {
+    drained: bool,
     adapter: Arc<OnceLock<i64>>,
     cancel: Arc<CancelSignal>,
     done: mpsc::Receiver<()>,
@@ -1373,7 +1378,13 @@ impl EncoderFactory for Factory {
                                 if hardware && requested.bitrate_kbps == current.bitrate_kbps {
                                     feedback.observe(Instant::now(), bytes.len(), job.settings);
                                 }
-                                Reply::Frame(bytes, key)
+                                let drained =
+                                    active.in_flight == 0 && active.ready_outputs.is_empty();
+                                Reply::Frame {
+                                    bytes,
+                                    key,
+                                    drained,
+                                }
                             }
                             Err(EncodeError::Busy) => Reply::NeedMoreInput(Vec::new()),
                             Err(e) => return Err(e),
@@ -1418,6 +1429,7 @@ impl EncoderFactory for Factory {
             })
             .map_err(EncodeError::WorkerStart)?;
         Ok(Box::new(Handle {
+            drained: false,
             adapter,
             cancel,
             done,
@@ -1444,6 +1456,10 @@ impl Handle {
 }
 
 impl Encoder<ID3D11Texture2D> for Handle {
+    fn can_resume(&self) -> bool {
+        self.drained && self.tx.is_some()
+    }
+
     fn adapter_luid(&self) -> Option<i64> {
         self.adapter.get().copied()
     }
@@ -1468,6 +1484,7 @@ impl Encoder<ID3D11Texture2D> for Handle {
         bytes: &mut Vec<u8>,
     ) -> Result<(bool, u64)> {
         let now = Instant::now();
+        self.drained = false;
         let sent = self
             .tx
             .as_ref()
@@ -1489,7 +1506,12 @@ impl Encoder<ID3D11Texture2D> for Handle {
             }
         }
         match self.receive(Duration::from_secs(2))? {
-            Reply::Frame(mut output, key) => {
+            Reply::Frame {
+                bytes: mut output,
+                key,
+                drained,
+            } => {
+                self.drained = drained;
                 std::mem::swap(bytes, &mut output);
                 Ok((key, now.elapsed().as_micros() as u64))
             }
@@ -2274,6 +2296,7 @@ mod tests {
         let (_done_tx, done) = mpsc::sync_channel(1);
         let cancel = Arc::new(CancelSignal::new());
         let mut handle = Handle {
+            drained: false,
             adapter: Arc::default(),
             cancel: Arc::clone(&cancel),
             done,
@@ -2525,6 +2548,7 @@ mod tests {
         thread::sleep(Duration::from_millis(10));
         let started = Instant::now();
         drop(Handle {
+            drained: false,
             adapter: Arc::default(),
             cancel,
             done,
@@ -2744,6 +2768,7 @@ mod tests {
             bitrate_kbps: 10_000,
         };
         let mut handle = Handle {
+            drained: false,
             adapter: Arc::default(),
             cancel: Arc::new(CancelSignal::new()),
             done,

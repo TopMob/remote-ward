@@ -379,6 +379,20 @@ impl Pipeline {
     pub fn codec(&self) -> Option<VideoCodec> {
         self.active.as_ref().map(|(codec, _)| *codec)
     }
+    pub fn resumable_codec(&self) -> Option<VideoCodec> {
+        if self.conversion_failures != 0 {
+            return None;
+        }
+        let (codec, execution) = self.active.as_ref()?;
+        match execution {
+            Execution::Worker(worker, _) | Execution::ScaledWorker(worker, _) => {
+                worker.can_resume().then_some(*codec)
+            }
+            Execution::Direct(session) | Execution::Scaled(session, _) => {
+                session.can_resume().then_some(*codec)
+            }
+        }
+    }
     /// Invalidate registrations and queued surfaces on every device or mode change.
     pub fn bind(&mut self, frame: &CaptureFrame<'_>) -> Result<bool, EncodeError> {
         let changed = self.ensure_source(frame)?;
@@ -993,7 +1007,10 @@ mod cadence_tests {
         assert!(pipeline.has_last_frame());
 
         let (tx, rx) = mpsc::sync_channel(1);
-        let output: Output = Arc::new(move |u| tx.send((u.keyframe, u.bytes.to_vec())).is_ok());
+        let output: Output = Arc::new(move |u| {
+            tx.send((u.session_id, u.keyframe, u.bytes.to_vec()))
+                .is_ok()
+        });
         let info = FrameInfo {
             session_id: 7,
             timestamp_us: 1000,
@@ -1007,7 +1024,8 @@ mod cadence_tests {
         // Re-encode without any new capture callback arriving.
         pipeline.resubmit_last(info, &output).unwrap();
         assert!(pipeline.uses_worker());
-        let (keyframe, bytes) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (session, keyframe, bytes) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(session, 7);
         assert!(keyframe);
         assert_eq!(bytes, vec![0xA5, 0xA5, 0xA5, 0xA5]);
 
@@ -1041,12 +1059,37 @@ mod cadence_tests {
                 &output,
             )
             .unwrap();
-        let (keyframe, bytes) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (session, keyframe, bytes) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(session, 7);
         assert!(!keyframe);
         assert_eq!(bytes, vec![0x3C; 4]);
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while pipeline.resumable_codec().is_none() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(pipeline.resumable_codec(), Some(VideoCodec::H264));
+        let factories = std::mem::take(&mut pipeline.factories);
+        pipeline
+            .resubmit_last(
+                FrameInfo {
+                    session_id: 8,
+                    timestamp_us: 200_000,
+                    refresh: true,
+                    ..info
+                },
+                &output,
+            )
+            .unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (8, true, vec![0x3C; 4])
+        );
+        pipeline.factories = factories;
         let mut stale = pipeline.candidate(StreamSize::Native);
         stale.prepare(info.settings).unwrap();
         pipeline.reset();
+        assert!(pipeline.resumable_codec().is_none());
         pipeline.bind(&frame).unwrap();
         assert!(!pipeline.install(&mut stale));
     }

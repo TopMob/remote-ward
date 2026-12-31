@@ -1,7 +1,8 @@
 use crate::{session::Session, EncodeError, FrameInfo, Output};
+use crossbeam_channel::TryRecvError;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc::{self, Receiver, TryRecvError},
+    mpsc::{self, Receiver},
     Arc, Mutex,
 };
 use std::thread;
@@ -32,9 +33,10 @@ impl Drop for WorkerExitGuard {
 pub(crate) struct Worker<T> {
     submit: Option<crossbeam_channel::Sender<Job<T>>>,
     pending: crossbeam_channel::Receiver<Job<T>>,
-    free: Receiver<T>,
+    free: crossbeam_channel::Receiver<T>,
     spare: Option<T>,
     pending_refresh: bool,
+    resumable: Arc<AtomicBool>,
     live: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<EncodeError>>>,
     generation: crate::Generation,
@@ -46,12 +48,14 @@ impl<T: Send + 'static> Worker<T> {
     pub fn start(session: Session<T>, slots: [T; 2]) -> Result<Self, std::io::Error> {
         let (submit, queue) = crossbeam_channel::bounded::<Job<T>>(1);
         let pending = queue.clone();
-        let (release, free) = mpsc::sync_channel(2);
+        let (release, free) = crossbeam_channel::bounded(slots.len());
         for slot in slots {
             let _ = release.try_send(slot);
         }
         let live = Arc::new(AtomicBool::new(true));
         let running = live.clone();
+        let resumable = Arc::new(AtomicBool::new(session.can_resume()));
+        let ready = resumable.clone();
         let last_error = Arc::new(Mutex::new(None));
         let worker_error = last_error.clone();
         let generation = session.generation.clone();
@@ -74,6 +78,7 @@ impl<T: Send + 'static> Worker<T> {
                         *worker_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
                         break;
                     }
+                    ready.store(session.can_resume(), Ordering::Release);
                     if release.try_send(job.surface).is_err() {
                         break;
                     }
@@ -87,6 +92,7 @@ impl<T: Send + 'static> Worker<T> {
             free,
             spare: None,
             pending_refresh: false,
+            resumable,
             live,
             last_error,
             generation,
@@ -98,6 +104,12 @@ impl<T: Send + 'static> Worker<T> {
     pub fn retire(&self) {
         self.generation.retire();
         self.live.store(false, Ordering::Release);
+    }
+
+    pub fn can_resume(&self) -> bool {
+        self.live.load(Ordering::Acquire)
+            && self.free.is_full()
+            && self.resumable.load(Ordering::Acquire)
     }
 
     fn take_stop_error(&self) -> EncodeError {
@@ -230,6 +242,7 @@ mod tests {
                 .is_ok()
         });
         let timeout = Duration::from_secs(2);
+        assert!(worker.can_resume());
         // A failed conversion must return its slot without waking the encoder.
         assert!(matches!(
             worker.submit(info, output.clone(), |_| Err(EncodeError::DeviceLost)),
@@ -243,6 +256,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(rx.recv_timeout(timeout).unwrap(), 1);
+        assert!(!worker.can_resume());
         worker
             .submit(
                 FrameInfo {

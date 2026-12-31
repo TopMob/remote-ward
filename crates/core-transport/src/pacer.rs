@@ -29,6 +29,19 @@ impl BurstSchedule {
         }
     }
 
+    pub(crate) fn for_rate(mut self, packets: usize, bytes: usize, kbps: u32) -> Self {
+        if kbps == 0 || packets < 2 {
+            return self;
+        }
+        let wire_ns = (bytes as u64).saturating_mul(8_000_000) / u64::from(kbps);
+        let span_ns = wire_ns.min(24_000_000);
+        let bursts = (span_ns / MIN_BURST_INTERVAL_NS as u64).max(1) as usize;
+        self = self.bounded(packets, 1, packets.div_ceil(bursts));
+        let interval = Duration::from_nanos(span_ns / self.burst_count as u64);
+        self.burst_interval = self.burst_interval.max(interval);
+        self
+    }
+
     pub fn next(&self, sent: usize, elapsed: Duration, bounded: bool) -> Duration {
         let nominal = self.deadline_offset(sent / self.burst_size);
         if bounded {
@@ -142,6 +155,23 @@ impl PacketPacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wire_budget_spreads_high_fps_bursts_without_unbounded_keyframe_wait() {
+        let base = PacketPacer::default()
+            .calculate_burst_schedule(64, 144)
+            .bounded(64, 1300, usize::MAX);
+        let slow = base.for_rate(64, 80_000, 32_000);
+        let fast = base.for_rate(64, 80_000, 100_000);
+        assert!(slow.deadline_offset(slow.burst_count - 1) >= Duration::from_millis(18));
+        assert!(fast.deadline_offset(fast.burst_count - 1) <= Duration::from_millis(7));
+        let low_fps = PacketPacer::default()
+            .calculate_burst_schedule(12, 15)
+            .for_rate(12, 15000, 5000);
+        assert!(low_fps.deadline_offset(low_fps.burst_count - 1) <= Duration::from_millis(24));
+        let huge = base.for_rate(64, 80_000, 1000);
+        assert!(huge.deadline_offset(huge.burst_count - 1) <= Duration::from_millis(24));
+    }
 
     #[test]
     fn late_wakeup_does_not_merge_bursts_or_bank_idle_credit() {

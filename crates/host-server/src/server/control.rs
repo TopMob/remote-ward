@@ -1108,17 +1108,16 @@ impl RemoteWardHost {
                                             {
                                                 continue;
                                             }
-                                            let old = state
-                                                .target_bitrate_kbps
-                                                .swap(clamped, Ordering::SeqCst);
+                                            let mut cc = state.congestion.write();
+                                            let old = cc.bitrate_ceiling();
+                                            cc.set_bitrate_ceiling(clamped);
+                                            let rate = cc.current_bitrate_kbps();
+                                            state.target_bitrate_kbps.store(rate, Ordering::SeqCst);
                                             let old_fps = state
                                                 .target_fps
                                                 .swap(clamped_fps, Ordering::SeqCst);
                                             paced_sender_ctrl.set_target_fps(clamped_fps);
-                                            socket.set_outbound_rate(clamped);
-                                            let mut cc = state.congestion.write();
-                                            cc.set_bitrate_ceiling(clamped);
-                                            cc.set_target_bitrate(clamped);
+                                            socket.set_outbound_rate(rate);
                                             feedback.settings(active_sid, control_sequence);
                                             (old, old_fps)
                                         };

@@ -43,6 +43,8 @@ pub struct CongestionController {
     previous_backoff: bool,
     severe_loss: bool,
     clean_reports: u32,
+    capture_divisor: u32,
+    clean_capture_reports: u32,
 }
 
 impl CongestionController {
@@ -69,7 +71,15 @@ impl CongestionController {
             previous_backoff: false,
             severe_loss: false,
             clean_reports: 0,
+            capture_divisor: 1,
+            clean_capture_reports: 0,
         }
+    }
+
+    pub fn capture_fps(&self, requested: u32) -> u32 {
+        (requested / self.capture_divisor)
+            .max(core_protocol::MIN_FPS)
+            .min(requested)
     }
 
     pub fn bitrate_ceiling(&self) -> u32 {
@@ -344,6 +354,18 @@ impl CongestionController {
         } else {
             0
         };
+        if active && raw_loss_rate >= 0.05 {
+            self.capture_divisor = (self.capture_divisor * 2).min(4);
+            self.clean_capture_reports = 0;
+        } else if healthy && self.capture_divisor > 1 {
+            self.clean_capture_reports += 1;
+            if self.clean_capture_reports >= 4 {
+                self.capture_divisor /= 2;
+                self.clean_capture_reports = 0;
+            }
+        } else {
+            self.clean_capture_reports = 0;
+        }
         let can_grow = healthy && sent_packets >= estimated_packets / 4;
         if can_grow && rtt_us <= threshold {
             self.clean_reports = self.clean_reports.saturating_add(1);
@@ -393,6 +415,20 @@ mod tests {
             max_bitrate_kbps: 15_000,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn capture_rate_recovers_in_steps_after_heavy_loss() {
+        let mut cc = stream();
+        for fps in [72, 36, 36] {
+            cc.update_feedback(3000, 0.12);
+            assert_eq!(cc.capture_fps(144), fps);
+            assert_eq!(cc.capture_fps(30), 15);
+        }
+        for fps in [36, 36, 36, 72, 72, 72, 72, 144] {
+            cc.update_feedback(3000, 0.);
+            assert_eq!(cc.capture_fps(144), fps);
+        }
     }
 
     #[test]

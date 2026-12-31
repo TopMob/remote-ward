@@ -20,9 +20,27 @@ pub(super) fn source_pixel(pixel: u32, coded: u32, source: u32) -> u32 {
     ((u64::from(pixel.min(coded - 1)) * u64::from(source - 1) + span / 2) / span) as u32
 }
 
+pub(super) fn startup_rate(ceiling: u32) -> u32 {
+    ceiling.min(CongestionConfig::default().initial_bitrate_kbps)
+}
+
 pub(super) fn initial_video_budget(bitrate_kbps: u32, fps: u32) -> u32 {
     let audio = crate::audio::reserve_kbps(INITIAL_HOST_AUDIO_ENABLED, false);
     super::video_payload_kbps(bitrate_kbps.saturating_sub(audio), fps)
+}
+
+#[test]
+fn startup_preserves_low_limits_and_probes_up_to_the_requested_ceiling() {
+    let state = RemoteWardHost::new(HostConfig::default()).state();
+    assert_eq!(startup_rate(8000), 8000);
+    let initial = startup_rate(100_000);
+    assert!(initial < 100_000);
+    start_congestion(&state, initial, 100_000);
+    let mut cc = state.congestion.write();
+    assert!(cc.update_feedback(3000, 0.) > initial);
+    let reduced = cc.update_feedback(3000, 0.20);
+    cc.set_bitrate_ceiling(90_000);
+    assert_eq!(cc.current_bitrate_kbps(), reduced);
 }
 
 #[test]
@@ -31,13 +49,13 @@ fn encoder_probe_matches_first_frame_budget_with_default_audio() {
     for fps in [15, 60, 144] {
         state.target_fps.store(fps, Ordering::Relaxed);
         for rate in [1_000, 15_000, 100_000] {
-            start_congestion(&state, rate);
-            let probe = initial_video_budget(rate, fps);
+            start_congestion(&state, startup_rate(rate), rate);
+            let probe = initial_video_budget(startup_rate(rate), fps);
             let live = supervisor::video_budget(&state);
             assert_eq!(probe, live, "{rate} kbps at {fps} FPS");
             state.host_audio_enabled.store(false, Ordering::Release);
             let muted = supervisor::video_budget(&state);
-            assert_eq!(muted, super::video_payload_kbps(rate, fps));
+            assert_eq!(muted, super::video_payload_kbps(startup_rate(rate), fps));
             assert!(probe > 0 && probe < muted);
             state.host_audio_enabled.store(true, Ordering::Release);
             assert_eq!(supervisor::video_budget(&state), probe);
@@ -159,7 +177,7 @@ pub(super) fn prepare_session(
             Settings {
                 codec,
                 fps,
-                bitrate_kbps: initial_video_budget(bitrate_kbps, fps),
+                bitrate_kbps: initial_video_budget(startup_rate(bitrate_kbps), fps),
             },
             current,
         ) {
@@ -278,7 +296,7 @@ impl PreparedSession {
         *state.client_control_endpoint.write() = Some(self.src);
         *state.client_endpoint.write() = Some(self.video_addr);
         *state.selected_codec.write() = self.codec;
-        start_congestion(state, self.bitrate_kbps);
+        start_congestion(state, startup_rate(self.bitrate_kbps), self.bitrate_kbps);
         state.target_fps.store(self.fps, Ordering::Relaxed);
         state.local_cursor_enabled.store(false, Ordering::Release);
         state.reset_cursor_session_locked();
@@ -514,13 +532,17 @@ pub(super) fn negotiate_client_fps(requested_fps: u32, fallback_fps: u32) -> u32
 }
 
 pub(super) fn reset_session_congestion(state: &ServerState) {
-    start_congestion(state, state.initial_bitrate_kbps);
+    start_congestion(
+        state,
+        state.initial_bitrate_kbps,
+        state.initial_bitrate_kbps,
+    );
 }
 
-pub(super) fn start_congestion(state: &ServerState, initial_bitrate: u32) {
+pub(super) fn start_congestion(state: &ServerState, initial_bitrate: u32, ceiling: u32) {
     let cc_config = CongestionConfig {
         initial_bitrate_kbps: initial_bitrate,
-        max_bitrate_kbps: initial_bitrate,
+        max_bitrate_kbps: ceiling,
         ..Default::default()
     };
     *state.congestion.write() = CongestionController::new(cc_config);

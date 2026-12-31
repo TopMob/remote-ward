@@ -870,7 +870,10 @@ impl RemoteWardHost {
                 if active_sid_now == 0 {
                     15
                 } else {
-                    supervisor_state.target_fps.load(Ordering::Acquire)
+                    supervisor_state
+                        .congestion
+                        .read()
+                        .capture_fps(supervisor_state.target_fps.load(Ordering::Acquire))
                 },
                 Ordering::Release,
             );

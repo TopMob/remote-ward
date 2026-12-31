@@ -13,7 +13,7 @@ pub struct Traffic {
 #[derive(Default)]
 pub(crate) struct Egress {
     pub(crate) total: u64,
-    rate: u32,
+    pub(crate) rate: u32,
     last: Option<Instant>,
     debt: u64,
     audio: Option<Instant>,

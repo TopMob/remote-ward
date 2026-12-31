@@ -266,6 +266,9 @@ pub trait Datagram {
     fn wire_overhead(&self) -> usize {
         0
     }
+    fn outbound_kbps(&self) -> u32 {
+        0
+    }
     fn outbound_delay(&self) -> Duration {
         Duration::ZERO
     }
@@ -407,6 +410,10 @@ impl<S: Datagram> PacedSender<S> {
         if self.bounded {
             let largest = packets.iter().map(Vec::len).max().unwrap_or_default() + overhead;
             schedule = schedule.bounded(packets.len(), largest, repair_cap.unwrap_or(usize::MAX));
+            if !repairs {
+                let bytes = packets.iter().map(|p| p.len() + overhead + 48).sum();
+                schedule = schedule.for_rate(packets.len(), bytes, self.socket.outbound_kbps());
+            }
         }
         let start = Instant::now();
         let mut deadline = start;

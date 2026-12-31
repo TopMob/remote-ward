@@ -1783,7 +1783,7 @@ mod tests {
                 .audio_packets_sent_window
                 .store(100, Ordering::Relaxed);
             state.audio_send_errors_window.store(2, Ordering::Relaxed);
-            start_congestion(&state, rate);
+            start_congestion(&state, rate, rate);
             assert_eq!(state.audio_packets_sent_window.load(Ordering::Relaxed), 0);
             assert_eq!(state.audio_send_errors_window.load(Ordering::Relaxed), 0);
             assert_eq!(state.target_bitrate_kbps.load(Ordering::SeqCst), rate);

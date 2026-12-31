@@ -773,6 +773,12 @@ impl crate::sender::Datagram for Media {
     fn wire_overhead(&self) -> usize {
         NOISE_OVERHEAD
     }
+    fn outbound_kbps(&self) -> u32 {
+        self.active
+            .read()
+            .as_ref()
+            .map_or(0, |p| p.egress.lock().rate)
+    }
     fn outbound_delay(&self) -> Duration {
         outbound_delay(&self.active)
     }

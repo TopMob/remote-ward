@@ -945,6 +945,83 @@ pub(super) fn apply_cursor_shape_msg(
     }))
 }
 
+fn startup_display_probe(
+    session_id: u64,
+    state: &mut (PrivacyDisplayState, Option<Instant>),
+    attempts: &mut u8,
+) -> Option<ControlMessage> {
+    if !matches!(state, (PrivacyDisplayState::Switching, None)) {
+        return None;
+    }
+    if *attempts >= 5 {
+        state.0 = PrivacyDisplayState::Error(
+            "Хост не подтвердил состояние экранов. Можно восстановить мониторы.".into(),
+            None,
+        );
+        return None;
+    }
+    *attempts += 1;
+    Some(ControlMessage::HudProbe {
+        session_id,
+        screens: false,
+    })
+}
+
+fn apply_display_report(
+    state: &mut (PrivacyDisplayState, Option<Instant>),
+    privacy: bool,
+    restore_failed: bool,
+) {
+    if state.1.is_some() {
+        return;
+    }
+    if restore_failed && privacy {
+        state.0 = PrivacyDisplayState::from_ack(
+            true,
+            Some("Не удалось восстановить физические экраны".into()),
+        );
+    } else if let PrivacyDisplayState::Error(_, Some(known)) = &mut state.0 {
+        *known = privacy;
+    } else {
+        state.0 = PrivacyDisplayState::from_ack(privacy, None);
+    }
+}
+
+#[test]
+fn reconnect_syncs_display_without_toggling_or_overwriting_pending_switches() {
+    let mut state = (PrivacyDisplayState::Switching, None);
+    let mut attempts = 0;
+    assert!(matches!(
+        startup_display_probe(12, &mut state, &mut attempts),
+        Some(ControlMessage::HudProbe {
+            session_id: 12,
+            screens: false
+        })
+    ));
+    apply_display_report(&mut state, true, false);
+    assert_eq!(state.0, PrivacyDisplayState::On);
+    assert!(!state.0.physical());
+    assert!(startup_display_probe(12, &mut state, &mut attempts).is_none());
+    state = (PrivacyDisplayState::Switching, Some(Instant::now()));
+    apply_display_report(&mut state, true, false);
+    assert_eq!(state.0, PrivacyDisplayState::Switching);
+    assert!(startup_display_probe(12, &mut state, &mut attempts).is_none());
+}
+
+#[test]
+fn lost_display_reports_leave_restore_available_and_accept_late_status() {
+    let mut state = (PrivacyDisplayState::Switching, None);
+    let mut attempts = 0;
+    for _ in 0..5 {
+        assert!(startup_display_probe(13, &mut state, &mut attempts).is_some());
+    }
+    assert!(startup_display_probe(13, &mut state, &mut attempts).is_none());
+    assert!(matches!(state.0, PrivacyDisplayState::Error(_, None)));
+    assert!(!state.0.physical());
+    apply_display_report(&mut state, false, false);
+    assert_eq!(state.0, PrivacyDisplayState::Off);
+}
+
 pub(super) async fn spawn_streaming_pipeline(
     host_endpoint: String,
     config: &AppConfig,
@@ -1098,10 +1175,11 @@ pub(super) async fn spawn_streaming_pipeline(
     let current_monitor_shared = Arc::new(AtomicU32::new(0));
     let current_monitor_shared_ctrl = Arc::clone(&current_monitor_shared);
     let privacy_display_state = Arc::new(parking_lot::Mutex::new((
-        PrivacyDisplayState::Off,
+        PrivacyDisplayState::Switching,
         None::<Instant>,
     )));
     let privacy_display_ctrl = Arc::clone(&privacy_display_state);
+    let privacy_display_ping = Arc::clone(&privacy_display_state);
     let microphone = Arc::new(parking_lot::Mutex::new(Microphone::default()));
     let mut sound = crate::audio_player::Sound::default();
     if std::env::var_os("REMOTE_WARD_BENCH_DIR").is_some() {
@@ -1372,19 +1450,11 @@ pub(super) async fn spawn_streaming_pipeline(
                                 details.video_kbps = video_kbps;
                                 details.updated = Some(Instant::now());
                                 current_monitor_shared_ctrl.store(selected, Ordering::Relaxed);
-                                let mut guard = privacy_display_ctrl.lock();
-                                if restore_failed && privacy && guard.1.is_none() {
-                                    guard.0 = PrivacyDisplayState::from_ack(
-                                        true,
-                                        Some("Не удалось восстановить физические экраны".into()),
-                                    );
-                                } else if let PrivacyDisplayState::Error(_, Some(known)) =
-                                    &mut guard.0
-                                {
-                                    *known = privacy;
-                                } else if guard.1.is_none() {
-                                    guard.0 = PrivacyDisplayState::from_ack(privacy, None);
-                                }
+                                apply_display_report(
+                                    &mut privacy_display_ctrl.lock(),
+                                    privacy,
+                                    restore_failed,
+                                );
                             }
                             ControlMessage::StreamReport {
                                 sequence,
@@ -1571,6 +1641,7 @@ pub(super) async fn spawn_streaming_pipeline(
     let commands = control_cmd_tx.clone();
     tasks.push(tokio::spawn(async move {
         let mut caps_attempts = 1u32;
+        let mut display_attempts = 0;
         let mut audio_ticks = 0u32;
         let mut ticks = tokio::time::interval(health::PING_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1581,6 +1652,13 @@ pub(super) async fn spawn_streaming_pipeline(
             }
             if !is_running_ping.load(Ordering::Acquire) {
                 break;
+            }
+            if let Some(probe) = startup_display_probe(
+                session_id,
+                &mut privacy_display_ping.lock(),
+                &mut display_attempts,
+            ) {
+                let _ = commands.send(probe);
             }
             let cursor_active = cursor_state_ping.lock().active;
             let need_caps_retry =

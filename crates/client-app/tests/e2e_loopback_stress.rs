@@ -108,8 +108,16 @@ async fn real_host_handshake_video_refresh_and_shutdown() {
         for attempt in 0..2 {
             if attempt == 1 {
                 // Close both sockets without Disconnect, as on a network change.
-                // Reconnect on a fresh endpoint before the 15 s host watchdog.
                 sleep(Duration::from_millis(2500)).await;
+                if Some(state.session_id.load(Ordering::Acquire)) != previous_session {
+                    return Err("host retired a recoverable session too early".into());
+                }
+                let expiry = Duration::from_millis(core_protocol::HOST_SESSION_EXPIRE_MS);
+                timeout(expiry, async {
+                    while state.session_id.load(Ordering::Acquire) != 0 {
+                        sleep(Duration::from_millis(50)).await;
+                    }
+                }).await.map_err(|_| "host did not retire the abandoned session")?;
             }
             let raw = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
             let ctrl = Control::connect(Arc::new(raw), addr, token)

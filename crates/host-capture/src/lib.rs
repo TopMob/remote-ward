@@ -114,19 +114,30 @@ pub enum FrameTime {
 }
 
 impl FrameTime {
-    pub fn age_us(self) -> u32 {
+    fn clock() -> Option<(i64, i64)> {
         use windows::Win32::System::Performance::QueryPerformanceCounter;
-        let Some(hz) = cached_qpc_frequency() else {
-            return 0;
-        };
+        let hz = cached_qpc_frequency()?;
         let mut now = 0i64;
         // SAFETY: `now` refers to a valid writable `i64` for the duration of the call.
-        unsafe {
-            if QueryPerformanceCounter(&mut now).is_err() {
-                return 0;
-            }
-        }
-        self.elapsed_us(now, hz)
+        unsafe { QueryPerformanceCounter(&mut now).ok()? };
+        Some((now, hz))
+    }
+
+    fn wgc_at_arrival(timestamp: i64, clock: Option<(i64, i64)>) -> Self {
+        let Some((ticks, hz)) = clock else {
+            return Self::Wgc(timestamp);
+        };
+        let arrival =
+            (i128::from(ticks) * 10_000_000 / i128::from(hz)).min(i128::from(i64::MAX)) as i64;
+        Self::Wgc(if timestamp > 0 {
+            timestamp.min(arrival)
+        } else {
+            arrival
+        })
+    }
+
+    pub fn age_us(self) -> u32 {
+        Self::clock().map_or(0, |(now, hz)| self.elapsed_us(now, hz))
     }
 
     fn elapsed_us(self, now: i64, hz: i64) -> u32 {
@@ -163,6 +174,17 @@ mod tests {
             );
         }
         assert!(!adapters.is_empty());
+    }
+
+    #[test]
+    fn wgc_future_or_missing_time_keeps_deferred_capture_delay() {
+        let arrival = Some((24_000_000, 24_000_000));
+        for timestamp in [0, -1, 10_107_400] {
+            let frame = FrameTime::wgc_at_arrival(timestamp, arrival);
+            assert_eq!(frame.elapsed_us(24_480_000, 24_000_000), 20_000);
+        }
+        let frame = FrameTime::wgc_at_arrival(9_900_000, arrival);
+        assert_eq!(frame.elapsed_us(24_480_000, 24_000_000), 30_000);
     }
 
     #[test]

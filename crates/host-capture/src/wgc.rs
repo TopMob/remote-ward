@@ -432,12 +432,16 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
         frame: &mut Frame,
         capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
+        let arrival = crate::FrameTime::clock();
         let width = frame.width();
         let height = frame.height();
         self.current_size.0.store(width, Ordering::Release);
         self.current_size.1.store(height, Ordering::Release);
 
-        let timestamp = crate::FrameTime::Wgc(frame.timestamp().map_or(0, |time| time.Duration));
+        let timestamp = crate::FrameTime::wgc_at_arrival(
+            frame.timestamp().map_or(0, |time| time.Duration),
+            arrival,
+        );
         {
             let Ok(mut pending) = self.shared.pending.lock() else {
                 return Ok(());

@@ -112,6 +112,8 @@
 
 В Windows CI выполняются `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --lib`, `cargo test --locked --workspace --tests -- --skip test_high_framerate_burst_packetization_and_reassembly`, `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-driver-stage.ps1` и `.\scripts\build-release.bat --workspace`. Тест `tests::test_injector_creation` с реальным `SendInput` помечен `#[ignore]` и запускается только вручную на изолированном тестовом рабочем столе.
 
+Для проверки устойчивости на виртуальных часах выполните `cargo test --locked -p client-app --lib soak:: -- --include-ignored`. Тесты моделируют по два часа воспроизведения с расхождением частот и по два часа работы регуляторов и восстановления связи для 60 FPS / 45 Мбит/с и 144 FPS / 100 Мбит/с. Они не открывают устройства и сетевые сокеты. Фактическую плавность и слышимость пауз проверяйте отдельно на двух машинах.
+
 Дополнительный тест `cargo test --locked -p client-app --test e2e_loopback_stress -- --ignored --nocapture` использует текущий рабочий стол, реальный кодировщик и декодер. Запускайте его при остановленном хосте. Сетевой обмен идёт по локальному адресу 127.0.0.1. Тест проверяет уменьшение и восстановление разрешения в одном сеансе, закрывает оба сокета без уведомления хоста, затем подключается заново и проверяет декодирование. Ввод и буфер обмена не используются.
 
 [Отчёт об изменениях, тестах и ограничениях](docs/implementation-report.md)

@@ -7,6 +7,8 @@ mod repair;
 mod repair_tests;
 mod resolution;
 mod session_runtime;
+#[cfg(test)]
+mod soak;
 mod window;
 pub use input_controller::InputSender;
 use input_controller::*;

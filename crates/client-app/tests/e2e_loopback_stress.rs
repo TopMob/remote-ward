@@ -116,6 +116,8 @@ async fn real_host_handshake_video_refresh_and_shutdown() {
                 .await
                 .map_err(|e| e.to_string())?;
             let media = UdpSocket::bind((ip, 0)).unwrap();
+            core_transport::optimize_std_udp_socket(&media);
+            socket2::SockRef::from(&media).set_recv_buffer_size(8 * 1024 * 1024).unwrap();
             let port = media.local_addr().unwrap().port();
             media.set_nonblocking(true).unwrap();
             let media = ctrl.media(media);
@@ -156,6 +158,7 @@ async fn real_host_handshake_video_refresh_and_shutdown() {
                 return Err("wrong media port or stale session after reconnect".into());
             }
             previous_session = Some(sid);
+            ctrl.activate(addr, sid);
             let negotiated = std::net::SocketAddr::new(addr.ip(), reply.video_port);
             media
                 .send_to(
@@ -195,14 +198,22 @@ async fn real_host_handshake_video_refresh_and_shutdown() {
             }
             let mut ids = Vec::new();
             let mut decoded = false;
+            let mut discard_first = attempt == 0;
             for _ in 0..2 {
                 let req = ControlMessage::RequestKeyframe {
                     session_id: sid,
                     reason: core_protocol::KeyframeReason::UserRequest,
                 };
-                ctrl.send_to(&req.to_packet().unwrap(), addr).await.unwrap();
                 let until = Instant::now() + Duration::from_secs(3);
-                while let Some(frame) = next_keyframe(&media, video_addr, &mut r, until).await? {
+                while Instant::now() < until {
+                    ctrl.send_to(&req.to_packet().unwrap(), addr).await.unwrap();
+                    let retry = until.min(Instant::now() + Duration::from_millis(350));
+                    let Some(frame) = next_keyframe(&media, video_addr, &mut r, retry).await? else {
+                        continue;
+                    };
+                    if std::mem::take(&mut discard_first) {
+                        continue;
+                    }
                     if frame.data.windows(4).any(|p| p[..3] == [0, 0, 1] && p[3] & 31 == 5) {
                         if let Some(image) = decoder.decode(&frame.data).map_err(|e| e.to_string())? {
                             decoded |= (image.width, image.height) == (reply.width, reply.height)

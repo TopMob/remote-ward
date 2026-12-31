@@ -2,6 +2,91 @@ use super::*;
 
 const MOUSE_MOVE_INTERVAL: Duration = Duration::from_millis(4);
 
+struct StartupRefresh {
+    started: Option<Instant>,
+    last_request: Option<Instant>,
+}
+
+impl StartupRefresh {
+    fn new(now: Instant) -> Self {
+        Self {
+            started: Some(now),
+            last_request: None,
+        }
+    }
+
+    fn request(
+        &mut self,
+        now: Instant,
+        waiting: bool,
+        loss: bool,
+    ) -> Option<core_protocol::KeyframeReason> {
+        use core_protocol::KeyframeReason;
+        if !waiting
+            || self
+                .started
+                .is_some_and(|start| now.duration_since(start) >= health::PING_INTERVAL)
+        {
+            self.started = None;
+        }
+        let Some(start) = self.started else {
+            return loss.then_some(KeyframeReason::PacketLoss);
+        };
+        let interval = health::PING_INTERVAL / 3;
+        let due = match self.last_request {
+            Some(sent) => now.duration_since(sent) >= interval,
+            None => loss || now.duration_since(start) >= interval,
+        };
+        if !due {
+            return None;
+        }
+        self.last_request = Some(now);
+        Some(KeyframeReason::Startup)
+    }
+}
+
+#[test]
+fn missing_first_idr_retries_even_without_more_packets_and_stops_on_delivery() {
+    use core_protocol::KeyframeReason;
+    let start = Instant::now();
+    let mut startup = StartupRefresh::new(start);
+    let mut order = DecodeOrder::default();
+    let interval = health::PING_INTERVAL / 3;
+    assert_eq!(startup.request(start, true, false), None);
+    for i in [1, 2] {
+        let at = start + interval * i;
+        assert_eq!(
+            startup.request(at, order.last.is_none(), false),
+            Some(KeyframeReason::Startup)
+        );
+        assert_eq!(startup.request(at, true, true), None);
+    }
+    let at = start + interval * 2;
+    assert!(!order.receive(
+        core_transport::ReassembledFrame {
+            frame_id: 3,
+            is_keyframe: true,
+            ..Default::default()
+        },
+        at,
+        |_| false
+    ));
+    assert_eq!(startup.request(at, order.last.is_none(), false), None);
+    assert_eq!(
+        startup.request(at, true, true),
+        Some(KeyframeReason::PacketLoss)
+    );
+    let mut startup = StartupRefresh::new(start);
+    assert_eq!(
+        startup.request(start, true, true),
+        Some(KeyframeReason::Startup)
+    );
+    assert_eq!(
+        startup.request(start + health::PING_INTERVAL, true, false),
+        None
+    );
+}
+
 #[inline]
 fn is_move_event(event: &InputEvent) -> bool {
     matches!(
@@ -1749,6 +1834,7 @@ pub(super) async fn spawn_streaming_pipeline(
             let punch_bytes = punch_header.as_bytes();
             let _ = video_socket_task.send_to(punch_bytes, host_video_addr);
             let mut last_punch_sent = Instant::now();
+            let mut startup_refresh = StartupRefresh::new(last_punch_sent);
 
             let mut latest_rx_frame_id: Option<u32> = None;
             let mut order = DecodeOrder::default();
@@ -1808,13 +1894,13 @@ pub(super) async fn spawn_streaming_pipeline(
                         },
                     );
                 }
-                if need_idr {
+                if let Some(reason) = startup_refresh.request(now, order.last.is_none(), need_idr) {
                     try_send_keyframe_request(
                         &rx_metrics.last_idr_request,
                         &control_cmd_tx_rx,
                         session_id,
                         rtt_us,
-                        core_protocol::KeyframeReason::PacketLoss,
+                        reason,
                         now,
                     );
                 }

@@ -87,6 +87,13 @@ impl Drop for PreparedSession {
     }
 }
 
+fn reconnect_codec(state: &ServerState, slot: &Pipeline, fps: u32) -> Option<VideoCodec> {
+    if !state.reconnect_pending(Instant::now()) || state.target_fps.load(Ordering::Relaxed) != fps {
+        return None;
+    }
+    slot.resumable_codec()
+}
+
 pub(super) fn prepare_session(
     state: &ServerState,
     video: &Mutex<Pipeline>,
@@ -127,7 +134,10 @@ pub(super) fn prepare_session(
     let endpoint = *state.client_control_endpoint.read();
     let elapsed = state.last_client_activity.lock().elapsed();
     should_accept_client_hello(expected_token, hello.client_token, endpoint, src, elapsed)?;
-    let (w, h) = slot.dimensions().ok_or("waiting for capture device")?;
+    if !state.capture_primed.load(Ordering::Acquire) {
+        return Err(encoder_setup::CAPTURE_PENDING);
+    }
+    let (w, h) = slot.dimensions().ok_or(encoder_setup::CAPTURE_PENDING)?;
     if !core_protocol::valid_stream_size(w, h) {
         return Err("invalid capture dimensions");
     }
@@ -164,6 +174,13 @@ pub(super) fn prepare_session(
         return Ok(plan(active, slot.codec().ok_or("no common encoder")?, None));
     }
     let sid = generate_nonzero_random_u64().map_err(|_| "session ID unavailable")?;
+    if active == 0 && slot.limit() == size {
+        if let Some(codec) = reconnect_codec(state, &slot, fps)
+            .filter(|&codec| select_codec(hello, |_| true) == Some(codec))
+        {
+            return Ok(plan(sid, codec, None));
+        }
+    }
     let mut candidate = slot.candidate(size);
     drop(slot);
     drop(_guard);
@@ -245,6 +262,7 @@ impl PreparedSession {
             .try_lock()
             .ok_or(ErrorKind::WouldBlock)?;
         if !state.is_running.load(Ordering::Acquire)
+            || !state.capture_primed.load(Ordering::Acquire)
             || state.session_id.load(Ordering::Acquire) != self.previous
             || (self.previous != 0
                 && state
@@ -255,15 +273,18 @@ impl PreparedSession {
         {
             return Err(ErrorKind::ConnectionAborted.into());
         }
-        let mut retired_mic = None;
+        let replacement = self.previous == 0 || self.candidate.is_some();
         if let Some(candidate) = self.candidate.as_mut() {
             if !slot.install_after(candidate, reply)? {
                 return Err(ErrorKind::ConnectionAborted.into());
             }
-            state.session_id.store(0, Ordering::SeqCst);
-            retired_mic = self.configure(state);
         } else {
-            if slot.codec() != Some(self.codec)
+            let codec = if replacement {
+                reconnect_codec(state, &slot, self.fps)
+            } else {
+                slot.codec()
+            };
+            if codec != Some(self.codec)
                 || slot.limit() != self.size
                 || slot.dimensions().map(|d| self.size.fit(d)) != Some(self.dimensions)
             {
@@ -271,7 +292,13 @@ impl PreparedSession {
             }
             reply()?;
         }
-        activate(self.candidate.is_some());
+        let retired_mic = if replacement {
+            state.session_id.store(0, Ordering::SeqCst);
+            self.configure(state)
+        } else {
+            None
+        };
+        activate(replacement);
         *state.last_client_activity.lock() = Instant::now();
         state.force_keyframe.store(true, Ordering::Release);
         state.session_id.store(self.sid, Ordering::Release);
@@ -301,6 +328,7 @@ impl PreparedSession {
         state.local_cursor_enabled.store(false, Ordering::Release);
         state.reset_cursor_session_locked();
         state.session_lost.store(false, Ordering::Release);
+        *state.reconnect_until.lock() = None;
         state
             .host_audio_enabled
             .store(INITIAL_HOST_AUDIO_ENABLED, Ordering::Release);
@@ -312,6 +340,7 @@ impl PreparedSession {
 async fn expired_or_superseded_preparation_cannot_reply_or_activate() {
     use std::io::ErrorKind;
     let state = RemoteWardHost::new(HostConfig::default()).state();
+    state.capture_primed.store(true, Ordering::Release);
     let video = Mutex::new(Pipeline::default());
     let src = SocketAddr::from(([127, 0, 0, 1], 8080));
     let mut plan = PreparedSession {
@@ -502,7 +531,7 @@ pub(super) fn retire_session(
         *state.client_control_endpoint.write() = None;
         state.reset_cursor_session_locked();
         if timeout.is_some() {
-            state.session_lost.store(true, Ordering::Release);
+            state.note_disconnect_locked(None, Instant::now());
         }
         let retired_mic = state.virtual_mic.lock().take();
         if let Some(mic) = &retired_mic {
@@ -558,6 +587,7 @@ pub(super) fn start_congestion(state: &ServerState, initial_bitrate: u32, ceilin
 fn replacement_session_aborts_if_previous_client_was_active_during_probe() {
     use std::io::ErrorKind;
     let state = RemoteWardHost::new(HostConfig::default()).state();
+    state.capture_primed.store(true, Ordering::Release);
     let video = Mutex::new(Pipeline::default());
     let client_a: SocketAddr = "127.0.0.1:41001".parse().unwrap();
     let client_b: SocketAddr = "127.0.0.1:41002".parse().unwrap();
@@ -588,6 +618,140 @@ fn replacement_session_aborts_if_previous_client_was_active_during_probe() {
 }
 
 #[test]
+fn reconnect_reuses_the_ready_encoder_but_replaces_the_session() {
+    use host_encode::{Encoder, EncoderFactory, InputFormat};
+    use windows::core::Interface;
+    use windows::Win32::Graphics::{
+        Direct3D::D3D_DRIVER_TYPE_WARP,
+        Direct3D11::*,
+        Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+    };
+
+    struct Mock;
+    impl EncoderFactory for Mock {
+        fn open(
+            &self,
+            _: &ID3D11Device,
+            _: (u32, u32),
+            _: InputFormat,
+            _: Settings,
+        ) -> Result<Box<dyn Encoder<ID3D11Texture2D>>, EncodeError> {
+            Ok(Box::new(Mock))
+        }
+    }
+    impl Encoder<ID3D11Texture2D> for Mock {
+        fn reconfigure(&mut self, _: Settings) -> Result<(), EncodeError> {
+            Ok(())
+        }
+        fn encode(
+            &mut self,
+            _: &ID3D11Texture2D,
+            refresh: bool,
+            _: bool,
+            bytes: &mut Vec<u8>,
+        ) -> Result<(bool, u64), EncodeError> {
+            bytes.push(1);
+            Ok((refresh, 1))
+        }
+    }
+
+    let mut device = None;
+    let mut texture = None;
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: 64,
+        Height: 64,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        ArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    };
+    // SAFETY: The test owns the WARP device and its texture on this thread.
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_WARP,
+            None,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+        .unwrap();
+        let device = device.as_ref().unwrap();
+        let ctx = device.GetImmediateContext().unwrap();
+        let _ = ctx
+            .cast::<ID3D11Multithread>()
+            .unwrap()
+            .SetMultithreadProtected(true);
+        device
+            .CreateTexture2D(&desc, None, Some(&mut texture))
+            .unwrap();
+    }
+    let video = Mutex::new(Pipeline::new(Box::new(Mock), false));
+    video
+        .lock()
+        .bind(&CaptureFrame {
+            texture: texture.as_ref().unwrap(),
+            device: device.as_ref().unwrap(),
+            size: (64, 64),
+            reusable: true,
+        })
+        .unwrap();
+    let state = RemoteWardHost::new(HostConfig::default()).state();
+    let prepare = |port, fps| {
+        prepare_session(
+            &state,
+            &video,
+            &core_protocol::ClientHello {
+                client_token: 42,
+                video_port: port,
+                ..Default::default()
+            },
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            (42, 0, || true),
+            fps,
+            (Some(15_000), StreamSize::Native),
+        )
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut first = encoder_setup::with_capture(&|| Instant::now() < deadline, || {
+        let result = prepare(41001, 60);
+        if !state.capture_primed.swap(true, Ordering::AcqRel) {
+            assert_eq!(
+                result.as_ref().err().copied(),
+                Some(encoder_setup::CAPTURE_PENDING)
+            );
+        }
+        result
+    })
+    .unwrap();
+    assert!(first.candidate.is_some());
+    first
+        .try_commit(&state, &video, || Ok(()), |replace| assert!(replace))
+        .unwrap();
+    assert!(retire_session(&state, first.sid, None, || {
+        state.note_disconnect_locked(Some("client_auto_reconnect"), Instant::now());
+    }));
+    assert!(prepare(41002, 30).unwrap().candidate.is_some());
+    let mut next = prepare(41002, 60).unwrap();
+    assert!(next.candidate.is_none());
+    assert_ne!(next.sid, first.sid);
+    state.force_keyframe.store(false, Ordering::Release);
+    next.try_commit(&state, &video, || Ok(()), |replace| assert!(replace))
+        .unwrap();
+    assert_eq!(state.session_id.load(Ordering::Acquire), next.sid);
+    assert_eq!(*state.client_endpoint.read(), Some(next.video_addr));
+    assert!(state.force_keyframe.load(Ordering::Acquire));
+    assert!(!state.reconnect_pending(Instant::now()));
+}
+
+#[test]
 fn configure_resets_cursor_and_session_lost_flags() {
     let state = RemoteWardHost::new(HostConfig::default()).state();
     let src: SocketAddr = "127.0.0.1:41003".parse().unwrap();
@@ -610,7 +774,7 @@ fn configure_resets_cursor_and_session_lost_flags() {
             visible: true,
         },
     );
-    state.session_lost.store(true, Ordering::Release);
+    state.note_disconnect_locked(Some("client_auto_reconnect"), Instant::now());
     let plan = PreparedSession {
         sid: 12,
         previous: 11,
@@ -629,6 +793,7 @@ fn configure_resets_cursor_and_session_lost_flags() {
     assert!(!state.separate_cursor_flag.load(Ordering::Acquire));
     assert!(state.cursor_stream.lock().take_pending_shape(11).is_none());
     assert!(!state.session_lost.load(Ordering::Acquire));
+    assert!(!state.reconnect_pending(Instant::now()));
     assert_eq!(*state.client_control_endpoint.read(), Some(src));
     assert_eq!(*state.client_endpoint.read(), Some(src));
     assert_eq!(*state.stream_size.read(), StreamSize::P720);

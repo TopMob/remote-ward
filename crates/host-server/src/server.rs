@@ -655,6 +655,7 @@ pub struct ServerState {
     pub host_audio_enabled: Arc<AtomicBool>,
     pub restore_failed: AtomicBool,
     session_lost: AtomicBool,
+    reconnect_until: Mutex<Option<Instant>>,
     pub privacy_display_enabled: Arc<AtomicBool>,
     pub privacy_request: Arc<Mutex<Option<PrivacyDisplayRequest>>>,
     pub privacy_notify: Arc<tokio::sync::Notify>,
@@ -668,6 +669,28 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    const RECONNECT_GRACE: Duration = Duration::from_secs(15);
+
+    fn note_disconnect_locked(&self, reason: Option<&str>, now: Instant) {
+        let reconnect = matches!(
+            reason,
+            None | Some("client_manual_reconnect" | "client_auto_reconnect")
+        );
+        self.session_lost.store(
+            reconnect || reason == Some("client_session_lost"),
+            Ordering::Release,
+        );
+        *self.reconnect_until.lock() = reconnect.then_some(now + Self::RECONNECT_GRACE);
+    }
+
+    fn reconnect_pending(&self, now: Instant) -> bool {
+        self.reconnect_until.lock().is_some_and(|until| now < until)
+    }
+
+    fn idle_cleanup_due_locked(&self, now: Instant) -> bool {
+        self.session_id.load(Ordering::Acquire) == 0 && !self.reconnect_pending(now)
+    }
+
     pub(super) fn sync_separate_cursor_locked(&self) {
         let sid = self.session_id.load(Ordering::Acquire);
         let eligible = sid != 0
@@ -814,6 +837,7 @@ impl RemoteWardHost {
             host_audio_enabled: Arc::new(AtomicBool::new(INITIAL_HOST_AUDIO_ENABLED)),
             restore_failed: AtomicBool::new(false),
             session_lost: AtomicBool::new(false),
+            reconnect_until: Mutex::new(None),
             privacy_display_enabled: Arc::new(AtomicBool::new(false)),
             privacy_request: Arc::new(Mutex::new(None)),
             privacy_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1624,6 +1648,39 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_holds_only_video_resources_until_the_deadline() {
+        let state = RemoteWardHost::new(HostConfig::default()).state();
+        let now = Instant::now();
+        let deadline = now + ServerState::RECONNECT_GRACE;
+        let ep = "127.0.0.1:41032".parse().unwrap();
+        for reason in ["client_manual_reconnect", "client_auto_reconnect"] {
+            state.session_id.store(17, Ordering::Release);
+            *state.client_endpoint.write() = Some(ep);
+            *state.client_control_endpoint.write() = Some(ep);
+            state.privacy_display_enabled.store(true, Ordering::Release);
+            assert!(retire_session(&state, 17, None, || {
+                state.note_disconnect_locked(Some(reason), now);
+            }));
+            assert_eq!(state.session_id.load(Ordering::Acquire), 0);
+            assert!(state.client_endpoint.read().is_none());
+            assert!(state.client_control_endpoint.read().is_none());
+            assert!(state.privacy_display_enabled.load(Ordering::Acquire));
+            assert!(!state.idle_cleanup_due_locked(deadline - Duration::from_millis(1)));
+            assert!(state.idle_cleanup_due_locked(deadline));
+            assert!(!retire_session(&state, 17, None, || panic!(
+                "duplicate disconnect"
+            )));
+            state.session_id.store(18, Ordering::Release);
+            assert!(!state.idle_cleanup_due_locked(deadline));
+            assert!(retire_session(&state, 18, None, || {
+                state.note_disconnect_locked(Some("client_disconnected"), now);
+            }));
+            assert!(state.idle_cleanup_due_locked(now));
+            assert!(!state.session_lost.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
     fn test_watchdog_expire_session_atomic_prevents_toctou() {
         let host = RemoteWardHost::new(HostConfig {
             auth_token: 42,
@@ -1681,6 +1738,7 @@ mod tests {
         ));
         assert_eq!(state.session_id.load(Ordering::SeqCst), 0);
         assert!(state.session_lost.load(Ordering::Acquire));
+        assert!(state.reconnect_pending(Instant::now()));
         assert_eq!(*state.client_endpoint.read(), None);
         assert_eq!(*state.client_control_endpoint.read(), None);
     }

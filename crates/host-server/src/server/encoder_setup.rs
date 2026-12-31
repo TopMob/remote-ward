@@ -2,6 +2,20 @@ use super::*;
 use tokio::sync::{oneshot, OwnedSemaphorePermit};
 
 const REPLY_RESERVE: Duration = Duration::from_millis(500);
+pub(super) const CAPTURE_PENDING: &str = "waiting for capture device";
+
+pub(super) fn with_capture<T>(
+    pending: &dyn Fn() -> bool,
+    mut prepare: impl FnMut() -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    while pending() {
+        match prepare() {
+            Err(CAPTURE_PENDING) => std::thread::sleep(Duration::from_millis(20)),
+            result => return result,
+        }
+    }
+    Err("expired handshake")
+}
 
 pub(super) fn profile(value: &str) -> Option<(StreamSize, Settings)> {
     let mut args = value.split(',');
@@ -107,6 +121,25 @@ pub(super) async fn run<T: Send + 'static>(
 mod tests {
     use super::*;
     use tokio::sync::Semaphore;
+
+    #[test]
+    fn capture_wait_retries_only_temporary_unavailability_and_honors_cancellation() {
+        let mut results = [Err(CAPTURE_PENDING), Ok(42)].into_iter();
+        assert_eq!(with_capture(&|| true, || results.next().unwrap()), Ok(42));
+        let mut results = [Err("no common encoder")].into_iter();
+        assert_eq!(
+            with_capture::<()>(&|| true, || results.next().unwrap()),
+            Err("no common encoder")
+        );
+        let pending = AtomicBool::new(true);
+        assert_eq!(
+            with_capture::<()>(&|| pending.load(Ordering::Acquire), || {
+                assert!(pending.swap(false, Ordering::AcqRel));
+                Err(CAPTURE_PENDING)
+            }),
+            Err("expired handshake")
+        );
+    }
 
     #[test]
     fn probe_matches_negotiated_limits_and_rejects_bad_requests() {

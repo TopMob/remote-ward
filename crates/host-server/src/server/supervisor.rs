@@ -1041,14 +1041,8 @@ impl RemoteWardHost {
             } else {
                 timer.take();
             }
-            if active_sid_now == 0 {
-                let has_active_encoder = video.try_lock().is_some_and(|slot| {
-                    supervisor_state.session_id.load(Ordering::Acquire) == 0
-                        && slot.codec().is_some()
-                });
-                if has_active_encoder {
-                    idle_video(&video, &supervisor_state).await;
-                }
+            if active_sid_now == 0 && !supervisor_state.reconnect_pending(Instant::now()) {
+                idle_video(&video, &supervisor_state).await;
             }
 
             // 0. Приватный виртуальный дисплей: запрос от клиента или авто-восстановление при отключении/таймауте
@@ -1078,12 +1072,43 @@ impl RemoteWardHost {
                     }
                 }
             }
-            let need_auto_restore = retry.due(Instant::now(), active_sid_now, virtual_active);
+            if let Some(req) = pending_privacy {
+                if virtual_active
+                    && desktop.matches_display(req)
+                    && !supervisor_state.restore_failed.load(Ordering::Acquire)
+                    && supervisor_state.capture_primed.load(Ordering::Acquire)
+                {
+                    let (width, height) = supervisor_state.stream_size.read().fit((
+                        supervisor_state.display_width.load(Ordering::Acquire),
+                        supervisor_state.display_height.load(Ordering::Acquire),
+                    ));
+                    send_privacy_ack(
+                        &supervisor_state,
+                        &control_socket_ack,
+                        req.session_id,
+                        true,
+                        width,
+                        height,
+                        None,
+                    )
+                    .await;
+                    if supervisor_state.session_id.load(Ordering::Acquire) == req.session_id {
+                        supervisor_state
+                            .force_keyframe
+                            .store(true, Ordering::Release);
+                        supervisor_state.keyframe_notify.notify_one();
+                    }
+                    pending_privacy = None;
+                }
+            }
+            let now = Instant::now();
+            let need_auto_restore = retry.due(now, active_sid_now, virtual_active)
+                && !supervisor_state.reconnect_pending(now);
 
             if need_auto_restore {
                 let still_idle = {
                     let _guard = supervisor_state.session_lifecycle_lock.lock();
-                    if supervisor_state.session_id.load(Ordering::Acquire) == 0 {
+                    if supervisor_state.idle_cleanup_due_locked(Instant::now()) {
                         capture_paused.store(true, Ordering::Release);
                         if supervisor_state
                             .capture_primed
@@ -1755,7 +1780,10 @@ async fn idle_video(video: &Arc<Mutex<Pipeline>>, state: &Arc<ServerState>) {
         let Some(mut slot) = video.try_lock() else {
             return;
         };
-        if state.session_id.load(Ordering::Acquire) != 0 || slot.codec().is_none() {
+        let Some(_guard) = state.session_lifecycle_lock.try_lock() else {
+            return;
+        };
+        if !state.idle_cleanup_due_locked(Instant::now()) || slot.codec().is_none() {
             return;
         }
         slot.idle_take()

@@ -85,6 +85,13 @@ pub(super) struct Desktop {
 }
 
 impl Desktop {
+    pub(super) fn matches_display(&self, req: PrivacyDisplayRequest) -> bool {
+        let mode = |r: PrivacyDisplayRequest| {
+            crate::virtual_display::VirtualDisplaySpec::sanitized(r.width, r.height, r.refresh_rate)
+        };
+        req.enabled && self.display.is_some_and(|active| mode(active) == mode(req))
+    }
+
     pub(super) fn switched(&mut self, req: PrivacyDisplayRequest) {
         self.display = req.enabled.then_some(req);
     }
@@ -160,6 +167,19 @@ async fn reconnect_requires_hidden_windows_and_resumes_once_per_session() {
         refresh_rate: 60,
     };
     desktop.switched(req);
+    assert!(desktop.matches_display(PrivacyDisplayRequest {
+        session_id: 2,
+        ..req
+    }));
+    assert!(!desktop.matches_display(PrivacyDisplayRequest {
+        enabled: false,
+        ..req
+    }));
+    assert!(!desktop.matches_display(PrivacyDisplayRequest {
+        refresh_rate: 120,
+        ..req
+    }));
+    assert!(!desktop.matches_display(PrivacyDisplayRequest { width: 1280, ..req }));
     assert!(desktop.reconnect(2).is_none());
     desktop.hidden = Some(Vec::new());
     assert!(desktop.reconnect(0).is_none());

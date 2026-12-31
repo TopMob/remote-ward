@@ -7,6 +7,20 @@ const CONTROL_PLAIN_BUF: usize = 1 + core_protocol::MAX_CONTROL_PACKET_SIZE as u
 const CONTROL_WIRE_BUF: usize = CONTROL_PLAIN_BUF + 24;
 const CLIENT_KEYFRAME_COOLDOWN: Duration = Duration::from_millis(250);
 
+fn disconnect_client(
+    state: &ServerState,
+    socket: &core_transport::secure::Control,
+    sid: u64,
+    reason: &str,
+    release: impl FnOnce(),
+) -> bool {
+    retire_session(state, sid, None, || {
+        state.note_disconnect_locked(Some(reason), Instant::now());
+        release();
+        socket.clear_active();
+    })
+}
+
 fn is_local_lan_ip(ip: std::net::IpAddr) -> bool {
     if ip.is_loopback() {
         return true;
@@ -797,7 +811,7 @@ impl RemoteWardHost {
                                             let negotiated_fps =
                                                 negotiate_client_fps(hello.target_fps, config_fps);
                                             let prepared = encoder_setup::run(deadline, permit, move |pending| {
-                                                let plan = prepare_session(
+                                                let plan = encoder_setup::with_capture(pending, || prepare_session(
                                                     &session_state,
                                                     &slot,
                                                     &request,
@@ -805,7 +819,7 @@ impl RemoteWardHost {
                                                     (expected_token, active_sid, pending),
                                                     negotiated_fps,
                                                     initial_limits,
-                                                )?;
+                                                ))?;
                                                 let monitor = session_state.target_monitor_index.load(Ordering::Acquire);
                                                 let region = ScreenCaptureSession::monitor_region(monitor as usize);
                                                 Ok::<_, &'static str>((plan, monitor, region))
@@ -1547,18 +1561,15 @@ impl RemoteWardHost {
                                         if is_authorized_session =>
                                     {
                                         tracing::info!("Клиент отключился: {}", reason);
-                                        if retire_session(&state, active_sid, None, || {
-                                            state.session_lost.store(
-                                                matches!(
-                                                    reason.as_str(),
-                                                    "client_auto_reconnect" | "client_session_lost"
-                                                ),
-                                                Ordering::Release,
-                                            );
-                                            input_tx.enqueue_release();
-                                            socket.clear_active();
-                                            socket.clear_confirmed();
-                                        }) {
+                                        if disconnect_client(
+                                            &state,
+                                            &socket,
+                                            active_sid,
+                                            &reason,
+                                            || {
+                                                input_tx.enqueue_release();
+                                            },
+                                        ) {
                                             slow.store(false, Ordering::Relaxed);
                                             revision.fetch_add(1, Ordering::AcqRel);
                                             pending = None;
@@ -1740,6 +1751,60 @@ fn current_probe(
         && state.is_running.load(Ordering::Acquire)
         && revision.load(Ordering::Acquire) == version
         && started.elapsed() < Duration::from_secs(5)
+}
+
+#[tokio::test]
+async fn late_disconnect_keeps_the_next_clients_confirmed_channel() {
+    use core_transport::secure::Control;
+    let state = RemoteWardHost::new(HostConfig::default()).state();
+    state.session_id.store(71, Ordering::Release);
+    let host = Control::server(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
+    let addr = host.raw.local_addr().unwrap();
+    let raw = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let client = async {
+        let client = Control::connect(raw, addr, 55).await.unwrap();
+        let hello = ControlMessage::ClientHello(core_protocol::ClientHello {
+            client_token: 55,
+            ..Default::default()
+        });
+        client
+            .send_to(&hello.to_packet().unwrap(), addr)
+            .await
+            .unwrap();
+        let mut reply = [0; 32];
+        let (len, _) = client.recv_from(&mut reply).await.unwrap();
+        assert_eq!(&reply[..len], b"ready");
+    };
+    let server = async {
+        let mut wire = [0; 512];
+        let mut plain = [0; 512];
+        loop {
+            let (n, src) = host.raw.recv_from(&mut wire).await.unwrap();
+            if host
+                .incoming(src, 55, &wire[..n], &mut plain)
+                .await
+                .is_some()
+            {
+                assert!(disconnect_client(
+                    &state,
+                    &host,
+                    71,
+                    "client_manual_reconnect",
+                    || {}
+                ));
+                assert!(state.reconnect_pending(Instant::now()));
+                host.raw.writable().await.unwrap();
+                host.try_accept_session(src, 72, b"ready", Instant::now() + Duration::from_secs(2))
+                    .unwrap();
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(client, server)
+    })
+    .await
+    .unwrap();
 }
 
 #[test]

@@ -43,6 +43,7 @@ pub struct CongestionController {
     previous_backoff: bool,
     severe_loss: bool,
     clean_reports: u32,
+    recovering_capacity: bool,
     capture_divisor: u32,
     clean_capture_reports: u32,
 }
@@ -71,6 +72,7 @@ impl CongestionController {
             previous_backoff: false,
             severe_loss: false,
             clean_reports: 0,
+            recovering_capacity: false,
             capture_divisor: 1,
             clean_capture_reports: 0,
         }
@@ -318,6 +320,11 @@ impl CongestionController {
         } else {
             0.0
         };
+        if active && raw_loss_rate > 0.25 {
+            self.recovering_capacity = true;
+            let delivered = 1.0 - raw_loss_rate;
+            reduction = reduction.max((1.0 - 0.9 * delivered).min(0.75));
+        }
         if repair_pressure {
             reduction = reduction.max(repaired_rate.min(0.20));
         }
@@ -385,6 +392,14 @@ impl CongestionController {
                 } else {
                     step
                 };
+            if self.clean_reports >= 8 {
+                self.recovering_capacity = false;
+            }
+            let increment = if self.recovering_capacity {
+                increment.min((old_bitrate / 20).max(1))
+            } else {
+                increment
+            };
             self.current_bitrate_kbps = old_bitrate
                 .saturating_add(increment)
                 .min(self.config.max_bitrate_kbps);
@@ -432,10 +447,39 @@ mod tests {
     }
 
     #[test]
+    fn abrupt_capacity_drop_converges_before_the_heartbeat_timeout() {
+        let mut cc = CongestionController::new(CongestionConfig {
+            initial_bitrate_kbps: 100_000,
+            max_bitrate_kbps: 100_000,
+            ..Default::default()
+        });
+        let capacity = 8_000;
+        for _ in 0..2 {
+            let rate = cc.current_bitrate_kbps();
+            let loss = 1.0 - capacity as f32 / rate as f32;
+            cc.update_feedback_with_packet_stats(3_000, loss, 0, rate / 10);
+        }
+        assert!((7_000..=capacity).contains(&cc.current_bitrate_kbps()));
+        assert_eq!(cc.capture_fps(144), 36);
+        for _ in 0..60 {
+            let before = cc.current_bitrate_kbps();
+            let loss = (1.0 - capacity as f32 / before as f32).max(0.0);
+            let after = cc.update_feedback_with_packet_stats(3000, loss, 0, before / 10);
+            assert!(after <= before + before / 20);
+            assert!((6_800..=8_500).contains(&after));
+        }
+        for _ in 0..100 {
+            cc.update_feedback(3000, 0.);
+        }
+        assert_eq!(cc.current_bitrate_kbps(), 100_000);
+        assert_eq!(cc.capture_fps(144), 144);
+    }
+
+    #[test]
     fn growing_loss_cannot_weaken_backoff_with_repairs() {
         for repairs in [0, 40, 100, 180] {
             let mut previous = 15_000;
-            for loss in 0..=200 {
+            for loss in 0..=1000 {
                 let rate = stream().update_feedback_with_packet_stats(
                     5000,
                     loss as f32 / 1000.,

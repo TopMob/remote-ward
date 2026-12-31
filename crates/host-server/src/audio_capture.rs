@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use windows::core::{GUID, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE, RPC_E_DISCONNECTED};
 use windows::Win32::Media::Audio::{
-    eCapture, eCommunications, eConsole, eRender, IAudioCaptureClient, IAudioClient,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender, IAudioCaptureClient, IAudioClient,
     IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_E_BUFFER_ERROR,
     AUDCLNT_E_CPUUSAGE_EXCEEDED, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_DEVICE_IN_USE,
     AUDCLNT_E_ENDPOINT_CREATE_FAILED, AUDCLNT_E_NOT_INITIALIZED, AUDCLNT_E_NOT_STOPPED,
@@ -909,85 +909,53 @@ pub(crate) fn read_default_output_id(
 fn select_default_device(
     enumerator: &IMMDeviceEnumerator,
     source: CaptureSource,
-) -> Result<(windows::Win32::Media::Audio::IMMDevice, String), SessionOutcome> {
-    // SAFETY: enumerator calls remain inside the capture thread's MTA apartment.
-    unsafe {
-        let candidates: &[(EDataFlow, ERole)] = match source {
-            CaptureSource::SystemLoopback => &[(eRender, eConsole)],
-            CaptureSource::Microphone => &[(eCapture, eConsole), (eCapture, eCommunications)],
-        };
-        let mut rejected_virtual = None;
-        let mut last_err = None;
-        for &(flow, role) in candidates {
-            match enumerator.GetDefaultAudioEndpoint(flow, role) {
-                Ok(device) => {
-                    let name = crate::mic_output::read_device_friendly_name(&device);
-                    if should_reject_default_device(false, name.as_deref()) {
-                        rejected_virtual = name;
-                        continue;
-                    }
-                    match device_id(&device) {
-                        Ok(id) => return Ok((device, id)),
-                        Err(e) => last_err = Some(e),
-                    }
+) -> windows::core::Result<Option<(windows::Win32::Media::Audio::IMMDevice, String)>> {
+    let mut error = None;
+    for &(flow, role) in source.defaults() {
+        // SAFETY: enumerator calls remain inside the capture thread's MTA apartment.
+        match unsafe { enumerator.GetDefaultAudioEndpoint(flow, role) } {
+            Ok(device) => {
+                let name = crate::mic_output::read_device_friendly_name(&device);
+                if should_reject_default_device(false, name.as_deref()) {
+                    continue;
                 }
-                Err(e) => last_err = Some(e),
+                match device_id(&device) {
+                    Ok(id) => return Ok(Some((device, id))),
+                    Err(e) => error = Some(e),
+                }
             }
-        }
-        if let Some(name) = rejected_virtual {
-            return Err(SessionOutcome::Reinitialize {
-                reason: format!(
-                    "{}: default endpoint '{}' is a virtual cable; refusing loopback/capture",
-                    source.label(),
-                    name
-                ),
-                had_audio: false,
-            });
-        }
-        match last_err {
-            Some(e) if is_recoverable_wasapi_hresult(e.code()) => {
-                Err(SessionOutcome::Reinitialize {
-                    reason: format!("GetDefaultAudioEndpoint: {:?}", e.code()),
-                    had_audio: false,
-                })
-            }
-            Some(e) => Err(SessionOutcome::Fatal(Box::new(e))),
-            None => Err(SessionOutcome::Reinitialize {
-                reason: "GetDefaultAudioEndpoint: no endpoint".into(),
-                had_audio: false,
-            }),
+            Err(e) if e.code() == HRESULT_ERROR_NOT_FOUND => continue,
+            Err(e) => error = Some(e),
         }
     }
+    error.map_or(Ok(None), Err)
 }
 
 fn default_device_id_for_source(
     enumerator: &IMMDeviceEnumerator,
     source: CaptureSource,
 ) -> windows::core::Result<Option<String>> {
-    // SAFETY: enumerator calls remain inside the capture thread's MTA apartment.
-    unsafe {
-        let candidates: &[(EDataFlow, ERole)] = match source {
-            CaptureSource::SystemLoopback => &[(eRender, eConsole)],
-            CaptureSource::Microphone => &[(eCapture, eConsole), (eCapture, eCommunications)],
-        };
-        let mut saw_error = None;
-        for &(flow, role) in candidates {
-            match enumerator.GetDefaultAudioEndpoint(flow, role) {
-                Ok(device) => {
-                    let name = crate::mic_output::read_device_friendly_name(&device);
-                    if should_reject_default_device(false, name.as_deref()) {
-                        continue;
-                    }
-                    return device_id(&device).map(Some);
-                }
-                Err(e) if e.code() == HRESULT_ERROR_NOT_FOUND => continue,
-                Err(e) => saw_error = Some(e),
-            }
+    Ok(select_default_device(enumerator, source)?.map(|(_, id)| id))
+}
+
+fn wait_for_default_change(
+    changed: &AtomicBool,
+    running: &AtomicBool,
+    active: &mut impl FnMut() -> bool,
+    timeout: Duration,
+) -> Result<(), SessionOutcome> {
+    let start = Instant::now();
+    loop {
+        if !running.load(Ordering::Acquire) {
+            return Err(SessionOutcome::Stopped);
         }
-        match saw_error {
-            Some(e) => Err(e),
-            None => Ok(None),
+        if !active() {
+            return Err(SessionOutcome::Paused);
         }
+        if changed.swap(false, Ordering::AcqRel) || start.elapsed() >= timeout {
+            return Ok(());
+        }
+        std::thread::park_timeout(Duration::from_millis(50));
     }
 }
 
@@ -1071,6 +1039,17 @@ enum CaptureSource {
 }
 
 impl CaptureSource {
+    fn defaults(self) -> &'static [(EDataFlow, ERole)] {
+        match self {
+            Self::SystemLoopback => &[(eRender, eConsole), (eRender, eMultimedia)],
+            Self::Microphone => &[
+                (eCapture, eConsole),
+                (eCapture, eCommunications),
+                (eCapture, eMultimedia),
+            ],
+        }
+    }
+
     const fn label(self) -> &'static str {
         match self {
             Self::SystemLoopback => "WASAPI Loopback",
@@ -1102,12 +1081,7 @@ impl IMMNotificationClient_Impl for DeviceChanged_Impl {
         role: ERole,
         _: &PCWSTR,
     ) -> windows::core::Result<()> {
-        if match self.source {
-            CaptureSource::SystemLoopback => flow == eRender && role == eConsole,
-            CaptureSource::Microphone => {
-                flow == eCapture && (role == eCommunications || role == eConsole)
-            }
-        } {
+        if self.source.defaults().contains(&(flow, role)) {
             self.changed.store(true, Ordering::Release);
         }
         Ok(())
@@ -1430,10 +1404,33 @@ impl WasapiAudioCapture {
                         };
                     (device, explicit_id.to_string())
                 }
-                None => match select_default_device(&enumerator, source) {
-                    Ok(pair) => pair,
-                    Err(outcome) => return outcome,
-                },
+                None => {
+                    let mut waiting = false;
+                    let timeout = Duration::from_secs(if _registration.is_some() { 30 } else { 2 });
+                    loop {
+                        match select_default_device(&enumerator, source) {
+                            Ok(Some(pair)) => break pair,
+                            Ok(None) => {
+                                if !waiting {
+                                    tracing::warn!("{} suspended until a non-cable default endpoint is available", source.label());
+                                    waiting = true;
+                                }
+                                if let Err(outcome) = wait_for_default_change(
+                                    &changed, is_running, is_active, timeout,
+                                ) {
+                                    return outcome;
+                                }
+                            }
+                            Err(e) if is_recoverable_wasapi_hresult(e.code()) => {
+                                return SessionOutcome::Reinitialize {
+                                    reason: format!("GetDefaultAudioEndpoint: {:?}", e.code()),
+                                    had_audio: false,
+                                }
+                            }
+                            Err(e) => return SessionOutcome::Fatal(Box::new(e)),
+                        }
+                    }
+                }
             };
 
             let audio_client: IAudioClient = match device.Activate(CLSCTX_ALL, None) {
@@ -1803,7 +1800,25 @@ mod tests {
     }
 
     #[test]
-    fn output_listener_tracks_only_default_console_render_changes() {
+    fn missing_endpoint_wait_is_interruptible_and_consumes_changes() {
+        let changed = AtomicBool::new(true);
+        let running = AtomicBool::new(true);
+        let timeout = Duration::from_secs(1);
+        assert!(wait_for_default_change(&changed, &running, &mut || true, timeout).is_ok());
+        assert!(!changed.load(Ordering::Relaxed));
+        assert!(matches!(
+            wait_for_default_change(&changed, &running, &mut || false, timeout),
+            Err(SessionOutcome::Paused)
+        ));
+        running.store(false, Ordering::Release);
+        assert!(matches!(
+            wait_for_default_change(&changed, &running, &mut || true, timeout),
+            Err(SessionOutcome::Stopped)
+        ));
+    }
+
+    #[test]
+    fn output_listener_tracks_default_render_candidates() {
         let changed = Arc::new(AtomicBool::new(false));
         let sink: IMMNotificationClient = DeviceChanged {
             source: CaptureSource::SystemLoopback,
@@ -1813,6 +1828,7 @@ mod tests {
         for (flow, role, expected) in [
             (eCapture, eConsole, false),
             (eRender, eCommunications, false),
+            (eRender, eMultimedia, true),
             (eRender, eConsole, true),
         ] {
             // SAFETY: Invoke only this local sink. A null ID denotes no default device.

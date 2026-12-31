@@ -1,6 +1,7 @@
-use crate::launch_options::run_command;
 pub use crate::launch_options::Registration;
-use std::os::windows::ffi::OsStrExt;
+use crate::launch_options::{run_command, Launch};
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -101,12 +102,54 @@ pub fn status() -> Result<Registration, String> {
     ))
 }
 
+fn legacy_dir(exe: &Path, existing: &[u16]) -> Option<OsString> {
+    let quoted = existing.strip_suffix(&[b'"' as u16, 0])?;
+    let arg = quoted.rsplit(|c| *c == b'"' as u16).next()?;
+    let slashes = arg.iter().rev().take_while(|c| **c == b'\\' as u16).count();
+    let dir = &arg[..arg.len() - slashes / 2];
+    let path = OsString::from_wide(dir);
+    if !Path::new(&path).is_absolute() || exe.parent()?.as_os_str() == path {
+        return None;
+    }
+    let exe: Vec<_> = exe.as_os_str().encode_wide().collect();
+    (run_command(&exe, dir).ok()? == existing).then_some(path)
+}
+
+pub fn migrate_legacy(launch: &mut Launch) -> Result<(), String> {
+    let Some(existing) = read()? else {
+        return Ok(());
+    };
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let Some(old_dir) = legacy_dir(&exe, &existing) else {
+        return Ok(());
+    };
+    if matches!(launch, Launch::Auto(dir) if dir.as_os_str() != old_dir) {
+        return Ok(());
+    }
+    let expected = command_for_exe(&exe)?;
+    if read()?.as_ref() != Some(&existing) {
+        return Ok(());
+    }
+    update(Some(&expected))?;
+    if let Launch::Auto(dir) = launch {
+        *dir = exe
+            .parent()
+            .ok_or("Не найдена папка приложения")?
+            .to_owned();
+    }
+    Ok(())
+}
+
 pub fn set(enabled: bool) -> Result<(), String> {
     if !status()?.needs_change(enabled)? {
         return Ok(());
     }
-    let code = if enabled {
-        let command = command()?;
+    let command = enabled.then(command).transpose()?;
+    update(command.as_deref())
+}
+
+fn update(value: Option<&[u16]>) -> Result<(), String> {
+    let code = if let Some(command) = value {
         // SAFETY: `command` is null-terminated UTF-16 and lives for the duration of the call;
         // the byte count matches `command.len() * size_of::<u16>()`.
         unsafe {
@@ -116,7 +159,7 @@ pub fn set(enabled: bool) -> Result<(), String> {
                 VALUE_NAME,
                 REG_SZ.0,
                 Some(command.as_ptr().cast()),
-                (command.len() * 2) as u32,
+                std::mem::size_of_val(command) as u32,
             )
         }
     } else {
@@ -126,7 +169,7 @@ pub fn set(enabled: bool) -> Result<(), String> {
     if code != WIN32_ERROR(0) {
         return Err(io("Не удалось изменить автозапуск Windows", code));
     }
-    match (enabled, status()?) {
+    match (value.is_some(), status()?) {
         (true, Registration::Current) | (false, Registration::Missing) => Ok(()),
         _ => Err("Не удалось подтвердить изменение автозапуска Windows".into()),
     }
@@ -146,6 +189,42 @@ mod tests {
             r#""C:\Apps\Remote-Ward\client-app.exe" --autostart --config-dir "C:\Apps\Remote-Ward""#
         );
         assert_eq!(command_for_exe(exe).unwrap(), cmd);
+    }
+
+    #[test]
+    fn legacy_entry_matches_only_the_same_exe_with_an_old_absolute_directory() {
+        let exe = Path::new(r"E:\Мои проекты\remote-ward\target\release\client-app.exe");
+        let wide: Vec<_> = exe.as_os_str().encode_wide().collect();
+        let entry =
+            |dir: &str| run_command(&wide, &dir.encode_utf16().collect::<Vec<_>>()).unwrap();
+        for dir in [
+            r"E:\Мои проекты\remote-ward",
+            r"D:\",
+            r"\\server\share\Ward",
+        ] {
+            let old = entry(dir);
+            assert_eq!(legacy_dir(exe, &old), Some(OsString::from(dir)));
+            assert!(legacy_dir(Path::new(r"D:\Ward\client-app.exe"), &old).is_none());
+        }
+        assert!(legacy_dir(exe, &command_for_exe(exe).unwrap()).is_none());
+        assert!(legacy_dir(exe, &entry("relative")).is_none());
+    }
+
+    #[test]
+    fn migration_rejects_modified_commands_and_malformed_quoting() {
+        let exe = Path::new(r"C:\Ward\client-app.exe");
+        for args in [
+            r#"--autostart --config-dir "D:\old" --extra"#,
+            r#"--no-elevate --autostart --config-dir "D:\old""#,
+            r#"--autostart --config-dir "D:\old" --config-dir "D:\other""#,
+            r#"--autostart --config-dir "D:\""#,
+            r#"--autostart --config-dir "D:\old"#,
+            r#"--autostart --config-dir D:\old"#,
+        ] {
+            let raw = format!("\"{}\" {args}\0", exe.display());
+            assert!(legacy_dir(exe, &raw.encode_utf16().collect::<Vec<_>>()).is_none());
+        }
+        assert!(legacy_dir(exe, &[]).is_none());
     }
 
     #[test]

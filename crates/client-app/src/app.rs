@@ -1493,7 +1493,7 @@ pub async fn launch_from_args() -> Result<(), Box<dyn std::error::Error + Send +
     use crate::launch_options::{parse_with_options, Launch};
 
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let parsed = parse_with_options(raw_args.iter().cloned())?;
+    let mut parsed = parse_with_options(raw_args.iter().cloned())?;
     let activate = matches!(&parsed.launch, Launch::Manual(_));
     let Some(instance) = tray::Instance::acquire(activate)? else {
         return Ok(());
@@ -1531,6 +1531,9 @@ pub async fn launch_from_args() -> Result<(), Box<dyn std::error::Error + Send +
         Some(extra) => format!("{primary}\n{extra}"),
         None => primary,
     };
+    if let Err(error) = windows_startup::migrate_legacy(&mut parsed.launch) {
+        elevation_warning = Some(combine_error(error, elevation_warning));
+    }
     match parsed.launch {
         Launch::Manual(host) => {
             let mut config = AppConfig::load().inspect_err(|_| {

@@ -316,7 +316,7 @@ fn try_send_keyframe_request(
 #[derive(Default)]
 struct DecodeOrder {
     last: Option<u32>,
-    pending: Vec<core_transport::ReassembledFrame>,
+    pending: Vec<(core_transport::ReassembledFrame, Instant)>,
     gap_since: Option<Instant>,
 }
 
@@ -363,18 +363,22 @@ impl DecodeOrder {
         }
         if frame.is_keyframe {
             self.pending
-                .retain(|p| core_transport::is_newer_frame(p.frame_id, frame.frame_id));
+                .retain(|(p, _)| core_transport::is_newer_frame(p.frame_id, frame.frame_id));
             self.last = Some(frame.frame_id.wrapping_sub(1));
         }
-        if !self.pending.iter().any(|p| p.frame_id == frame.frame_id) {
-            self.pending.push(frame);
+        if !self
+            .pending
+            .iter()
+            .any(|(p, _)| p.frame_id == frame.frame_id)
+        {
+            self.pending.push((frame, now));
         }
         while let Some(last) = self.last {
             let next = last.wrapping_add(1);
-            let Some(pos) = self.pending.iter().position(|p| p.frame_id == next) else {
+            let Some(pos) = self.pending.iter().position(|(p, _)| p.frame_id == next) else {
                 break;
             };
-            if send(self.pending.swap_remove(pos)) {
+            if send(self.pending.swap_remove(pos).0) {
                 *self = Self::default();
                 return true;
             }
@@ -386,7 +390,7 @@ impl DecodeOrder {
             *self = Self::default();
             return true;
         } else {
-            self.gap_since.get_or_insert(now);
+            self.gap_since = self.pending.iter().map(|(_, at)| *at).min();
         }
         false
     }
@@ -1758,6 +1762,35 @@ mod tests {
         assert!(order.pending.is_empty());
         assert!(order.gap_since.is_none());
         assert!(order.last.is_none());
+    }
+
+    #[test]
+    fn consecutive_gaps_use_the_oldest_still_blocked_frame() {
+        let start = Instant::now();
+        let mut order = DecodeOrder::default();
+        let mut decoded = Vec::new();
+        let budget = Duration::from_millis(12);
+        for (id, ms) in [(0, 0), (2, 1), (4, 9), (1, 11), (5, 14), (3, 19)] {
+            let at = start + Duration::from_millis(ms);
+            assert!(!order.expire(at, budget, budget, false));
+            assert!(!order.receive(
+                core_transport::ReassembledFrame {
+                    frame_id: id,
+                    is_keyframe: id == 0,
+                    ..Default::default()
+                },
+                at,
+                |f| {
+                    decoded.push(f.frame_id);
+                    false
+                }
+            ));
+            if ms == 14 {
+                assert_eq!(order.gap_since, Some(start + Duration::from_millis(9)));
+            }
+        }
+        assert_eq!(decoded, [0, 1, 2, 3, 4, 5]);
+        assert!(order.gap_since.is_none());
     }
 
     #[test]

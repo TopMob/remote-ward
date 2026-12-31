@@ -2170,7 +2170,11 @@ pub(super) async fn spawn_streaming_pipeline(
                                 pts_us = assembled_frame.timestamp_us,
                                 "reassembled"
                             );
-                            if assembled_frame.is_keyframe {
+                            if assembled_frame.is_keyframe
+                                && order
+                                    .last
+                                    .is_none_or(|last| core_transport::is_newer_frame(fid, last))
+                            {
                                 need_idr = false;
                             }
                             need_idr |= order.receive(assembled_frame, Instant::now(), |frame| {

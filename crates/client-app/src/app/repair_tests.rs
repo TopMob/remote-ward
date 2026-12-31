@@ -251,7 +251,7 @@ fn repair_limits_include_jitter_queue_and_decoder() {
         let mut receiver = FrameReassembler::new(policy.max_age(30_000));
         receiver.process_packet_at(&packet[0], start).unwrap();
         let order = DecodeOrder {
-            pending: vec![Default::default(); pending],
+            pending: vec![(Default::default(), start); pending],
             ..Default::default()
         };
         let mut sent = 0;

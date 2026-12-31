@@ -354,6 +354,7 @@ impl RemoteWardHost {
 
         // Структура исходящего кадра для развязки захвата экрана и сетевой отправки с пейсингом
         struct OutgoingVideoFrame {
+            queued_at: Option<Instant>,
             keyframe: bool,
             generation: host_encode::Generation,
             session_id: u64,
@@ -427,6 +428,19 @@ impl RemoteWardHost {
                                 sent, total = frame.packet_count,
                                 duration_us = start.elapsed().as_micros() as u64, "frame sent");
                             if active() {
+                                let send_duration = start.elapsed();
+                                sender_state.measure(frame.session_id, |s| {
+                                    if let Some(at) = frame.queued_at {
+                                        s.queue_max_us = s.queue_max_us.max(start.duration_since(at).as_micros() as u64);
+                                    }
+                                    s.send_max_us = s.send_max_us.max(send_duration.as_micros() as u64);
+                                    if result.is_ok() && sent == frame.packet_count {
+                                        s.video_sent += 1;
+                                        s.last_sent_id = Some(frame.frame_id);
+                                    } else {
+                                        s.video_send_errors += 1;
+                                    }
+                                });
                                 sender_state.video_packets_sent_window.fetch_add(sent as u32, Ordering::Relaxed);
                                 if let Err((_, e)) = result {
                                     tracing::warn!(sent, total = frame.packet_count, %e, "video send failed");
@@ -436,6 +450,7 @@ impl RemoteWardHost {
                                             && queue.invalidate_chain(
                                                 |next| next.keyframe,
                                                 |old| {
+                                                    sender_state.measure(old.session_id, |s| s.queue_discards += 1);
                                                     let _ = packet_pool_tx.try_send(old.packets);
                                                 },
                                             )
@@ -502,18 +517,20 @@ impl RemoteWardHost {
                 }
                 if let Some(target_addr) = *state_audio.client_endpoint.read() {
                     let active_sid = state_audio.session_id.load(Ordering::Relaxed);
+                    state_audio.measure(active_sid, |s| s.audio_chunks += 1);
                     audio_tx.send(
                         active_sid,
                         core_protocol::ChannelId::AudioHostToClient,
                         timestamp_us,
                         pcm_data,
                         |datagram| {
-                            let counter =
-                                if video_socket_audio.send_to(datagram, target_addr).is_ok() {
-                                    &state_audio.audio_packets_sent_window
-                                } else {
-                                    &state_audio.audio_send_errors_window
-                                };
+                            let sent = video_socket_audio.send_to(datagram, target_addr).is_ok();
+                            state_audio.measure_audio(active_sid, sent);
+                            let counter = if sent {
+                                &state_audio.audio_packets_sent_window
+                            } else {
+                                &state_audio.audio_send_errors_window
+                            };
                             counter.fetch_add(1, Ordering::Relaxed);
                         },
                     );
@@ -593,8 +610,10 @@ impl RemoteWardHost {
                 let _ = packet_pool_tx_capture.try_send(packets);
                 return false;
             }
+            let mut discarded = 0;
             let broken = queue.push(
                 OutgoingVideoFrame {
+                    queued_at: output_state.diagnostics.as_ref().map(|_| Instant::now()),
                     keyframe: unit.keyframe,
                     generation: unit.generation,
                     session_id: unit.session_id,
@@ -605,10 +624,19 @@ impl RemoteWardHost {
                 },
                 unit.keyframe,
                 |old| {
+                    discarded += 1;
                     let _ = packet_pool_tx_capture.try_send(old.packets);
                 },
             );
             drop(queue);
+            output_state.measure(unit.session_id, |s| {
+                s.encoded += 1;
+                s.encoded_bytes += unit.bytes.len() as u64;
+                s.encode_max_us = s.encode_max_us.max(unit.encode_us);
+                s.keyframes += u32::from(unit.keyframe);
+                s.queue_discards += discarded;
+                s.queue_overflows += u32::from(broken);
+            });
             if broken {
                 if idr_retry_output
                     .lock()
@@ -702,14 +730,21 @@ impl RemoteWardHost {
                     refresh,
                     settings,
                 };
-                state_capture
-                    .capture_us
-                    .store(frame_time.age_us(), Ordering::Relaxed);
+                let age = frame_time.age_us();
+                state_capture.capture_us.store(age, Ordering::Relaxed);
+                state_capture.measure(session_id, |s| {
+                    s.captured += 1;
+                    s.capture_age_max_us = s.capture_age_max_us.max(age);
+                });
                 match slot.submit(&frame, info, &output) {
                     Ok(()) => {
                         *last_capture_frame_at_cb.lock() = Instant::now();
                     }
                     Err(error) => {
+                        state_capture.measure(session_id, |s| match error {
+                            EncodeError::Busy => s.encoder_busy += 1,
+                            _ => s.encode_errors += 1,
+                        });
                         if refresh || !matches!(error, EncodeError::Busy) {
                             state_capture.force_keyframe.store(true, Ordering::Release);
                             state_capture.keyframe_notify.notify_one();
@@ -835,6 +870,7 @@ impl RemoteWardHost {
         let mut failed_switch: Option<(u32, bool, Instant)> = None;
         let mut refresh_task: Option<tokio::task::JoinHandle<Option<Duration>>> = None;
         let mut refresh_retry_at: Option<Instant> = None;
+        let mut recorder = super::diagnostics::Recorder::default();
         let mut next_sleep = Duration::from_millis(100);
         loop {
             let should_stop = tokio::select! {
@@ -876,6 +912,11 @@ impl RemoteWardHost {
                         .capture_fps(supervisor_state.target_fps.load(Ordering::Acquire))
                 },
                 Ordering::Release,
+            );
+            recorder.poll(
+                &supervisor_state,
+                active_sid_now,
+                capture_rate.load(Ordering::Acquire),
             );
             let closed = capture_session
                 .as_ref()

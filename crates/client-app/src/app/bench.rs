@@ -1,6 +1,8 @@
 use super::*;
-use std::io::{self, Write};
-use std::time::SystemTime;
+use host_server::bench::{now_ms, Role};
+pub(super) fn start() -> Option<std::sync::mpsc::SyncSender<Sample>> {
+    host_server::bench::start(Role::Client)
+}
 
 #[derive(Default)]
 pub(super) struct Timings(Vec<u32>);
@@ -86,13 +88,6 @@ impl QueueAge {
     pub fn take(&self) -> Option<u64> {
         self.max_us.swap(0, Ordering::Relaxed).checked_sub(1)
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 #[derive(serde::Serialize)]
@@ -193,43 +188,6 @@ impl Sample {
     }
 }
 
-fn write_samples(
-    mut output: impl Write,
-    samples: std::sync::mpsc::Receiver<Sample>,
-) -> io::Result<()> {
-    for sample in samples {
-        serde_json::to_writer(&mut output, &sample)?;
-        output.write_all(b"\n")?;
-        output.flush()?;
-    }
-    Ok(())
-}
-
-pub(super) fn start() -> Option<std::sync::mpsc::SyncSender<Sample>> {
-    let dir = std::path::PathBuf::from(std::env::var_os("REMOTE_WARD_BENCH_DIR")?);
-    if !dir.is_absolute() {
-        tracing::warn!("Benchmark directory must be absolute");
-        return None;
-    }
-    let (tx, rx) = std::sync::mpsc::sync_channel(4);
-    let path = dir.join(format!("client-{}.jsonl", now_ms()));
-    match std::thread::Builder::new()
-        .name("benchmark-writer".into())
-        .spawn(move || {
-            if let Err(error) = std::fs::File::create_new(path)
-                .and_then(|file| write_samples(io::BufWriter::new(file), rx))
-            {
-                tracing::warn!(kind = ?error.kind(), "Benchmark recording stopped");
-            }
-        }) {
-        Ok(_) => Some(tx),
-        Err(_) => {
-            tracing::warn!("Benchmark writer unavailable");
-            None
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,7 +232,7 @@ mod tests {
         tx.send(sample).unwrap();
         drop(tx);
         let mut output = Vec::new();
-        write_samples(&mut output, rx).unwrap();
+        host_server::bench::write_samples(&mut output, rx).unwrap();
         let record: serde_json::Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(record["interval_us"], 1_000_000);
         assert_eq!(record["startup_us"], 55_000);

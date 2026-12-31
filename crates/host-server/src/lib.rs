@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod audio_capture;
+pub mod bench;
 pub mod clipboard;
 pub mod credentials;
 pub mod mic_output;

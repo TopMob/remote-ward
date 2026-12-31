@@ -1,5 +1,6 @@
 mod control;
 mod desktop;
+mod diagnostics;
 mod discovery;
 mod encoder_setup;
 mod session;
@@ -621,6 +622,7 @@ pub struct PrivacyDisplayRequest {
 }
 
 pub struct ServerState {
+    diagnostics: Option<diagnostics::Counters>,
     pub client_endpoint: Arc<RwLock<Option<SocketAddr>>>,
     pub client_control_endpoint: Arc<RwLock<Option<SocketAddr>>>,
     pub public_endpoint: Arc<RwLock<Option<SocketAddr>>>,
@@ -778,6 +780,8 @@ impl RemoteWardHost {
         let congestion = Arc::new(RwLock::new(CongestionController::new(cc_config)));
 
         let state = Arc::new(ServerState {
+            diagnostics: std::env::var_os("REMOTE_WARD_BENCH_DIR")
+                .map(|_| diagnostics::Counters::default()),
             client_endpoint: Arc::new(RwLock::new(None)),
             client_control_endpoint: Arc::new(RwLock::new(None)),
             public_endpoint: Arc::new(RwLock::new(None)),

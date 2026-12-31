@@ -129,8 +129,12 @@ impl Playback {
         let rate = rate as u64;
         // Include both queues. Drain accumulated delay gently after the link recovers.
         let buffered = frames as u64 + u64::from(padding) * 48_000 / rate;
-        let step = if !starting && buffered > 48 * (25 + u64::from(self.extra_ms)) {
-            48_240 // +0.5%, about two seconds per 10 ms of excess audio
+        let target = 48 * (20 + u64::from(self.extra_ms));
+        let padding_48k = u64::from(padding) * 48_000 / rate;
+        let step = if !starting && buffered > target + 240 {
+            48_240
+        } else if !starting && padding_48k > 240 && buffered < target {
+            48_000 - (target - buffered).min(240)
         } else {
             48_000
         };
@@ -139,7 +143,6 @@ impl Playback {
             .min(available as u64);
         // Fade only when total buffered audio is low (<= 10 ms), our queue ran dry,
         // and the hardware buffer is nearly empty (<= 5 ms) — never on normal playback or startup.
-        let padding_48k = u64::from(padding) * 48_000 / rate;
         let will_consume = (self.phase + count * step) / rate;
         let fade = if !starting
             && buffered <= 480
@@ -503,6 +506,29 @@ mod tests {
             960
         );
         assert_eq!(b.extra_ms, 0);
+    }
+
+    #[test]
+    fn playback_tracks_a_faster_output_clock_without_periodic_restarts() {
+        for rate in [44_100, 48_000, 96_000] {
+            let start = Instant::now();
+            let mut playback = Playback::default();
+            let mut q = VecDeque::from(vec![0; 3840]);
+            let mut padding = playback.render(&mut q, rate, 0, rate, start);
+            for tick in 1..=2000 {
+                padding = padding.saturating_sub(rate / 100 + 1);
+                q.extend([0; 1920]);
+                padding += playback.render(
+                    &mut q,
+                    rate / 20 - padding,
+                    padding,
+                    rate,
+                    start + Duration::from_millis(tick * 10),
+                );
+                assert!((rate / 80..=rate / 40).contains(&padding));
+            }
+            assert_eq!(playback.underruns, 0);
+        }
     }
 
     #[test]

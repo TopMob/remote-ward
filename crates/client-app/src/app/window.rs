@@ -1,5 +1,105 @@
 use super::*;
+fn completed_video(
+    pending: &mut Option<PendingPresentation>,
+    outcome: Option<crate::renderer::PresentOutcome>,
+    recovery: &Recovery,
+    generation: u64,
+) -> Option<PendingPresentation> {
+    use crate::renderer::PresentOutcome;
+    if outcome == Some(PresentOutcome::StillDrawing) {
+        return None;
+    }
+    pending.take().filter(|frame| {
+        outcome == Some(PresentOutcome::Presented)
+            && recovery.accepts_frame(frame.queued_at, frame.recovery_epoch, generation)
+    })
+}
+
+#[test]
+fn busy_video_commits_once_on_retry_and_rejects_stale_frames() {
+    use crate::renderer::PresentOutcome::*;
+    let now = Instant::now();
+    let recovery = Recovery::new(now);
+    let frame = || {
+        Some(PendingPresentation {
+            queued_at: now,
+            recovery_epoch: 7,
+            width: 640,
+            height: 480,
+            latency_us: 100,
+            render_start: now,
+        })
+    };
+    let mut pending = frame();
+    assert!(completed_video(&mut pending, Some(StillDrawing), &recovery, 7).is_none());
+    assert!(completed_video(&mut pending, Some(Presented), &recovery, 7).is_some());
+    assert!(completed_video(&mut pending, Some(Presented), &recovery, 7).is_none());
+    for (outcome, generation) in [(Some(Presented), 8), (Some(Occluded), 7), (None, 7)] {
+        let mut pending = frame();
+        assert!(completed_video(&mut pending, outcome, &recovery, generation).is_none());
+        assert!(pending.is_none());
+    }
+}
+
 impl RemoteWardClientApp {
+    fn finish_video_present(&mut self, outcome: Option<crate::renderer::PresentOutcome>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let Some(frame) = completed_video(
+            &mut session.pending_presentation,
+            outcome,
+            &session.recovery,
+            session.recovery_epoch.load(Ordering::Acquire),
+        ) else {
+            return;
+        };
+        self.frames_rendered += 1;
+        session.metrics.presented_gap.record(self.last_hud_present);
+        session.metrics.presented.fetch_add(1, Ordering::Relaxed);
+        if !session.recovery.has_presented() {
+            let now = Instant::now();
+            let timing = session.startup.summary(now);
+            session.metrics.startup_us.store(
+                (now - session.startup.started).as_micros() as u64,
+                Ordering::Relaxed,
+            );
+            tracing::info!(
+                %timing,
+                session_id = session.session_id,
+                width = frame.width,
+                height = frame.height,
+                "first frame presented"
+            );
+            self.launcher_ui.hud.startup = Some(timing);
+        }
+        let was_live = session.accepts_input();
+        session
+            .recovery
+            .present(session.recovery.epoch(), Instant::now());
+        let live =
+            session.recovery.status() == Status::Live && session.is_running.load(Ordering::Acquire);
+        if live {
+            self.auto_reconnect = None;
+        }
+        self.clear_stream_notice = !was_live && live;
+        session.input_suspended.store(!live, Ordering::Release);
+        let render_us = frame
+            .render_start
+            .elapsed()
+            .as_micros()
+            .min(u32::MAX as u128) as u32;
+        session
+            .metrics
+            .render_us
+            .store(render_us, Ordering::Relaxed);
+        session.metrics.decode_us.store(
+            frame.latency_us.min(u32::MAX as u64) as u32,
+            Ordering::Relaxed,
+        );
+        tracing::trace!(render_us, decode_us = frame.latency_us, "present submitted");
+    }
+
     fn remote_cursor_for_draw(&self) -> Option<(Arc<DecodedCursorShape>, i32, i32)> {
         if self.launcher_ui.show_overlay
             || self.stream_notice().is_some()
@@ -1113,6 +1213,9 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
             };
 
             if let Some(frame) = latest_frame {
+                if let Some(session) = &mut self.session {
+                    session.pending_presentation = None;
+                }
                 self.launcher_ui.hud.gpu = matches!(&frame.payload, StreamFrameData::Gpu { .. });
                 self.last_decode_ms = frame.latency_us as f64 / 1000.0;
                 self.last_frame_size = (frame.width, frame.height);
@@ -1190,73 +1293,32 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                 } else if !self.draw_remote_cursor() {
                     return;
                 }
+                if drew_frame {
+                    if let Some(session) = &mut self.session {
+                        session.pending_presentation = Some(PendingPresentation {
+                            queued_at: frame.queued_at,
+                            recovery_epoch: frame.recovery_epoch,
+                            width: frame.width,
+                            height: frame.height,
+                            latency_us: frame.latency_us,
+                            render_start,
+                        });
+                    }
+                }
                 if self.renderer.is_some() {
-                    match self.paint_egui_and_present(
+                    let outcome = self.paint_egui_and_present(
                         screen_w,
                         screen_h,
                         overlay_draw_data,
                         "HUD over video",
-                    ) {
+                    );
+                    if outcome == Some(crate::renderer::PresentOutcome::Presented) {
+                        self.last_hud_present = Instant::now();
+                    }
+                    self.finish_video_present(outcome);
+                    match outcome {
                         Some(crate::renderer::PresentOutcome::Presented) => {
                             self.needs_redraw = false;
-                            self.last_hud_present = Instant::now();
-                            if drew_frame {
-                                if let Some(session) = &mut self.session {
-                                    if !session.recovery.accepts_frame(
-                                        frame.queued_at,
-                                        frame.recovery_epoch,
-                                        session.recovery_epoch.load(Ordering::Acquire),
-                                    ) {
-                                        return;
-                                    }
-                                    self.frames_rendered += 1;
-                                    session.metrics.presented_gap.record(self.last_hud_present);
-                                    session.metrics.presented.fetch_add(1, Ordering::Relaxed);
-                                    if !session.recovery.has_presented() {
-                                        let now = Instant::now();
-                                        let timing = session.startup.summary(now);
-                                        session.metrics.startup_us.store(
-                                            (now - session.startup.started).as_micros() as u64,
-                                            Ordering::Relaxed,
-                                        );
-                                        tracing::info!(
-                                            %timing,
-                                            session_id = session.session_id,
-                                            width = frame.width,
-                                            height = frame.height,
-                                            "first frame presented"
-                                        );
-                                        self.launcher_ui.hud.startup = Some(timing);
-                                    }
-                                    let was_live = session.accepts_input();
-                                    session
-                                        .recovery
-                                        .present(session.recovery.epoch(), Instant::now());
-                                    let live = session.recovery.status() == Status::Live
-                                        && session.is_running.load(Ordering::Acquire);
-                                    if live {
-                                        self.auto_reconnect = None;
-                                    }
-                                    self.clear_stream_notice = !was_live && live;
-                                    session.input_suspended.store(!live, Ordering::Release);
-                                    let render_us =
-                                        render_start.elapsed().as_micros().min(u32::MAX as u128)
-                                            as u32;
-                                    session
-                                        .metrics
-                                        .render_us
-                                        .store(render_us, Ordering::Relaxed);
-                                    session.metrics.decode_us.store(
-                                        frame.latency_us.min(u32::MAX as u64) as u32,
-                                        Ordering::Relaxed,
-                                    );
-                                    tracing::trace!(
-                                        render_us,
-                                        decode_us = frame.latency_us,
-                                        "present submitted"
-                                    );
-                                }
-                            }
                         }
                         Some(crate::renderer::PresentOutcome::StillDrawing) => {
                             if let Some(session) = self.session.as_ref().filter(|_| drew_frame) {
@@ -1312,25 +1374,30 @@ impl ApplicationHandler<tray::Event> for RemoteWardClientApp {
                     .renderer
                     .as_mut()
                     .map(|d3d11| d3d11.redraw_last_frame());
+                let redrew_video = matches!(redraw_res, Some(Ok(true)));
                 if let Some(Err(e)) = redraw_res {
                     if self.handle_renderer_error("HUD redraw_last_frame", &e) {
                         return;
                     }
-                } else if matches!(redraw_res, Some(Ok(true))) && !self.draw_remote_cursor() {
+                } else if redrew_video && !self.draw_remote_cursor() {
                     return;
                 }
 
                 if self.renderer.is_some() {
-                    match self.paint_egui_and_present(
+                    let outcome = self.paint_egui_and_present(
                         screen_w,
                         screen_h,
                         overlay_draw_data,
                         "HUD idle",
-                    ) {
+                    );
+                    if outcome == Some(crate::renderer::PresentOutcome::Presented) {
+                        self.last_hud_present = Instant::now();
+                        self.clear_stream_notice = false;
+                    }
+                    self.finish_video_present(if redrew_video { outcome } else { None });
+                    match outcome {
                         Some(crate::renderer::PresentOutcome::Presented) => {
-                            self.clear_stream_notice = false;
                             self.needs_redraw = false;
-                            self.last_hud_present = Instant::now();
                         }
                         Some(crate::renderer::PresentOutcome::StillDrawing) => {
                             self.needs_redraw = true;

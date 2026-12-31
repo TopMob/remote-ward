@@ -547,7 +547,17 @@ impl StartupTiming {
     }
 }
 
+struct PendingPresentation {
+    queued_at: Instant,
+    recovery_epoch: u64,
+    width: u32,
+    height: u32,
+    latency_us: u64,
+    render_start: Instant,
+}
+
 pub struct StreamingSession {
+    pending_presentation: Option<PendingPresentation>,
     startup: StartupTiming,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     _decoder: DecoderWorker,

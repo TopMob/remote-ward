@@ -2211,6 +2211,7 @@ pub(super) async fn spawn_streaming_pipeline(
     };
 
     let session = StreamingSession {
+        pending_presentation: None,
         startup: StartupTiming {
             started,
             prepared,

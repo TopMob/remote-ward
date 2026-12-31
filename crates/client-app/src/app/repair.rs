@@ -87,9 +87,9 @@ impl RepairPolicy {
         let expected = order.next_expected();
         let waiting_for_key = expected.is_none() && !receiver.has_pending_keyframe();
         let next_partial = expected.is_some_and(|id| receiver.is_frame_pending(id));
-        let reserve = Duration::from_micros(
-            u64::from(self.decode_us) + u64::from(sample.jitter_us.min(20_000)),
-        );
+        let decode = Duration::from_micros(self.decode_us.into());
+        let jitter = Duration::from_micros(sample.jitter_us.min(20_000).into());
+        let reserve = decode + jitter.min(wait.saturating_sub(decode) / 2);
         let period = Duration::from_secs_f64(1.0 / f64::from(self.fps));
         let slots = DECODE_ORDER_MAX_PENDING.saturating_sub(order.pending.len()) as u32;
         let gap_age = order

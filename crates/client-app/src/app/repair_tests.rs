@@ -211,6 +211,34 @@ fn repair_does_not_spend_requests_on_an_orphan_reference_after_reset() {
 }
 
 #[test]
+fn jitter_after_a_stall_still_allows_a_timely_lan_repair() {
+    let start = Instant::now();
+    let mut policy = repair::RepairPolicy::new(144, false);
+    let mut receiver = FrameReassembler::new(policy.max_age(3000));
+    let packets = FramePacketizer::packetize_to_datagrams(7, 2, 1, true, &[1; 16], 8);
+    receiver.process_packet_at(&packets[0], start).unwrap();
+    let mut requests = Vec::new();
+    let refresh = policy.poll(
+        start + Duration::from_millis(6),
+        &DecodeOrder::default(),
+        &mut receiver,
+        repair::Feedback {
+            latest: Some(3),
+            rtt_us: 3000,
+            jitter_us: 181000,
+            decode_us: 8000,
+        },
+        |id, indices| requests.push((id, indices)),
+    );
+    assert!(!refresh);
+    assert_eq!(requests, vec![(2, vec![1])]);
+    assert!(receiver
+        .process_packet_at(&packets[1], start + Duration::from_millis(9))
+        .unwrap()
+        .is_some());
+}
+
+#[test]
 fn repair_limits_include_jitter_queue_and_decoder() {
     let start = Instant::now();
     let packet = FramePacketizer::packetize_to_datagrams(7, 2, 1, true, &[1; 16], 8);

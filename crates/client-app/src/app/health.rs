@@ -33,12 +33,19 @@ impl Heartbeat {
     pub fn ping(&mut self, now: Instant) -> (u32, u64) {
         self.sequence = self.sequence.wrapping_add(1);
         let timestamp = now.duration_since(self.origin).as_micros() as u64;
-        if self.pending.len() >= 4 {
+        if self.pending.len() >= 6 {
             self.pending.pop_front();
         }
         let ping = (self.sequence, timestamp);
         self.pending.push_back(ping);
         ping
+    }
+
+    pub fn retry(&mut self, ping: (u32, u64), now: Instant) -> Option<(u32, u64)> {
+        if self.pending.back() != Some(&ping) {
+            return None;
+        }
+        Some(self.ping(now))
     }
 
     pub fn pong(&mut self, sequence: u32, timestamp: u64, now: Instant) -> Option<u32> {
@@ -489,6 +496,24 @@ mod video_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_heartbeat_gets_a_distinct_retry_and_late_echo_is_ignored() {
+        let t = Instant::now();
+        let mut h = Heartbeat::new(t);
+        let first = h.ping(t);
+        let at = t + PING_INTERVAL / 2;
+        let retry = h.retry(first, at).unwrap();
+        assert_ne!(first, retry);
+        assert!(h.retry(first, at).is_none());
+        let now = at + Duration::from_millis(4);
+        assert_eq!(h.pong(retry.0, retry.1, now), Some(4000));
+        assert_eq!(h.pong(first.0, first.1, now), None);
+        let next = h.ping(t + PING_INTERVAL);
+        h.pong(next.0, next.1, t + PING_INTERVAL + Duration::from_millis(5))
+            .unwrap();
+        assert!(h.retry(next, t + PING_INTERVAL * 2).is_none());
+    }
 
     #[test]
     fn only_a_fresh_outstanding_echo_counts() {

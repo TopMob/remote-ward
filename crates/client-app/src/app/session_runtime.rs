@@ -1567,6 +1567,7 @@ pub(super) async fn spawn_streaming_pipeline(
     let commands = control_cmd_tx.clone();
     tasks.push(tokio::spawn(async move {
         let mut caps_attempts = 1u32;
+        let mut audio_ticks = 0u32;
         let mut ticks = tokio::time::interval(health::PING_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while is_running_ping.load(Ordering::Acquire) {
@@ -1589,7 +1590,9 @@ pub(super) async fn spawn_streaming_pipeline(
                 });
             }
             let (sequence, send_timestamp_us) = heartbeat_tx.lock().ping(Instant::now());
-            if !audio_ping.confirmed.load(Ordering::Acquire) || sequence % 20 == 0 {
+            audio_ticks += 1;
+            if !audio_ping.confirmed.load(Ordering::Acquire) || audio_ticks == 20 {
+                audio_ticks = 0;
                 let _ = commands.send(ControlMessage::SetHostAudioEnabled {
                     session_id,
                     enabled: audio_ping.enabled.load(Ordering::Acquire),
@@ -1605,13 +1608,31 @@ pub(super) async fn spawn_streaming_pipeline(
                     });
                 }
             }
-            let ping = ControlMessage::Ping {
-                session_id,
-                sequence,
-                send_timestamp_us,
-            };
-            if let Ok(b) = ping.to_packet() {
-                let _ = ctrl_socket_ping.send_to(&b, host_ctrl_addr).await;
+            let first = (sequence, send_timestamp_us);
+            for attempt in 0..2 {
+                let (sequence, send_timestamp_us) = if attempt == 0 {
+                    first
+                } else {
+                    tokio::select! {
+                        _ = cancel_ping.notified() => return,
+                        _ = tokio::time::sleep(health::PING_INTERVAL / 2) => {}
+                    }
+                    if !is_running_ping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Some(retry) = heartbeat_tx.lock().retry(first, Instant::now()) else {
+                        break;
+                    };
+                    retry
+                };
+                let ping = ControlMessage::Ping {
+                    session_id,
+                    sequence,
+                    send_timestamp_us,
+                };
+                if let Ok(b) = ping.to_packet() {
+                    let _ = ctrl_socket_ping.send_to(&b, host_ctrl_addr).await;
+                }
             }
         }
     }));

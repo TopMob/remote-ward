@@ -126,6 +126,33 @@ pub(super) struct Sample {
     pub repair_assembled: u32,
     pub repaired_inputs: u32,
     pub audio_gap_ms: u32,
+    pub audio_age_ms: Option<u64>,
+    pub audio_packets: u32,
+    pub audio_enabled: u8,
+    pub audio_ready: u8,
+    pub audio_confirmed: u8,
+    pub audio_queue_min_ms: Option<u32>,
+    pub audio_queue_max_ms: Option<u32>,
+    pub playback_gap_max_us: Option<u64>,
+    pub audio_decode_errors: u32,
+    pub audio_resets: u32,
+    pub output_restarts: u32,
+    pub output_errors: u32,
+    pub arrival_excess_max_us: Option<u64>,
+    pub sequence_gaps: u64,
+    pub last_assembled_id: Option<u32>,
+    pub socket_errors: u64,
+    pub invalid_media: u64,
+    pub waiting_idr: u8,
+    pub unreachable: u32,
+    pub refreshing: u32,
+    pub view_interrupted: u8,
+    pub pong_age_ms: u64,
+    pub host_report_age_ms: Option<u64>,
+    pub capture_us: u32,
+    pub encode_us: u32,
+    pub decode_us: u32,
+    pub render_us: u32,
     pub audio_p99_us: Option<u32>,
     pub input_p95_us: Option<u32>,
     pub plc: u32,
@@ -144,6 +171,11 @@ impl Sample {
     ) -> Self {
         let n = *metrics.network.lock();
         let startup = metrics.startup_us.load(Ordering::Relaxed);
+        let playback = audio
+            .playback_window
+            .as_ref()
+            .map(|w| std::mem::take(&mut *w.lock()))
+            .unwrap_or_default();
         Self {
             end_ms: now_ms(),
             interval_us: elapsed.as_micros() as u64,
@@ -179,6 +211,36 @@ impl Sample {
             repair_assembled: 0,
             repaired_inputs: 0,
             audio_gap_ms: n.audio_gap_ms,
+            audio_age_ms: None,
+            audio_packets: n.audio_packets,
+            audio_enabled: audio.enabled.load(Ordering::Relaxed).into(),
+            audio_ready: audio.ready.load(Ordering::Relaxed).into(),
+            audio_confirmed: audio.confirmed.load(Ordering::Relaxed).into(),
+            audio_queue_min_ms: playback.min_ms,
+            audio_queue_max_ms: playback.max_ms,
+            playback_gap_max_us: playback.gap_us,
+            audio_decode_errors: audio.decode_errors.load(Ordering::Relaxed),
+            audio_resets: audio.discontinuities.load(Ordering::Relaxed),
+            output_restarts: audio.output_restarts.load(Ordering::Relaxed),
+            output_errors: audio.output_errors.load(Ordering::Relaxed),
+            arrival_excess_max_us: None,
+            sequence_gaps: 0,
+            last_assembled_id: None,
+            socket_errors: 0,
+            invalid_media: n.invalid_media,
+            waiting_idr: 0,
+            unreachable: metrics.unreachable.swap(0, Ordering::Relaxed),
+            refreshing: metrics.refreshing.swap(0, Ordering::Relaxed),
+            view_interrupted: metrics
+                .view_interrupted
+                .swap(false, Ordering::Relaxed)
+                .into(),
+            pong_age_ms: 0,
+            host_report_age_ms: n.reported_at.map(|t| t.elapsed().as_millis() as u64),
+            capture_us: n.capture_us,
+            encode_us: n.encode_us,
+            decode_us: metrics.decode_us.load(Ordering::Relaxed),
+            render_us: n.render_us,
             audio_p99_us: None,
             input_p95_us: metrics.input_wait.lock().take(95),
             plc: audio.concealed.load(Ordering::Relaxed),
@@ -244,6 +306,18 @@ mod tests {
             .unwrap()
             .values()
             .all(|v| v.is_number() || v.is_null()));
+    }
+
+    #[test]
+    fn arrival_excess_ignores_static_desktop_and_reordered_pts() {
+        let start = Instant::now();
+        let mut window = ReceiveWindow::default();
+        window.complete(1, start, 1);
+        window.complete(5_000_001, start + Duration::from_secs(5), 1);
+        assert_eq!(window.arrival_excess_max_us.take(), Some(0));
+        window.complete(3, start + Duration::from_millis(5040), 1);
+        window.complete(5_010_001, start + Duration::from_millis(5060), 1);
+        assert_eq!(window.arrival_excess_max_us.take(), Some(50_000));
     }
 
     #[test]

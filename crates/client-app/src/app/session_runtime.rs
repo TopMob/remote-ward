@@ -1103,7 +1103,11 @@ pub(super) async fn spawn_streaming_pipeline(
     )));
     let privacy_display_ctrl = Arc::clone(&privacy_display_state);
     let microphone = Arc::new(parking_lot::Mutex::new(Microphone::default()));
-    let sound = Arc::new(crate::audio_player::Sound::default());
+    let mut sound = crate::audio_player::Sound::default();
+    if std::env::var_os("REMOTE_WARD_BENCH_DIR").is_some() {
+        sound.playback_window = Some(Default::default());
+    }
+    let sound = Arc::new(sound);
     sound
         .enabled
         .store(profile.audio_enabled, Ordering::Release);
@@ -1866,7 +1870,7 @@ pub(super) async fn spawn_streaming_pipeline(
             let mut previous_complete = None;
             let mut sequence_gaps = 0u64;
             let mut reads = MediaReads::default();
-            let mut previous_audio = None;
+            let mut previous_audio: Option<Instant> = None;
             let mut audio_intervals = bench::Timings::default();
             let mut nack_sent_window = 0u32;
             let mut last_stats_sent = Instant::now();
@@ -1995,6 +1999,15 @@ pub(super) async fn spawn_streaming_pipeline(
                             &decoded_queue,
                         );
                         sample.audio_p99_us = audio_intervals.take(99);
+                        sample.audio_age_ms =
+                            previous_audio.map(|t| t.elapsed().as_millis() as u64);
+                        sample.arrival_excess_max_us = window.arrival_excess_max_us.take();
+                        sample.sequence_gaps = sequence_gaps;
+                        sample.last_assembled_id = previous_complete;
+                        sample.socket_errors = completed_reads.socket_errors;
+                        sample.waiting_idr = u8::from(need_idr);
+                        sample.pong_age_ms =
+                            feedback_heartbeat.lock().last_pong().elapsed().as_millis() as u64;
                         sample.feedback_rtt_us = fresh_rtt;
                         sample.nack_sent = sent.requests;
                         sample.nack_indices_sent = sent.indices;

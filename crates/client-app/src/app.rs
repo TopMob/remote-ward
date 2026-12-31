@@ -152,6 +152,9 @@ pub struct StreamFrame {
 #[derive(Default)]
 struct VideoMetrics {
     progress: parking_lot::Mutex<health::Progress>,
+    unreachable: AtomicU32,
+    refreshing: AtomicU32,
+    view_interrupted: AtomicBool,
     input_wait: parking_lot::Mutex<bench::Timings>,
     startup_us: AtomicU64,
     network: parking_lot::Mutex<crate::launcher::NetworkSample>,
@@ -171,6 +174,7 @@ struct ReceiveWindow {
     bytes: u64,
     previous: Option<(u64, Instant)>,
     jitter_us: f64,
+    arrival_excess_max_us: Option<u64>,
 }
 
 impl ReceiveWindow {
@@ -182,6 +186,9 @@ impl ReceiveWindow {
             }
             let delta = now.duration_since(arrival).as_micros() as u64;
             let variation = delta.abs_diff(pts - prev);
+            self.arrival_excess_max_us = self
+                .arrival_excess_max_us
+                .max(Some(delta.saturating_sub(pts - prev)));
             self.jitter_us += (variation as f64 - self.jitter_us) / 16.0;
         }
         self.previous = Some((pts, now));
@@ -893,7 +900,22 @@ impl RemoteWardClientApp {
             .recovery
             .poll(now, last_pong, generation, view, progress);
         let status = session.recovery.status();
+        if view != health::View::Visible {
+            session
+                .metrics
+                .view_interrupted
+                .store(true, Ordering::Relaxed);
+        }
         if status != previous {
+            match status {
+                Status::Unreachable => {
+                    session.metrics.unreachable.fetch_add(1, Ordering::Relaxed);
+                }
+                Status::Refreshing => {
+                    session.metrics.refreshing.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
             tracing::info!(
                 session_id = session.session_id,
                 ?previous,

@@ -360,6 +360,21 @@ unsafe fn init_endpoint(
 }
 
 #[derive(Default)]
+pub(crate) struct PlaybackWindow {
+    pub min_ms: Option<u32>,
+    pub max_ms: Option<u32>,
+    pub gap_us: Option<u64>,
+}
+
+impl PlaybackWindow {
+    fn record(&mut self, queue_ms: u32, gap: Option<Duration>) {
+        self.min_ms = Some(self.min_ms.unwrap_or(queue_ms).min(queue_ms));
+        self.max_ms = self.max_ms.max(Some(queue_ms));
+        self.gap_us = self.gap_us.max(gap.map(|d| d.as_micros() as u64));
+    }
+}
+
+#[derive(Default)]
 pub struct Sound {
     pub output: Mutex<Option<String>>,
     pub input: Mutex<Option<String>>,
@@ -378,6 +393,9 @@ pub struct Sound {
     pub discontinuities: AtomicU32,
     generation: AtomicU32,
     pub ready: AtomicBool,
+    pub(crate) playback_window: Option<Mutex<PlaybackWindow>>,
+    pub(crate) output_restarts: AtomicU32,
+    pub(crate) output_errors: AtomicU32,
     player_thread: Mutex<Option<std::thread::Thread>>,
 }
 
@@ -451,6 +469,7 @@ impl WasapiAudioPlayer {
                     match result {
                         Ok(()) => retry_delay = Duration::from_millis(250),
                         Err(e) => {
+                            sound_clone.output_errors.fetch_add(1, Ordering::Relaxed);
                             if started.elapsed() >= Duration::from_secs(2) {
                                 retry_delay = Duration::from_millis(250);
                             }
@@ -509,6 +528,7 @@ impl WasapiAudioPlayer {
             let mut playback = host_server::audio::Playback::default();
             let mut decoder = host_server::audio::AudioRx::default();
             let generation = sound.generation.load(Ordering::Acquire);
+            let mut previous_render = None;
             sound.ready.store(true, Ordering::Release);
             while is_running.load(Ordering::Relaxed) && sound.enabled.load(Ordering::Acquire) {
                 active.stream.wait();
@@ -536,11 +556,15 @@ impl WasapiAudioPlayer {
                     match pad_res {
                         Ok(padding) => {
                             let mut queue = audio_queue.lock();
-                            sound.queue_ms.store(
-                                (queue.len() / 192) as u32
-                                    + padding.saturating_mul(1000) / active.format.sample_rate,
-                                Ordering::Relaxed,
-                            );
+                            let queue_ms = (queue.len() / 192) as u32
+                                + padding.saturating_mul(1000) / active.format.sample_rate;
+                            sound.queue_ms.store(queue_ms, Ordering::Relaxed);
+                            if let Some(window) = &sound.playback_window {
+                                let now = Instant::now();
+                                let gap =
+                                    previous_render.replace(now).map(|t| now.duration_since(t));
+                                window.lock().record(queue_ms, gap);
+                            }
                             let before = playback.underruns;
                             let n = playback.render(
                                 &mut queue,
@@ -593,6 +617,7 @@ impl WasapiAudioPlayer {
                 }
 
                 if need_reinit {
+                    sound.output_restarts.fetch_add(1, Ordering::Relaxed);
                     let _ = active.stream.stop();
                     audio_queue.lock().clear();
                     decoder = Default::default();
@@ -625,6 +650,20 @@ impl Drop for WasapiAudioPlayer {
 mod tests {
     use super::*;
     use windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE_0;
+
+    #[test]
+    fn playback_window_retains_short_dips_and_resets() {
+        let mut window = PlaybackWindow::default();
+        window.record(44, None);
+        window.record(0, Some(Duration::from_millis(32)));
+        window.record(27, Some(Duration::from_millis(10)));
+        let sample = std::mem::take(&mut window);
+        assert_eq!(
+            (sample.min_ms, sample.max_ms, sample.gap_us),
+            (Some(0), Some(44), Some(32000))
+        );
+        assert!(window.min_ms.is_none());
+    }
 
     #[test]
     fn output_notifications_avoid_polling_and_keep_changes_during_lookup() {
